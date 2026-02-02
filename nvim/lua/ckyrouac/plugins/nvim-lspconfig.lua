@@ -153,6 +153,13 @@ return {
           on_attach = on_attach,
           -- Show warning notifications when rust-analyzer has issues
           status_notify_level = "warn",
+          settings = {
+            ["rust-analyzer"] = {
+              diagnostics = {
+                disabled = { "internal-error" },
+              },
+            },
+          },
         },
         tools = {
           float_win_config = {

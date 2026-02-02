@@ -13,7 +13,7 @@ return {
             accept = "<C-y>",
           },
         },
-        copilot_model = "gemini-2.5-pro",
+        -- copilot_model = "gemini-2.5-pro",
         panel = { enabled = false },
         filetypes = {
           javascript = true,

@@ -119,3 +119,4 @@ vim.lsp.config.bashls = {
   filetypes = { 'bash', 'sh' }
 }
 vim.lsp.enable 'bashls'
+-- vim.lsp.set_log_level("debug")
