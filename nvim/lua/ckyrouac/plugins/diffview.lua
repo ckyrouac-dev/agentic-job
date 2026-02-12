@@ -107,14 +107,78 @@ return {
           end
         end, { desc = "Diffview n commits back" })
 
-        map("n", "<leader>gdc", function()
-          _G.diffview_base = nil
-          vim.cmd("DiffviewClose")
-        end, { desc = "Close Diffview" })
-
         map("n", "<leader>gh", function()
           vim.cmd("DiffviewFileHistory %")
         end, { desc = "Git history (buffer)" })
+
+        map("n", "<leader>gdc", function()
+          local pickers = require("telescope.pickers")
+          local finders = require("telescope.finders")
+          local conf = require("telescope.config").values
+          local actions = require("telescope.actions")
+          local action_state = require("telescope.actions.state")
+
+          local handle = io.popen([[git log --oneline --decorate=short -50 --format="%h %d %s" 2>/dev/null]])
+          local log_output = handle:read("*a")
+          handle:close()
+
+          local entries = {}
+          for line in log_output:gmatch("[^\n]+") do
+            local hash = line:match("^(%S+)")
+            local refs = line:match("%s%((.-)%)") or ""
+            local message = line:gsub("^%S+%s*", ""):gsub("^%(.-%)%s*", "")
+
+            local display = hash
+            if refs ~= "" then
+              display = display .. " (" .. refs .. ")"
+            end
+            display = display .. " " .. message
+
+            table.insert(entries, {
+              display = display,
+              value = hash,
+              ordinal = hash .. " " .. refs .. " " .. message,
+            })
+          end
+
+          pickers.new({}, {
+            prompt_title = "Diffview - Select commit",
+            layout_strategy = "vertical",
+            finder = finders.new_table({
+              results = entries,
+              entry_maker = function(entry)
+                return {
+                  value = entry.value,
+                  display = entry.display,
+                  ordinal = entry.ordinal,
+                }
+              end,
+            }),
+            sorter = conf.generic_sorter({}),
+            attach_mappings = function(prompt_bufnr, _)
+              actions.select_default:replace(function()
+                actions.close(prompt_bufnr)
+                local selection = action_state.get_selected_entry()
+
+                local commit = selection.value
+
+                -- Get commit message for display
+                local msg_handle = io.popen("git log -1 --format='%s' " .. commit .. " 2>/dev/null")
+                local commit_msg = msg_handle:read("*a"):gsub("%s+$", "")
+                msg_handle:close()
+
+                _G.diffview_base = {
+                  ref = commit,
+                  message = commit_msg
+                }
+
+                -- Open diffview for just this commit (commit vs its parent)
+                vim.cmd("DiffviewOpen " .. commit .. "^!")
+              end)
+              return true
+            end,
+          }):find()
+        end, { desc = "Diffview select commit" })
 
         map("n", "<leader>gdo", function()
           local pickers = require("telescope.pickers")
