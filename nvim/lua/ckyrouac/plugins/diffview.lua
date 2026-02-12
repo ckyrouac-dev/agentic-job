@@ -117,6 +117,7 @@ return {
           local conf = require("telescope.config").values
           local actions = require("telescope.actions")
           local action_state = require("telescope.actions.state")
+          local entry_display = require("telescope.pickers.entry_display")
 
           local handle = io.popen([[git log --oneline --decorate=short -50 --format="%h %d %s" 2>/dev/null]])
           local log_output = handle:read("*a")
@@ -128,16 +129,31 @@ return {
             local refs = line:match("%s%((.-)%)") or ""
             local message = line:gsub("^%S+%s*", ""):gsub("^%(.-%)%s*", "")
 
-            local display = hash
-            if refs ~= "" then
-              display = display .. " (" .. refs .. ")"
-            end
-            display = display .. " " .. message
-
             table.insert(entries, {
-              display = display,
-              value = hash,
-              ordinal = hash .. " " .. refs .. " " .. message,
+              hash = hash,
+              refs = refs,
+              message = message,
+            })
+          end
+
+          local displayer = entry_display.create({
+            separator = " ",
+            items = {
+              { width = 8 },
+              { remaining = true },
+            },
+          })
+
+          local make_display = function(entry)
+            if entry.refs ~= "" then
+              return displayer({
+                { entry.hash, "Number" },
+                { "(" .. entry.refs .. ") " .. entry.message, "String" },
+              })
+            end
+            return displayer({
+              { entry.hash, "Number" },
+              { entry.message },
             })
           end
 
@@ -148,9 +164,12 @@ return {
               results = entries,
               entry_maker = function(entry)
                 return {
-                  value = entry.value,
-                  display = entry.display,
-                  ordinal = entry.ordinal,
+                  value = entry.hash,
+                  display = make_display,
+                  ordinal = entry.hash .. " " .. entry.refs .. " " .. entry.message,
+                  hash = entry.hash,
+                  refs = entry.refs,
+                  message = entry.message,
                 }
               end,
             }),
