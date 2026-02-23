@@ -123,8 +123,7 @@ return {
       })
 
       -- Keep on_attach for rustaceanvim (keymaps handled by LspAttach autocmd above)
-      local on_attach = function(client, bufnr)
-      end
+      local on_attach = function(client, bufnr) end
 
       -- Ensure the servers above are installed
       local mason_lspconfig = require("mason-lspconfig")
@@ -155,8 +154,8 @@ return {
           status_notify_level = "warn",
           settings = {
             ["rust-analyzer"] = {
-              diagnostics = {
-                disabled = { "internal-error" },
+              check = {
+                workspace = false,
               },
             },
           },
