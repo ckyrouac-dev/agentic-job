@@ -1,7 +1,8 @@
 # Build stage for bootc from lbi-upgrade branch
 FROM quay.io/fedora/fedora-bootc:43 AS bootc-builder
 RUN dnf install -y git rust cargo dnf5-command\(builddep\) && dnf clean all
-RUN git clone --depth 1 --branch lbi-upgrade https://github.com/ckyrouac/bootc.git /bootc-src
+# RUN git clone --depth 1 --branch lbi-upgrade https://github.com/ckyrouac/bootc.git /bootc-src
+RUN git clone --depth 1 https://github.com/ckyrouac/bootc.git /bootc-src
 RUN cd bootc-src && /bootc-src/ci/installdeps.sh
 WORKDIR /bootc-src
 ENV CARGO_HOME=/tmp/cargo
@@ -10,7 +11,7 @@ RUN cargo build --release
 # Main stage
 FROM quay.io/fedora/fedora-bootc:43
 
-# Copy bootc binary built from main branch
+# # Copy bootc binary built from main branch
 COPY --from=bootc-builder /bootc-src/target/release/bootc /usr/bin/bootc
 
 COPY ./fonts/UbuntuMono /usr/share/fonts
