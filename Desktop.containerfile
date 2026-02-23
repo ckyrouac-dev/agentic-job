@@ -10,7 +10,7 @@ RUN <<EOF
     set -euxo pipefail
 
     # printer
-    /var/linux-brprinter-installer-2.2.6-0-headless
+    /var/linux-brprinter-installer-2.2.6-0-headless --headless MFC7860DW 192.168.2.216
     rm /var/linux-brprinter-installer-2.2.6-0-headless
 
     # nvidia
