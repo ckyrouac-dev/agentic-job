@@ -3,13 +3,13 @@
 # Run Claude Code in a sandboxed Podman container.
 #
 # Usage:
-#   claude-sandbox [-v DIR]... [BASE_IMAGE] [-- claude args...]
+#   claude-sandbox [-p PROJECT]... [BASE_IMAGE] [-- claude args...]
 #
 # Examples:
 #   claude-sandbox
-#   claude-sandbox docker.io/library/node:20-slim
-#   claude-sandbox my-project-image:latest -- "Refactor auth.ts"
-#   claude-sandbox -v ../other-repo -v ../shared-lib
+#   claude-sandbox -p bootc                        # mounts ~/projects/bootc
+#   claude-sandbox -p bootc/my-branch              # mounts ~/worktrees/bootc/my-branch
+#   claude-sandbox -p bootc -p infra -- "fix bug"
 #
 
 set -euo pipefail
@@ -22,25 +22,46 @@ BASE_IMAGE="$DEFAULT_BASE"
 CLAUDE_ARGS=()
 EXTRA_VOLUMES=()
 
-# Parse arguments: -v for extra volumes, first non-flag arg is the base image,
+PROJECTS_DIR="$HOME/projects"
+WORKTREES_DIR="$HOME/worktrees"
+
+# Resolve a project spec to an absolute path.
+# "bootc" -> ~/projects/bootc, "bootc/branch" -> ~/worktrees/bootc/branch
+resolve_project() {
+    local spec="$1"
+    local path
+    if [[ "$spec" == */* ]]; then
+        path="$WORKTREES_DIR/$spec"
+    else
+        path="$PROJECTS_DIR/$spec"
+    fi
+    if [[ ! -d "$path" ]]; then
+        echo "Error: project path does not exist: $path" >&2
+        exit 1
+    fi
+    echo "$path"
+}
+
+# Parse arguments: -p for extra projects, first non-flag arg is the base image,
 # everything after -- is passed to claude
 while [[ $# -gt 0 ]]; do
     case "$1" in
         -h|--help)
-            echo "Usage: claude-sandbox [-v DIR]... [BASE_IMAGE] [-- claude args...]"
+            echo "Usage: claude-sandbox [-p PROJECT]... [BASE_IMAGE] [-- claude args...]"
             echo ""
-            echo "  -v, --volume DIR  Mount an additional directory (repeatable)."
-            echo "                    Paths are resolved to absolute and mounted at the"
-            echo "                    same location inside the container."
+            echo "  -p, --project PROJECT"
+            echo "                    Mount an additional project (repeatable)."
+            echo "                    'name' resolves to ~/projects/name."
+            echo "                    'name/branch' resolves to ~/worktrees/name/branch."
             echo "  BASE_IMAGE        Container base image (default: $DEFAULT_BASE)"
             echo "                    Use a project-specific image to include dependencies."
             echo "  -- args...        Arguments passed directly to claude"
             exit 0
             ;;
-        -v|--volume)
+        -p|--project)
             shift
-            [[ $# -eq 0 ]] && { echo "Error: -v requires an argument" >&2; exit 1; }
-            EXTRA_VOLUMES+=("$(readlink -f "$1")")
+            [[ $# -eq 0 ]] && { echo "Error: -p requires an argument" >&2; exit 1; }
+            EXTRA_VOLUMES+=("$(resolve_project "$1")")
             shift
             ;;
         --)
