@@ -73,6 +73,7 @@ CONTAINER_GCLOUD_CREDS="/home/claude/.config/gcloud/application_default_credenti
 
 podman run --rm -it \
     --name "claude-$(basename "$PWD")-$$" \
+    --userns=keep-id \
     --security-opt=no-new-privileges \
     -v "$(pwd)":/workspace:Z \
     -v "$HOME/.claude":/home/claude/.claude:Z \
