@@ -127,6 +127,11 @@ if [[ "$INTERACTIVE" == true ]]; then
         exit 0
     fi
 
+    echo "Selected projects:"
+    while IFS= read -r p; do
+        echo "  - $p"
+    done <<< "$SELECTED"
+
     # Create worktrees for selected projects and populate EXTRA_VOLUMES
     WORKTREE_SUCCESS=0
     while IFS= read -r project; do
