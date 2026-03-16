@@ -75,17 +75,25 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Auto-detect devices to pass through
+DEVICE_ARGS=()
+for dev in /dev/fuse /dev/net/tun /dev/kvm; do
+    [[ -e "$dev" ]] && DEVICE_ARGS+=(--device "$dev")
+done
+
 # Create the container with sleep infinity to keep it alive
 podman create \
     --name "$CONTAINER_NAME" \
+    --init \
     --userns=keep-id \
     --security-opt=no-new-privileges \
-    --cap-drop=all \
-    -v "$(pwd)":"$(pwd)":Z \
-    -v "$HOME/.claude":"$CONTAINER_HOME/.claude":Z \
-    -v "$HOME/.claude.json":"$CONTAINER_HOME/.claude.json":Z \
-    -v "$HOME/.claude.json.backup":"$CONTAINER_HOME/.claude.json.backup":Z \
-    ${GOOGLE_APPLICATION_CREDENTIALS:+-v "$GOOGLE_APPLICATION_CREDENTIALS":"$CONTAINER_GCLOUD_CREDS":ro,Z} \
+    --security-opt label=disable \
+    -v "$(pwd)":"$(pwd)" \
+    -v "$HOME/.claude":"$CONTAINER_HOME/.claude" \
+    -v "$HOME/.claude.json":"$CONTAINER_HOME/.claude.json" \
+    -v "$HOME/.claude.json.backup":"$CONTAINER_HOME/.claude.json.backup" \
+    ${GOOGLE_APPLICATION_CREDENTIALS:+-v "$GOOGLE_APPLICATION_CREDENTIALS":"$CONTAINER_GCLOUD_CREDS":ro} \
+    "${DEVICE_ARGS[@]}" \
     ${ANTHROPIC_API_KEY:+-e ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY"} \
     ${CLAUDE_CODE_USE_VERTEX:+-e CLAUDE_CODE_USE_VERTEX="$CLAUDE_CODE_USE_VERTEX"} \
     ${CLOUD_ML_REGION:+-e CLOUD_ML_REGION="$CLOUD_ML_REGION"} \
@@ -100,6 +108,10 @@ podman start "$CONTAINER_NAME" >/dev/null
 
 # Wait for the container to be running
 podman wait --condition=running "$CONTAINER_NAME" >/dev/null
+
+# Set up git safe.directory to avoid ownership warnings from UID mapping
+podman exec "$CONTAINER_NAME" \
+    git config --global --add safe.directory "$(pwd)" 2>/dev/null || true
 
 # Exec into the container with a proper interactive TTY
 podman exec -it -e TERM="$TERM" -w "$(pwd)" "$CONTAINER_NAME" \

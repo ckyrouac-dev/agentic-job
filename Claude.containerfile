@@ -1,7 +1,7 @@
 ARG BASE_IMAGE=quay.io/fedora/fedora:43
 FROM ${BASE_IMAGE}
 
-RUN mkdir -p /root && dnf install -y nodejs npm git curl && dnf clean all
+RUN mkdir -p /root && dnf install -y nodejs npm git curl findutils && dnf clean all
 
 RUN npm install -g @anthropic-ai/claude-code
 
