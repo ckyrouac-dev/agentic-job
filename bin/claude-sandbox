@@ -253,6 +253,7 @@ podman create \
     --security-opt=no-new-privileges \
     --security-opt label=disable \
     -v "$(pwd)":"$(pwd)" \
+    -v "$PROJECTS_DIR":"$PROJECTS_DIR" \
     "${VOLUME_ARGS[@]}" \
     "${CLAUDE_VOLUME_ARGS[@]}" \
     -v "$HOME/.claude.json":"$CONTAINER_HOME/.claude.json" \
@@ -275,10 +276,9 @@ podman start "$CONTAINER_NAME" >/dev/null
 podman wait --condition=running "$CONTAINER_NAME" >/dev/null
 
 # Set up git safe.directory to avoid ownership warnings from UID mapping
-for dir in "$(pwd)" "${EXTRA_VOLUMES[@]}"; do
-    podman exec "$CONTAINER_NAME" \
-        git config --global --add safe.directory "$dir" 2>/dev/null || true
-done
+# Use '*' to trust all directories since ~/projects is fully mounted
+podman exec "$CONTAINER_NAME" \
+    git config --global --add safe.directory '*' 2>/dev/null || true
 
 # Exec into the container with a proper interactive TTY
 # Use bash -lc to source the shell profile so the claude install's PATH is picked up
