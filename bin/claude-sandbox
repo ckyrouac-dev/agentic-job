@@ -14,7 +14,7 @@
 set -euo pipefail
 
 IMAGE_NAME="claude-sandbox"
-DEFAULT_BASE="docker.io/library/node:20-slim"
+DEFAULT_BASE="quay.io/fedora/fedora-bootc:43"
 CONTAINERFILE="$(dirname "$(readlink -f "$0")")/../Claude.containerfile"
 
 BASE_IMAGE="$DEFAULT_BASE"
@@ -80,6 +80,7 @@ podman create \
     --name "$CONTAINER_NAME" \
     --userns=keep-id \
     --security-opt=no-new-privileges \
+    --cap-drop=all \
     -v "$(pwd)":/workspace:Z \
     -v "$HOME/.claude":"$CONTAINER_HOME/.claude":Z \
     -v "$HOME/.claude.json":"$CONTAINER_HOME/.claude.json":Z \

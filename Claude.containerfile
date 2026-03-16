@@ -1,11 +1,7 @@
-ARG BASE_IMAGE=docker.io/library/node:20-slim
+ARG BASE_IMAGE=quay.io/fedora/fedora-bootc:43
 FROM ${BASE_IMAGE}
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    git \
-    curl \
-    ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+RUN dnf install -y nodejs npm git curl && dnf clean all
 
 RUN npm install -g @anthropic-ai/claude-code
 
