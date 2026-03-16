@@ -275,7 +275,7 @@ for dir in "$(pwd)" "${EXTRA_VOLUMES[@]}"; do
 done
 
 # Exec into the container with a proper interactive TTY
-# Native install places claude in ~/.claude/local/bin; podman exec doesn't source .bashrc
-podman exec -it -e TERM="$TERM" -e PATH="/home/claude/.claude/local/bin:/usr/local/bin:/usr/bin:/bin" \
+# Use bash -lc to source the shell profile so the claude install's PATH is picked up
+podman exec -it -e TERM="$TERM" \
     -w "$(pwd)" "$CONTAINER_NAME" \
-    claude --dangerously-skip-permissions "${CLAUDE_ARGS[@]}"
+    bash -lc 'source ~/.bashrc && exec claude --dangerously-skip-permissions "$@"' bash "${CLAUDE_ARGS[@]}"
