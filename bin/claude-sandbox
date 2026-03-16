@@ -90,8 +90,14 @@ done
 
 # Interactive mode: prompt for session name and select projects via fzf
 if [[ "$INTERACTIVE" == true ]]; then
-    # Prompt for session name
-    read -r -p "Session name (worktree branch): " SESSION_NAME
+    # Auto-detect session name when running from inside a worktree
+    DEFAULT_SESSION=""
+    if [[ "$PWD" =~ $WORKTREES_DIR/[^/]+/([^/]+) ]]; then
+        DEFAULT_SESSION="${BASH_REMATCH[1]}"
+    fi
+
+    # Prompt for session name (prepopulate if detected)
+    read -r -e -i "$DEFAULT_SESSION" -p "Session name (worktree branch): " SESSION_NAME
     if [[ -z "$SESSION_NAME" || "$SESSION_NAME" =~ [[:space:]] ]]; then
         echo "Error: session name must be non-empty and contain no spaces" >&2
         exit 1
