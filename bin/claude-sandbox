@@ -124,21 +124,19 @@ if [[ "$INTERACTIVE" == true ]]; then
         exit 1
     fi
 
-    # Sort current project to top of list for pre-selection
-    FZF_BIND='enter:transform:[ {+n} -gt 0 ] && echo accept || echo abort'
+    # Sort current project to top of list and pre-select it
+    FZF_ARGS=(--multi --reverse --header="Select projects (TAB to toggle, ENTER to confirm)")
     if [[ -n "$CURRENT_PROJECT" ]]; then
         SORTED_PROJECTS=("$CURRENT_PROJECT")
         for p in "${GIT_PROJECTS[@]}"; do
             [[ "$p" != "$CURRENT_PROJECT" ]] && SORTED_PROJECTS+=("$p")
         done
         GIT_PROJECTS=("${SORTED_PROJECTS[@]}")
-        FZF_BIND="start:toggle,$FZF_BIND"
+        FZF_ARGS+=(--bind 'start:toggle')
     fi
 
     # Present projects via fzf for multi-select
-    SELECTED=$(printf '%s\n' "${GIT_PROJECTS[@]}" | fzf --multi --reverse \
-        --header="Select projects (TAB to toggle, ENTER to confirm)" \
-        --bind "$FZF_BIND") || true
+    SELECTED=$(printf '%s\n' "${GIT_PROJECTS[@]}" | fzf "${FZF_ARGS[@]}") || true
     if [[ -z "$SELECTED" ]]; then
         echo "No projects selected."
         exit 0
