@@ -71,7 +71,6 @@ CONTAINER_NAME="claude-$(basename "$PWD")-$$"
 
 # Clean up container on exit
 cleanup() {
-    podman stop -t 2 "$CONTAINER_NAME" >/dev/null 2>&1 || true
     podman rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
