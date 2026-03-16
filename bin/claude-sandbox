@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+#
+# Run Claude Code in a sandboxed Podman container.
+#
+# Usage:
+#   claude-sandbox [BASE_IMAGE] [-- claude args...]
+#
+# Examples:
+#   claude-sandbox
+#   claude-sandbox docker.io/library/node:20-slim
+#   claude-sandbox my-project-image:latest -- "Refactor auth.ts"
+#
+
+set -euo pipefail
+
+IMAGE_NAME="claude-sandbox"
+DEFAULT_BASE="docker.io/library/node:20-slim"
+CONTAINERFILE="$(dirname "$(readlink -f "$0")")/../Claude.containerfile"
+
+BASE_IMAGE="$DEFAULT_BASE"
+CLAUDE_ARGS=()
+
+# Parse arguments: first non-flag arg is the base image, everything after -- is passed to claude
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help)
+            echo "Usage: claude-sandbox [BASE_IMAGE] [-- claude args...]"
+            echo ""
+            echo "  BASE_IMAGE    Container base image (default: $DEFAULT_BASE)"
+            echo "                Use a project-specific image to include dependencies."
+            echo "  -- args...    Arguments passed directly to claude"
+            exit 0
+            ;;
+        --)
+            shift
+            CLAUDE_ARGS=("$@")
+            break
+            ;;
+        *)
+            BASE_IMAGE="$1"
+            shift
+            ;;
+    esac
+done
+
+# Tag includes a hash of the base image so different bases get different cached builds
+IMAGE_TAG="${IMAGE_NAME}:$(echo "$BASE_IMAGE" | md5sum | cut -c1-12)"
+
+# Build the image if it doesn't exist or if the Containerfile has changed
+BUILD_NEEDED=0
+if ! podman image exists "$IMAGE_TAG" 2>/dev/null; then
+    BUILD_NEEDED=1
+fi
+
+if [[ "$BUILD_NEEDED" -eq 1 ]]; then
+    echo "Building sandbox image from $BASE_IMAGE..."
+    podman build \
+        --build-arg "BASE_IMAGE=$BASE_IMAGE" \
+        -t "$IMAGE_TAG" \
+        -f "$CONTAINERFILE" \
+        "$(dirname "$CONTAINERFILE")"
+fi
+
+podman run --rm -it \
+    --name "claude-$(basename "$PWD")-$$" \
+    --network=slirp4netns \
+    --security-opt=no-new-privileges \
+    --cap-drop=all \
+    -v "$(pwd)":/workspace:Z \
+    -v "$HOME/.claude":/root/.claude:Z \
+    -v "$HOME/.claude.json":/root/.claude.json:Z \
+    -v "$HOME/.claude.json.backup":/root/.claude.json.backup:Z \
+    ${ANTHROPIC_API_KEY:+-e ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY"} \
+    "$IMAGE_TAG" \
+    --dangerously-skip-permissions "${CLAUDE_ARGS[@]}"
