@@ -3,7 +3,7 @@
 # Run Claude Code in a sandboxed Podman container.
 #
 # Usage:
-#   claude-sandbox [-p PROJECT]... [BASE_IMAGE] [-- claude args...]
+#   claude-sandbox [-i] [-p PROJECT]... [BASE_IMAGE] [-- claude args...]
 #
 # Examples:
 #   claude-sandbox
@@ -21,6 +21,7 @@ CONTAINERFILE="$(dirname "$(readlink -f "$0")")/../Claude.containerfile"
 BASE_IMAGE="$DEFAULT_BASE"
 CLAUDE_ARGS=()
 EXTRA_VOLUMES=()
+INTERACTIVE=false
 
 PROJECTS_DIR="$HOME/projects"
 WORKTREES_DIR="$HOME/worktrees"
@@ -47,8 +48,10 @@ resolve_project() {
 while [[ $# -gt 0 ]]; do
     case "$1" in
         -h|--help)
-            echo "Usage: claude-sandbox [-p PROJECT]... [BASE_IMAGE] [-- claude args...]"
+            echo "Usage: claude-sandbox [-i] [-p PROJECT]... [BASE_IMAGE] [-- claude args...]"
             echo ""
+            echo "  -i, --interactive Enter interactive mode: choose a session name"
+            echo "                    and select projects to mount as worktrees."
             echo "  -p, --project PROJECT"
             echo "                    Mount an additional project (repeatable)."
             echo "                    'name' resolves to ~/projects/name."
@@ -57,6 +60,10 @@ while [[ $# -gt 0 ]]; do
             echo "                    Use a project-specific image to include dependencies."
             echo "  -- args...        Arguments passed directly to claude"
             exit 0
+            ;;
+        -i|--interactive)
+            INTERACTIVE=true
+            shift
             ;;
         -p|--project)
             shift
@@ -75,6 +82,77 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+# Interactive mode: prompt for session name and select projects via fzf
+if [[ "$INTERACTIVE" == true ]]; then
+    # Prompt for session name
+    read -r -p "Session name (worktree branch): " SESSION_NAME
+    if [[ -z "$SESSION_NAME" || "$SESSION_NAME" =~ [[:space:]] ]]; then
+        echo "Error: session name must be non-empty and contain no spaces" >&2
+        exit 1
+    fi
+    if ! git check-ref-format --branch "$SESSION_NAME" >/dev/null 2>&1; then
+        echo "Error: '$SESSION_NAME' is not a valid branch name" >&2
+        exit 1
+    fi
+
+    # Enumerate git projects in ~/projects
+    GIT_PROJECTS=()
+    for dir in "$PROJECTS_DIR"/*/; do
+        [[ -d "$dir" ]] || continue
+        if git -C "$dir" rev-parse --git-dir >/dev/null 2>&1; then
+            GIT_PROJECTS+=("$(basename "$dir")")
+        fi
+    done
+    if [[ ${#GIT_PROJECTS[@]} -eq 0 ]]; then
+        echo "Error: no git projects found in $PROJECTS_DIR" >&2
+        exit 1
+    fi
+
+    # Present projects via fzf for multi-select
+    SELECTED=$(printf '%s\n' "${GIT_PROJECTS[@]}" | fzf --multi --reverse --header="Select projects (TAB to toggle, ENTER to confirm)") || true
+    if [[ -z "$SELECTED" ]]; then
+        echo "No projects selected."
+        exit 0
+    fi
+
+    # Create worktrees for selected projects and populate EXTRA_VOLUMES
+    WORKTREE_SUCCESS=0
+    while IFS= read -r project; do
+        WORKTREE_PATH="$WORKTREES_DIR/$project/$SESSION_NAME"
+        PROJECT_ROOT="$PROJECTS_DIR/$project"
+
+        if [[ -d "$WORKTREE_PATH" ]]; then
+            echo "Reusing existing worktree: $WORKTREE_PATH"
+            EXTRA_VOLUMES+=("$WORKTREE_PATH")
+            WORKTREE_SUCCESS=$((WORKTREE_SUCCESS + 1))
+            continue
+        fi
+
+        if ! git -C "$PROJECT_ROOT" worktree add "$WORKTREE_PATH" 2>&1; then
+            echo "Warning: failed to create worktree for $project, skipping" >&2
+            continue
+        fi
+
+        # Copy .claude directory and CLAUDE.md from project root if they exist
+        if [[ -d "$PROJECT_ROOT/.claude" ]]; then
+            cp -r "$PROJECT_ROOT/.claude" "$WORKTREE_PATH/"
+            echo "Copied .claude directory to $project worktree"
+        fi
+        if [[ -f "$PROJECT_ROOT/CLAUDE.md" ]]; then
+            cp "$PROJECT_ROOT/CLAUDE.md" "$WORKTREE_PATH/"
+            echo "Copied CLAUDE.md to $project worktree"
+        fi
+
+        EXTRA_VOLUMES+=("$WORKTREE_PATH")
+        WORKTREE_SUCCESS=$((WORKTREE_SUCCESS + 1))
+    done <<< "$SELECTED"
+
+    if [[ "$WORKTREE_SUCCESS" -eq 0 ]]; then
+        echo "Error: all worktree creations failed" >&2
+        exit 1
+    fi
+fi
 
 # Tag includes a hash of the base image so different bases get different cached builds
 IMAGE_TAG="${IMAGE_NAME}:$(echo "$BASE_IMAGE" | md5sum | cut -c1-12)"
