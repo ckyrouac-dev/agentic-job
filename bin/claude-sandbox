@@ -102,5 +102,5 @@ podman start "$CONTAINER_NAME" >/dev/null
 podman wait --condition=running "$CONTAINER_NAME" >/dev/null
 
 # Exec into the container with a proper interactive TTY
-podman exec -it -w /workspace "$CONTAINER_NAME" \
+podman exec -it -e TERM="$TERM" -w /workspace "$CONTAINER_NAME" \
     claude --dangerously-skip-permissions "${CLAUDE_ARGS[@]}"
