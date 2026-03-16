@@ -3,10 +3,14 @@
 # Run Claude Code in a sandboxed Podman container.
 #
 # Usage:
-#   claude-sandbox [-i] [-p PROJECT]... [BASE_IMAGE] [-- claude args...]
+#   claude-sandbox [-p PROJECT]... [BASE_IMAGE] [-- claude args...]
+#
+# With no arguments, enters interactive mode: prompts for a session name
+# and presents a searchable project list via fzf. Any other flag disables
+# interactive mode.
 #
 # Examples:
-#   claude-sandbox
+#   claude-sandbox                                  # interactive mode
 #   claude-sandbox -p bootc                        # mounts ~/projects/bootc
 #   claude-sandbox -p bootc/my-branch              # mounts ~/worktrees/bootc/my-branch
 #   claude-sandbox -p bootc -p infra -- "fix bug"
@@ -21,7 +25,7 @@ CONTAINERFILE="$(dirname "$(readlink -f "$0")")/../Claude.containerfile"
 BASE_IMAGE="$DEFAULT_BASE"
 CLAUDE_ARGS=()
 EXTRA_VOLUMES=()
-INTERACTIVE=false
+INTERACTIVE=true
 
 PROJECTS_DIR="$HOME/projects"
 WORKTREES_DIR="$HOME/worktrees"
@@ -48,10 +52,12 @@ resolve_project() {
 while [[ $# -gt 0 ]]; do
     case "$1" in
         -h|--help)
-            echo "Usage: claude-sandbox [-i] [-p PROJECT]... [BASE_IMAGE] [-- claude args...]"
+            echo "Usage: claude-sandbox [-p PROJECT]... [BASE_IMAGE] [-- claude args...]"
             echo ""
-            echo "  -i, --interactive Enter interactive mode: choose a session name"
-            echo "                    and select projects to mount as worktrees."
+            echo "With no arguments, enters interactive mode: prompts for a session"
+            echo "name and presents a searchable project list via fzf. Any other"
+            echo "flag disables interactive mode."
+            echo ""
             echo "  -p, --project PROJECT"
             echo "                    Mount an additional project (repeatable)."
             echo "                    'name' resolves to ~/projects/name."
@@ -61,22 +67,21 @@ while [[ $# -gt 0 ]]; do
             echo "  -- args...        Arguments passed directly to claude"
             exit 0
             ;;
-        -i|--interactive)
-            INTERACTIVE=true
-            shift
-            ;;
         -p|--project)
+            INTERACTIVE=false
             shift
             [[ $# -eq 0 ]] && { echo "Error: -p requires an argument" >&2; exit 1; }
             EXTRA_VOLUMES+=("$(resolve_project "$1")")
             shift
             ;;
         --)
+            INTERACTIVE=false
             shift
             CLAUDE_ARGS=("$@")
             break
             ;;
         *)
+            INTERACTIVE=false
             BASE_IMAGE="$1"
             shift
             ;;
