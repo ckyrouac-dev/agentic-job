@@ -61,6 +61,16 @@ if [[ "$BUILD_NEEDED" -eq 1 ]]; then
         "$(dirname "$CONTAINERFILE")"
 fi
 
+# Source local.rc for Vertex/API environment variables
+LOCALRC="$HOME/.local.rc"
+if [[ -f "$LOCALRC" ]]; then
+    # shellcheck disable=SC1090
+    source "$LOCALRC"
+fi
+
+# Map host credentials path to container path for GOOGLE_APPLICATION_CREDENTIALS
+CONTAINER_GCLOUD_CREDS="/root/.config/gcloud/application_default_credentials.json"
+
 podman run --rm -it \
     --name "claude-$(basename "$PWD")-$$" \
     --network=slirp4netns \
@@ -70,6 +80,13 @@ podman run --rm -it \
     -v "$HOME/.claude":/root/.claude:Z \
     -v "$HOME/.claude.json":/root/.claude.json:Z \
     -v "$HOME/.claude.json.backup":/root/.claude.json.backup:Z \
+    ${GOOGLE_APPLICATION_CREDENTIALS:+-v "$GOOGLE_APPLICATION_CREDENTIALS":"$CONTAINER_GCLOUD_CREDS":ro,Z} \
     ${ANTHROPIC_API_KEY:+-e ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY"} \
+    ${CLAUDE_CODE_USE_VERTEX:+-e CLAUDE_CODE_USE_VERTEX="$CLAUDE_CODE_USE_VERTEX"} \
+    ${CLOUD_ML_REGION:+-e CLOUD_ML_REGION="$CLOUD_ML_REGION"} \
+    ${ANTHROPIC_VERTEX_PROJECT_ID:+-e ANTHROPIC_VERTEX_PROJECT_ID="$ANTHROPIC_VERTEX_PROJECT_ID"} \
+    ${ANTHROPIC_MODEL:+-e ANTHROPIC_MODEL="$ANTHROPIC_MODEL"} \
+    ${GOOGLE_CLOUD_PROJECT:+-e GOOGLE_CLOUD_PROJECT="$GOOGLE_CLOUD_PROJECT"} \
+    ${GOOGLE_APPLICATION_CREDENTIALS:+-e GOOGLE_APPLICATION_CREDENTIALS="$CONTAINER_GCLOUD_CREDS"} \
     "$IMAGE_TAG" \
     --dangerously-skip-permissions "${CLAUDE_ARGS[@]}"
