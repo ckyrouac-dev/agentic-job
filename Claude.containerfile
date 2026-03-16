@@ -1,12 +1,10 @@
 ARG BASE_IMAGE=quay.io/fedora/fedora:43
 FROM ${BASE_IMAGE}
 
-RUN mkdir -p /root && dnf install -y nodejs npm git curl findutils && dnf clean all
-
-RUN npm install -g @anthropic-ai/claude-code
-
+RUN mkdir -p /root && dnf install -y git curl findutils && dnf clean all
 RUN useradd -m -s /bin/bash claude
 
 USER claude
+RUN curl -fsSL https://claude.ai/install.sh | bash
 
 CMD ["sleep", "infinity"]
