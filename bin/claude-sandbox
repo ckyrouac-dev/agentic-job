@@ -121,7 +121,9 @@ if [[ "$INTERACTIVE" == true ]]; then
     fi
 
     # Present projects via fzf for multi-select
-    SELECTED=$(printf '%s\n' "${GIT_PROJECTS[@]}" | fzf --multi --reverse --header="Select projects (TAB to toggle, ENTER to confirm)") || true
+    SELECTED=$(printf '%s\n' "${GIT_PROJECTS[@]}" | fzf --multi --reverse \
+        --header="Select projects (TAB to toggle, ENTER to confirm)" \
+        --bind 'enter:transform:[ {+n} -gt 0 ] && echo accept || echo abort') || true
     if [[ -z "$SELECTED" ]]; then
         echo "No projects selected."
         exit 0
