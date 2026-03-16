@@ -245,6 +245,12 @@ for item in "$HOME/.claude"/* "$HOME/.claude"/.*; do
     CLAUDE_VOLUME_ARGS+=(-v "$item":"$CONTAINER_HOME/.claude/$name")
 done
 
+# Locate user's git config
+GITCONFIG=""
+for f in "$HOME/.gitconfig" "$HOME/.config/git/config"; do
+    [[ -f "$f" ]] && GITCONFIG="$f" && break
+done
+
 # Create the container with sleep infinity to keep it alive
 podman create \
     --name "$CONTAINER_NAME" \
@@ -256,6 +262,7 @@ podman create \
     -v "$PROJECTS_DIR":"$PROJECTS_DIR" \
     "${VOLUME_ARGS[@]}" \
     "${CLAUDE_VOLUME_ARGS[@]}" \
+    ${GITCONFIG:+-v "$GITCONFIG":"$CONTAINER_HOME/.gitconfig":ro} \
     -v "$HOME/.claude.json":"$CONTAINER_HOME/.claude.json" \
     -v "$HOME/.claude.json.backup":"$CONTAINER_HOME/.claude.json.backup" \
     ${GOOGLE_APPLICATION_CREDENTIALS:+-v "$GOOGLE_APPLICATION_CREDENTIALS":"$CONTAINER_GCLOUD_CREDS":ro} \
