@@ -1,4 +1,4 @@
-ARG BASE_IMAGE=quay.io/fedora/fedora-bootc:43
+ARG BASE_IMAGE=quay.io/fedora/fedora:43
 FROM ${BASE_IMAGE}
 
 RUN rm -f /root && mkdir -p /root && dnf install -y nodejs npm git curl && dnf clean all

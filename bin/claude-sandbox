@@ -14,7 +14,7 @@
 set -euo pipefail
 
 IMAGE_NAME="claude-sandbox"
-DEFAULT_BASE="quay.io/fedora/fedora-bootc:43"
+DEFAULT_BASE="quay.io/fedora/fedora:43"
 CONTAINERFILE="$(dirname "$(readlink -f "$0")")/../Claude.containerfile"
 
 BASE_IMAGE="$DEFAULT_BASE"
