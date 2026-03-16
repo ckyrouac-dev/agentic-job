@@ -3,8 +3,10 @@ FROM ${BASE_IMAGE}
 
 RUN npm install -g @anthropic-ai/claude-code
 
+RUN useradd -m -s /bin/bash claude
 WORKDIR /workspace
+RUN chown claude:claude /workspace
 
-RUN mkdir -p /root/.claude
+USER claude
 
 ENTRYPOINT ["claude"]

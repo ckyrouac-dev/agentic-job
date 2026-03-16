@@ -69,16 +69,16 @@ if [[ -f "$LOCALRC" ]]; then
 fi
 
 # Map host credentials path to container path for GOOGLE_APPLICATION_CREDENTIALS
-CONTAINER_GCLOUD_CREDS="/root/.config/gcloud/application_default_credentials.json"
+CONTAINER_GCLOUD_CREDS="/home/claude/.config/gcloud/application_default_credentials.json"
 
 podman run --rm -it \
     --name "claude-$(basename "$PWD")-$$" \
     --security-opt=no-new-privileges \
     --cap-drop=all \
     -v "$(pwd)":/workspace:Z \
-    -v "$HOME/.claude":/root/.claude:Z \
-    -v "$HOME/.claude.json":/root/.claude.json:Z \
-    -v "$HOME/.claude.json.backup":/root/.claude.json.backup:Z \
+    -v "$HOME/.claude":/home/claude/.claude:Z \
+    -v "$HOME/.claude.json":/home/claude/.claude.json:Z \
+    -v "$HOME/.claude.json.backup":/home/claude/.claude.json.backup:Z \
     ${GOOGLE_APPLICATION_CREDENTIALS:+-v "$GOOGLE_APPLICATION_CREDENTIALS":"$CONTAINER_GCLOUD_CREDS":ro,Z} \
     ${ANTHROPIC_API_KEY:+-e ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY"} \
     ${CLAUDE_CODE_USE_VERTEX:+-e CLAUDE_CODE_USE_VERTEX="$CLAUDE_CODE_USE_VERTEX"} \
