@@ -229,6 +229,16 @@ for vol in "${EXTRA_VOLUMES[@]}"; do
     VOLUME_ARGS+=(-v "$vol":"$vol")
 done
 
+# Mount individual ~/.claude paths to avoid shadowing the container's
+# claude installation at ~/.claude/local/
+CLAUDE_VOLUME_ARGS=()
+for item in "$HOME/.claude"/* "$HOME/.claude"/.*; do
+    [[ -e "$item" ]] || continue
+    name="$(basename "$item")"
+    [[ "$name" == "." || "$name" == ".." || "$name" == "local" ]] && continue
+    CLAUDE_VOLUME_ARGS+=(-v "$item":"$CONTAINER_HOME/.claude/$name")
+done
+
 # Create the container with sleep infinity to keep it alive
 podman create \
     --name "$CONTAINER_NAME" \
@@ -238,7 +248,7 @@ podman create \
     --security-opt label=disable \
     -v "$(pwd)":"$(pwd)" \
     "${VOLUME_ARGS[@]}" \
-    -v "$HOME/.claude":"$CONTAINER_HOME/.claude" \
+    "${CLAUDE_VOLUME_ARGS[@]}" \
     -v "$HOME/.claude.json":"$CONTAINER_HOME/.claude.json" \
     -v "$HOME/.claude.json.backup":"$CONTAINER_HOME/.claude.json.backup" \
     ${GOOGLE_APPLICATION_CREDENTIALS:+-v "$GOOGLE_APPLICATION_CREDENTIALS":"$CONTAINER_GCLOUD_CREDS":ro} \
@@ -265,7 +275,7 @@ for dir in "$(pwd)" "${EXTRA_VOLUMES[@]}"; do
 done
 
 # Exec into the container with a proper interactive TTY
-# claude is copied to /usr/local/bin in the Containerfile; podman exec doesn't source .bashrc
-podman exec -it -e TERM="$TERM" -e PATH="/usr/local/bin:/usr/bin:/bin" \
+# Native install places claude in ~/.claude/local/bin; podman exec doesn't source .bashrc
+podman exec -it -e TERM="$TERM" -e PATH="/home/claude/.claude/local/bin:/usr/local/bin:/usr/bin:/bin" \
     -w "$(pwd)" "$CONTAINER_NAME" \
     claude --dangerously-skip-permissions "${CLAUDE_ARGS[@]}"
