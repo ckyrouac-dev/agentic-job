@@ -46,13 +46,8 @@ done
 # Tag includes a hash of the base image so different bases get different cached builds
 IMAGE_TAG="${IMAGE_NAME}:$(echo "$BASE_IMAGE" | md5sum | cut -c1-12)"
 
-# Build the image if it doesn't exist or if the Containerfile has changed
-BUILD_NEEDED=0
+# Build the image if it doesn't exist
 if ! podman image exists "$IMAGE_TAG" 2>/dev/null; then
-    BUILD_NEEDED=1
-fi
-
-if [[ "$BUILD_NEEDED" -eq 1 ]]; then
     echo "Building sandbox image from $BASE_IMAGE..."
     podman build \
         --build-arg "BASE_IMAGE=$BASE_IMAGE" \
@@ -69,16 +64,27 @@ if [[ -f "$LOCALRC" ]]; then
 fi
 
 # Map host credentials path to container path for GOOGLE_APPLICATION_CREDENTIALS
-CONTAINER_GCLOUD_CREDS="/home/claude/.config/gcloud/application_default_credentials.json"
+CONTAINER_HOME="/home/claude"
+CONTAINER_GCLOUD_CREDS="$CONTAINER_HOME/.config/gcloud/application_default_credentials.json"
 
-podman run --rm -it \
-    --name "claude-$(basename "$PWD")-$$" \
+CONTAINER_NAME="claude-$(basename "$PWD")-$$"
+
+# Clean up container on exit
+cleanup() {
+    podman rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+# Create the container with sleep infinity to keep it alive
+podman create \
+    --name "$CONTAINER_NAME" \
     --userns=keep-id \
     --security-opt=no-new-privileges \
+    --cap-drop=all \
     -v "$(pwd)":/workspace:Z \
-    -v "$HOME/.claude":/home/claude/.claude:Z \
-    -v "$HOME/.claude.json":/home/claude/.claude.json:Z \
-    -v "$HOME/.claude.json.backup":/home/claude/.claude.json.backup:Z \
+    -v "$HOME/.claude":"$CONTAINER_HOME/.claude":Z \
+    -v "$HOME/.claude.json":"$CONTAINER_HOME/.claude.json":Z \
+    -v "$HOME/.claude.json.backup":"$CONTAINER_HOME/.claude.json.backup":Z \
     ${GOOGLE_APPLICATION_CREDENTIALS:+-v "$GOOGLE_APPLICATION_CREDENTIALS":"$CONTAINER_GCLOUD_CREDS":ro,Z} \
     ${ANTHROPIC_API_KEY:+-e ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY"} \
     ${CLAUDE_CODE_USE_VERTEX:+-e CLAUDE_CODE_USE_VERTEX="$CLAUDE_CODE_USE_VERTEX"} \
@@ -87,5 +93,14 @@ podman run --rm -it \
     ${ANTHROPIC_MODEL:+-e ANTHROPIC_MODEL="$ANTHROPIC_MODEL"} \
     ${GOOGLE_CLOUD_PROJECT:+-e GOOGLE_CLOUD_PROJECT="$GOOGLE_CLOUD_PROJECT"} \
     ${GOOGLE_APPLICATION_CREDENTIALS:+-e GOOGLE_APPLICATION_CREDENTIALS="$CONTAINER_GCLOUD_CREDS"} \
-    "$IMAGE_TAG" \
-    --dangerously-skip-permissions "${CLAUDE_ARGS[@]}"
+    "$IMAGE_TAG" >/dev/null
+
+# Start the container
+podman start "$CONTAINER_NAME" >/dev/null
+
+# Wait for the container to be running
+podman wait --condition=running "$CONTAINER_NAME" >/dev/null
+
+# Exec into the container with a proper interactive TTY
+podman exec -it -w /workspace "$CONTAINER_NAME" \
+    claude --dangerously-skip-permissions "${CLAUDE_ARGS[@]}"

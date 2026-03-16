@@ -9,4 +9,4 @@ RUN chown claude:claude /workspace
 
 USER claude
 
-ENTRYPOINT ["claude"]
+CMD ["sleep", "infinity"]
