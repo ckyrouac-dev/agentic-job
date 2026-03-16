@@ -137,6 +137,12 @@ if [[ "$INTERACTIVE" == true ]]; then
 
     # Present projects via fzf for multi-select
     SELECTED=$(printf '%s\n' "${GIT_PROJECTS[@]}" | fzf "${FZF_ARGS[@]}") || true
+
+    # Ensure current project is always included in selection
+    if [[ -n "$CURRENT_PROJECT" ]] && ! grep -qxF "$CURRENT_PROJECT" <<< "$SELECTED"; then
+        SELECTED="$CURRENT_PROJECT"${SELECTED:+$'\n'"$SELECTED"}
+    fi
+
     if [[ -z "$SELECTED" ]]; then
         echo "No projects selected."
         exit 0
