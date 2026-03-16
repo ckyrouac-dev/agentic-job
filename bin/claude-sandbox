@@ -82,7 +82,7 @@ podman create \
     --userns=keep-id \
     --security-opt=no-new-privileges \
     --cap-drop=all \
-    -v "$(pwd)":/workspace:Z \
+    -v "$(pwd)":"$(pwd)":Z \
     -v "$HOME/.claude":"$CONTAINER_HOME/.claude":Z \
     -v "$HOME/.claude.json":"$CONTAINER_HOME/.claude.json":Z \
     -v "$HOME/.claude.json.backup":"$CONTAINER_HOME/.claude.json.backup":Z \
@@ -103,5 +103,5 @@ podman start "$CONTAINER_NAME" >/dev/null
 podman wait --condition=running "$CONTAINER_NAME" >/dev/null
 
 # Exec into the container with a proper interactive TTY
-podman exec -it -e TERM="$TERM" -w /workspace "$CONTAINER_NAME" \
+podman exec -it -e TERM="$TERM" -w "$(pwd)" "$CONTAINER_NAME" \
     claude --dangerously-skip-permissions "${CLAUDE_ARGS[@]}"
