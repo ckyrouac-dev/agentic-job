@@ -80,7 +80,6 @@ podman create \
     --name "$CONTAINER_NAME" \
     --userns=keep-id \
     --security-opt=no-new-privileges \
-    --cap-drop=all \
     -v "$(pwd)":/workspace:Z \
     -v "$HOME/.claude":"$CONTAINER_HOME/.claude":Z \
     -v "$HOME/.claude.json":"$CONTAINER_HOME/.claude.json":Z \
