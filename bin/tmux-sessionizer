@@ -224,11 +224,12 @@ function get_sessions_with_status()
     done < <(get_sorted_sessions)
 }
 
-# Get sessions with projects and Claude status as tab-separated columns
+# Get sandbox sessions with projects and Claude status as tab-separated columns
 # Output format: session_name\tprojects\tstatus
-function get_sessions_rich()
+function get_sandbox_sessions()
 {
     while IFS= read -r session; do
+        [[ "$session" == sandbox/* ]] || continue
         local projects claude_status
         projects=$(get_projects_for_session "$session")
         claude_status=$(claude-session-status "$session" 2>/dev/null)
@@ -399,11 +400,11 @@ elif [ "$EXISTING" = true ]; then
     switch-session "$selected"
     exit 0
 elif [ "$RICH_SESSIONS" = true ]; then
-    sessions_rich=$(get_sessions_rich)
+    sessions_rich=$(get_sandbox_sessions)
     selected_line=$(echo "$sessions_rich" | fzf \
         --tmux "$(popup_width 90),50%" \
         --reverse \
-        --border-label=" Sessions " \
+        --border-label=" Sandboxes " \
         --color=border:#bd5eff \
         --delimiter=$'\t' \
         --with-nth=1,2,3 \
