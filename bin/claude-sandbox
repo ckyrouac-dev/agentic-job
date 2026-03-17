@@ -457,7 +457,7 @@ cmd_list() {
     fi
 
     printf "%-20s %-15s %-12s %s\n" "NAME" "CONTAINER" "TMUX" "PROJECTS"
-    printf "%-20s %-15s %-12s %s\n" "────" "─────────" "────" "────────"
+    printf "%-20s %-15s %-12s %s\n" "----" "---------" "----" "--------"
 
     for sandbox_dir in "$SANDBOXES_DIR"/*/; do
         [[ -d "$sandbox_dir" ]] || continue
