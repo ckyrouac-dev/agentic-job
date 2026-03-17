@@ -412,6 +412,10 @@ cmd_delete() {
     validate_name "$name"
 
     local sandbox_dir="$SANDBOXES_DIR/$name"
+    if [[ ! -d "$sandbox_dir" ]]; then
+        die "sandbox '$name' does not exist"
+    fi
+
     local cname
     cname="$(container_name "$name")"
     local session
@@ -420,7 +424,8 @@ cmd_delete() {
     # Kill tmux session
     tmux kill-session -t "$session" 2>/dev/null || true
 
-    # Remove container
+    # Stop then remove container
+    podman stop "$cname" 2>/dev/null || true
     podman rm -f "$cname" 2>/dev/null || true
 
     # Remove git remotes from host projects
