@@ -235,7 +235,11 @@ function get_sandbox_sessions()
         local projects claude_status
         projects=$(get_projects_for_session "$session")
         claude_status=$(claude-session-status "$session" 2>/dev/null)
-        printf "%s\t%-25s\t%-30s\t%s\n" "$session" "$display_name" "$projects" "$claude_status"
+        local projects_display=""
+        if [[ -n "$projects" ]]; then
+            projects_display="[$projects]"
+        fi
+        printf "%s\t%-25s\t%-30s\t%s\n" "$session" "$display_name" "$projects_display" "$claude_status"
     done < <(get_sorted_sessions)
 }
 
