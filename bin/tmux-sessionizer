@@ -5,13 +5,14 @@
 
 SESSION_HISTORY_FILE="$HOME/.tmux_session_history"
 
-# Calculate popup width: 20% of terminal, minimum 80 columns
+# Calculate popup width: 20% of terminal, with configurable minimum
 function popup_width() {
+    local min_width="${1:-50}"
     local term_width width
     term_width=$(tput cols 2>/dev/null || echo 200)
     width=$((term_width * 20 / 100))
-    if [ "$width" -lt 50 ]; then
-        width=50
+    if [ "$width" -lt "$min_width" ]; then
+        width="$min_width"
     fi
     echo "$width"
 }
@@ -23,6 +24,7 @@ function usage() {
   printf "%-25s %s\n" "Switches:" ""
   printf "%-25s %s\n" "-a, --all" "All projects in defined directories"
   printf "%-25s %s\n" "-e, --existing" "Existing tmux sessions"
+  printf "%-25s %s\n" "-S, --sessions" "Sessions with projects & status"
   printf "%-25s %s\n" "-s, --session" "Specify the session to switch to"
 
   printf "%-25s %s\n" "" ""
@@ -31,7 +33,7 @@ function usage() {
 
 function args()
 {
-    options=$(getopt -o p:haesk --long session --long kill --long help --long existing --long all -- "$@")
+    options=$(getopt -o p:haeskS --long session --long sessions --long kill --long help --long existing --long all -- "$@")
     option_code=$?
     [ "$option_code" -eq 0 ] || {
         echo "Incorrect option provided"
@@ -72,6 +74,14 @@ function args()
           ;;
         --session)
           SESSION=true
+          i=$((i+1))
+          ;;
+        -S)
+          RICH_SESSIONS=true
+          i=$((i+1))
+          ;;
+        --sessions)
+          RICH_SESSIONS=true
           i=$((i+1))
           ;;
         -h)
@@ -120,10 +130,9 @@ function record_session_history()
     mv "$temp_file" "$SESSION_HISTORY_FILE"
 }
 
-# Get sessions with Claude status appended, sorted by most recently used
-# Status codes: [!]=Action needed, [I]=Idle, [W]=Working
-# Current session is placed at the end since user is switching away from it
-function get_sessions_with_status()
+# Get tmux sessions sorted by usage history, excluding current session.
+# Outputs one session name per line.
+function get_sorted_sessions()
 {
     local sessions current_session
     current_session=$(tmux display-message -p '#S' 2>/dev/null)
@@ -158,13 +167,53 @@ function get_sessions_with_status()
         fi
     done <<< "$sessions"
 
-    # Output sessions, excluding current session
+    # Output excluding current session
     while IFS= read -r session; do
-        # Skip current session
-        if [[ "$session" == "$current_session" ]]; then
-            continue
+        if [[ "$session" != "$current_session" ]]; then
+            echo "$session"
         fi
+    done <<< "$sorted_sessions"
+}
 
+# Get comma-separated list of projects for a session
+function get_projects_for_session()
+{
+    local session="$1"
+
+    # Sandbox sessions: sandbox/<name> -> list ~/sandboxes/<name>/ subdirs
+    if [[ "$session" == sandbox/* ]]; then
+        local sandbox_name="${session#sandbox/}"
+        local sandbox_dir="$HOME/sandboxes/$sandbox_name"
+        if [[ -d "$sandbox_dir" ]]; then
+            local projects=()
+            for d in "$sandbox_dir"/*/; do
+                [[ -d "$d" ]] || continue
+                projects+=("$(basename "$d")")
+            done
+            local IFS=','
+            echo "${projects[*]}"
+        fi
+        return
+    fi
+
+    # Worktree sessions: project/worktree
+    if [[ "$session" == */* ]]; then
+        echo "${session#*/}"
+        return
+    fi
+
+    # Regular project sessions: check if ~/projects/<session> exists
+    if [[ -d "$HOME/projects/$session" ]]; then
+        echo "$session"
+        return
+    fi
+}
+
+# Get sessions with Claude status appended, sorted by most recently used
+# Status codes: [!]=Action needed, [I]=Idle, [W]=Working
+function get_sessions_with_status()
+{
+    while IFS= read -r session; do
         local claude_status
         claude_status=$(claude-session-status "$session" 2>/dev/null)
         if [[ -n "$claude_status" ]]; then
@@ -172,7 +221,19 @@ function get_sessions_with_status()
         else
             echo "$session"
         fi
-    done <<< "$sorted_sessions"
+    done < <(get_sorted_sessions)
+}
+
+# Get sessions with projects and Claude status as tab-separated columns
+# Output format: session_name\tprojects\tstatus
+function get_sessions_rich()
+{
+    while IFS= read -r session; do
+        local projects claude_status
+        projects=$(get_projects_for_session "$session")
+        claude_status=$(claude-session-status "$session" 2>/dev/null)
+        printf "%-25s\t%-30s\t%s\n" "$session" "$projects" "$claude_status"
+    done < <(get_sorted_sessions)
 }
 
 # Extract session name from selection (strip status suffix)
@@ -297,7 +358,7 @@ function switch-session()
 }
 
 # default to all
-if [ -z "$ALL" ] && [ -z "$EXISTING" ] && [ -z "$KILL" ] && [ -z "$SESSION" ]; then
+if [ -z "$ALL" ] && [ -z "$EXISTING" ] && [ -z "$KILL" ] && [ -z "$SESSION" ] && [ -z "$RICH_SESSIONS" ]; then
     ALL=true
 fi
 
@@ -335,6 +396,22 @@ elif [ "$EXISTING" = true ]; then
         exit 0
     fi
     selected=$(strip_status_suffix "$selected_with_status")
+    switch-session "$selected"
+    exit 0
+elif [ "$RICH_SESSIONS" = true ]; then
+    sessions_rich=$(get_sessions_rich)
+    selected_line=$(echo "$sessions_rich" | fzf \
+        --tmux "$(popup_width 90),50%" \
+        --reverse \
+        --border-label=" Sessions " \
+        --color=border:#bd5eff \
+        --delimiter=$'\t' \
+        --with-nth=1,2,3 \
+        --tabstop=4)
+    if [[ -z "$selected_line" ]]; then
+        exit 0
+    fi
+    selected=$(echo "$selected_line" | cut -f1 | xargs)
     switch-session "$selected"
     exit 0
 elif [ "$KILL" = true ]; then
