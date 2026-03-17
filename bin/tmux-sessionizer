@@ -225,15 +225,17 @@ function get_sessions_with_status()
 }
 
 # Get sandbox sessions with projects and Claude status as tab-separated columns
-# Output format: session_name\tprojects\tstatus
+# Output format: session_name\tdisplay_name\tprojects\tstatus
+# Field 1 is hidden (used for switching), fields 2-4 are displayed.
 function get_sandbox_sessions()
 {
     while IFS= read -r session; do
         [[ "$session" == sandbox/* ]] || continue
+        local display_name="${session#sandbox/}"
         local projects claude_status
         projects=$(get_projects_for_session "$session")
         claude_status=$(claude-session-status "$session" 2>/dev/null)
-        printf "%-25s\t%-30s\t%s\n" "$session" "$projects" "$claude_status"
+        printf "%s\t%-25s\t%-30s\t%s\n" "$session" "$display_name" "$projects" "$claude_status"
     done < <(get_sorted_sessions)
 }
 
@@ -407,7 +409,7 @@ elif [ "$RICH_SESSIONS" = true ]; then
         --border-label=" Sandboxes " \
         --color=border:#bd5eff \
         --delimiter=$'\t' \
-        --with-nth=1,2,3 \
+        --with-nth=2,3,4 \
         --tabstop=4)
     if [[ -z "$selected_line" ]]; then
         exit 0
