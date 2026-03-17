@@ -1,19 +1,17 @@
 #!/usr/bin/env bash
 #
-# Run Claude Code in a sandboxed Podman container.
+# claude-sandbox — Isolated sandbox environments for Claude Code.
+#
+# Creates sandboxes in ~/sandboxes/ with git clone --shared for
+# disk-efficient code isolation, runs Claude in a Podman container
+# with full dotfiles, and manages tmux sessions with a 3-pane layout.
 #
 # Usage:
-#   claude-sandbox [-p PROJECT]... [BASE_IMAGE] [-- claude args...]
-#
-# With no arguments, enters interactive mode: prompts for a session name
-# and presents a searchable project list via fzf. Any other flag disables
-# interactive mode.
-#
-# Examples:
-#   claude-sandbox                                  # interactive mode
-#   claude-sandbox -p bootc                        # mounts ~/projects/bootc
-#   claude-sandbox -p bootc/my-branch              # mounts ~/worktrees/bootc/my-branch
-#   claude-sandbox -p bootc -p infra -- "fix bug"
+#   claude-sandbox [<name>]          # create a new sandbox (interactive)
+#   claude-sandbox commit <name>     # review + pull changes back to host
+#   claude-sandbox delete <name>     # tear down sandbox
+#   claude-sandbox list              # list existing sandboxes
+#   claude-sandbox --help            # usage
 #
 
 set -euo pipefail
@@ -22,128 +20,109 @@ IMAGE_NAME="claude-sandbox"
 DEFAULT_BASE="quay.io/fedora/fedora:43"
 CONTAINERFILE="$(dirname "$(readlink -f "$0")")/../Claude.containerfile"
 
-BASE_IMAGE="$DEFAULT_BASE"
-CLAUDE_ARGS=()
-EXTRA_VOLUMES=()
-INTERACTIVE=true
-
 PROJECTS_DIR="$HOME/projects"
-WORKTREES_DIR="$HOME/worktrees"
+SANDBOXES_DIR="$HOME/sandboxes"
+CONTAINER_HOME="/home/claude"
 
-# Resolve a project spec to an absolute path.
-# "bootc" -> ~/projects/bootc, "bootc/branch" -> ~/worktrees/bootc/branch
-resolve_project() {
-    local spec="$1"
-    local path
-    if [[ "$spec" == */* ]]; then
-        path="$WORKTREES_DIR/$spec"
-    else
-        path="$PROJECTS_DIR/$spec"
-    fi
-    if [[ ! -d "$path" ]]; then
-        echo "Error: project path does not exist: $path" >&2
-        exit 1
-    fi
-    echo "$path"
+# ─── Usage ──────────────────────────────────────────────────────────────────
+
+usage() {
+    cat <<'EOF'
+Usage:
+  claude-sandbox [<name>]          Create a new sandbox (interactive)
+  claude-sandbox commit <name>     Review + pull changes back to host
+  claude-sandbox delete <name>     Tear down sandbox, container, tmux session
+  claude-sandbox list              List existing sandboxes
+
+Options:
+  -h, --help                       Show this help message
+EOF
 }
 
-# Parse arguments: -p for extra projects, first non-flag arg is the base image,
-# everything after -- is passed to claude
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        -h|--help)
-            echo "Usage: claude-sandbox [-p PROJECT]... [BASE_IMAGE] [-- claude args...]"
-            echo ""
-            echo "With no arguments, enters interactive mode: prompts for a session"
-            echo "name and presents a searchable project list via fzf. Any other"
-            echo "flag disables interactive mode."
-            echo ""
-            echo "  -p, --project PROJECT"
-            echo "                    Mount an additional project (repeatable)."
-            echo "                    'name' resolves to ~/projects/name."
-            echo "                    'name/branch' resolves to ~/worktrees/name/branch."
-            echo "  BASE_IMAGE        Container base image (default: $DEFAULT_BASE)"
-            echo "                    Use a project-specific image to include dependencies."
-            echo "  -- args...        Arguments passed directly to claude"
-            exit 0
-            ;;
-        -p|--project)
-            INTERACTIVE=false
-            shift
-            [[ $# -eq 0 ]] && { echo "Error: -p requires an argument" >&2; exit 1; }
-            EXTRA_VOLUMES+=("$(resolve_project "$1")")
-            shift
-            ;;
-        --)
-            INTERACTIVE=false
-            shift
-            CLAUDE_ARGS=("$@")
-            break
-            ;;
-        *)
-            INTERACTIVE=false
-            BASE_IMAGE="$1"
-            shift
-            ;;
-    esac
-done
+# ─── Helpers ────────────────────────────────────────────────────────────────
 
-# Interactive mode: prompt for session name and select projects via fzf
-if [[ "$INTERACTIVE" == true ]]; then
-    # Auto-detect current project and session name from PWD
-    CURRENT_PROJECT=""
-    DEFAULT_SESSION=""
-    if [[ "$PWD" =~ $WORKTREES_DIR/([^/]+)/([^/]+) ]]; then
-        CURRENT_PROJECT="${BASH_REMATCH[1]}"
-        DEFAULT_SESSION="${BASH_REMATCH[2]}"
-    elif [[ "$PWD" =~ $PROJECTS_DIR/([^/]+) ]]; then
-        CURRENT_PROJECT="${BASH_REMATCH[1]}"
+die() { echo "Error: $*" >&2; exit 1; }
+
+validate_name() {
+    local name="$1"
+    [[ -z "$name" ]] && die "sandbox name must be non-empty"
+    [[ "$name" =~ [[:space:]/] ]] && die "sandbox name must not contain spaces or slashes"
+}
+
+container_name() { echo "claude-sandbox-$1"; }
+tmux_session()   { echo "sandbox/$1"; }
+
+# Build or reuse the sandbox container image
+build_image() {
+    local base_image="${1:-$DEFAULT_BASE}"
+    local image_tag="${IMAGE_NAME}:$(echo "$base_image" | md5sum | cut -c1-12)"
+
+    if ! podman image exists "$image_tag" 2>/dev/null; then
+        echo "Building sandbox image from $base_image..."
+        podman build \
+            --build-arg "BASE_IMAGE=$base_image" \
+            -t "$image_tag" \
+            -f "$CONTAINERFILE" \
+            "$(dirname "$CONTAINERFILE")"
+    fi
+    echo "$image_tag"
+}
+
+# ─── cmd_create ─────────────────────────────────────────────────────────────
+
+cmd_create() {
+    local name="${1:-}"
+
+    # Auto-detect sandbox name from PWD
+    local default_name=""
+    if [[ "$PWD" =~ $PROJECTS_DIR/([^/]+) ]]; then
+        default_name="${BASH_REMATCH[1]}"
     fi
 
-    # Prompt for session name (prepopulate if detected)
-    read -r -e -i "$DEFAULT_SESSION" -p "Session name (worktree branch): " SESSION_NAME
-    if [[ -z "$SESSION_NAME" || "$SESSION_NAME" =~ [[:space:]] ]]; then
-        echo "Error: session name must be non-empty and contain no spaces" >&2
-        exit 1
+    # Prompt for sandbox name if not provided
+    if [[ -z "$name" ]]; then
+        read -r -e -i "$default_name" -p "Sandbox name: " name
     fi
-    if ! git check-ref-format --branch "$SESSION_NAME" >/dev/null 2>&1; then
-        echo "Error: '$SESSION_NAME' is not a valid branch name" >&2
-        exit 1
-    fi
+    validate_name "$name"
+
+    local sandbox_dir="$SANDBOXES_DIR/$name"
+    [[ -d "$sandbox_dir" ]] && die "sandbox '$name' already exists — use 'claude-sandbox delete $name' first"
 
     # Enumerate git projects in ~/projects
-    GIT_PROJECTS=()
+    local git_projects=()
     for dir in "$PROJECTS_DIR"/*/; do
         [[ -d "$dir" ]] || continue
         if git -C "$dir" rev-parse --git-dir >/dev/null 2>&1; then
-            GIT_PROJECTS+=("$(basename "$dir")")
+            git_projects+=("$(basename "$dir")")
         fi
     done
-    if [[ ${#GIT_PROJECTS[@]} -eq 0 ]]; then
-        echo "Error: no git projects found in $PROJECTS_DIR" >&2
-        exit 1
+    [[ ${#git_projects[@]} -eq 0 ]] && die "no git projects found in $PROJECTS_DIR"
+
+    # Sort current project to top and pre-select it
+    local current_project=""
+    if [[ "$PWD" =~ $PROJECTS_DIR/([^/]+) ]]; then
+        current_project="${BASH_REMATCH[1]}"
     fi
 
-    # Sort current project to top of list and pre-select it
-    FZF_ARGS=(--multi --reverse --header="Select projects (TAB to toggle, ENTER to confirm)")
-    if [[ -n "$CURRENT_PROJECT" ]]; then
-        SORTED_PROJECTS=("$CURRENT_PROJECT")
-        for p in "${GIT_PROJECTS[@]}"; do
-            [[ "$p" != "$CURRENT_PROJECT" ]] && SORTED_PROJECTS+=("$p")
+    local fzf_args=(--multi --reverse --header="Select projects (TAB to toggle, ENTER to confirm)")
+    if [[ -n "$current_project" ]]; then
+        local sorted=("$current_project")
+        for p in "${git_projects[@]}"; do
+            [[ "$p" != "$current_project" ]] && sorted+=("$p")
         done
-        GIT_PROJECTS=("${SORTED_PROJECTS[@]}")
-        FZF_ARGS+=(--bind 'start:toggle')
+        git_projects=("${sorted[@]}")
+        fzf_args+=(--bind 'start:toggle')
     fi
 
-    # Present projects via fzf for multi-select
-    SELECTED=$(printf '%s\n' "${GIT_PROJECTS[@]}" | fzf "${FZF_ARGS[@]}") || true
+    local selected
+    selected=$(printf '%s\n' "${git_projects[@]}" | fzf "${fzf_args[@]}") || true
 
-    # Ensure current project is always included in selection
-    if [[ -n "$CURRENT_PROJECT" ]] && ! grep -qxF "$CURRENT_PROJECT" <<< "$SELECTED"; then
-        SELECTED="$CURRENT_PROJECT"${SELECTED:+$'\n'"$SELECTED"}
+    # Ensure current project is always included
+    if [[ -n "$current_project" ]] && ! grep -qxF "$current_project" <<< "$selected"; then
+        selected="$current_project"${selected:+$'\n'"$selected"}
     fi
 
-    if [[ -z "$SELECTED" ]]; then
+    if [[ -z "$selected" ]]; then
         echo "No projects selected."
         exit 0
     fi
@@ -151,144 +130,356 @@ if [[ "$INTERACTIVE" == true ]]; then
     echo "Selected projects:"
     while IFS= read -r p; do
         echo "  - $p"
-    done <<< "$SELECTED"
+    done <<< "$selected"
 
-    # Create worktrees for selected projects and populate EXTRA_VOLUMES
-    WORKTREE_SUCCESS=0
+    # Create sandbox directory
+    mkdir -p "$sandbox_dir"
+
+    # Clone projects with --shared
+    local clone_success=0
+    local primary_project=""
     while IFS= read -r project; do
-        WORKTREE_PATH="$WORKTREES_DIR/$project/$SESSION_NAME"
-        PROJECT_ROOT="$PROJECTS_DIR/$project"
+        local project_root="$PROJECTS_DIR/$project"
+        local clone_path="$sandbox_dir/$project"
 
-        if [[ -d "$WORKTREE_PATH" ]]; then
-            echo "Reusing existing worktree: $WORKTREE_PATH"
-            EXTRA_VOLUMES+=("$WORKTREE_PATH")
-            WORKTREE_SUCCESS=$((WORKTREE_SUCCESS + 1))
+        if ! git clone --shared "$project_root" "$clone_path" 2>&1; then
+            echo "Warning: failed to clone $project, skipping" >&2
             continue
         fi
 
-        if ! git -C "$PROJECT_ROOT" worktree add "$WORKTREE_PATH" 2>&1; then
-            echo "Warning: failed to create worktree for $project, skipping" >&2
-            continue
+        # Copy .claude directory and CLAUDE.md from project root
+        if [[ -d "$project_root/.claude" ]]; then
+            cp -r "$project_root/.claude" "$clone_path/"
+            echo "Copied .claude directory to $project clone"
+        fi
+        if [[ -f "$project_root/CLAUDE.md" ]]; then
+            cp "$project_root/CLAUDE.md" "$clone_path/"
+            echo "Copied CLAUDE.md to $project clone"
         fi
 
-        # Copy .claude directory and CLAUDE.md from project root if they exist
-        if [[ -d "$PROJECT_ROOT/.claude" ]]; then
-            cp -r "$PROJECT_ROOT/.claude" "$WORKTREE_PATH/"
-            echo "Copied .claude directory to $project worktree"
-        fi
-        if [[ -f "$PROJECT_ROOT/CLAUDE.md" ]]; then
-            cp "$PROJECT_ROOT/CLAUDE.md" "$WORKTREE_PATH/"
-            echo "Copied CLAUDE.md to $project worktree"
-        fi
+        [[ -z "$primary_project" ]] && primary_project="$project"
+        clone_success=$((clone_success + 1))
+    done <<< "$selected"
 
-        EXTRA_VOLUMES+=("$WORKTREE_PATH")
-        WORKTREE_SUCCESS=$((WORKTREE_SUCCESS + 1))
-    done <<< "$SELECTED"
-
-    if [[ "$WORKTREE_SUCCESS" -eq 0 ]]; then
-        echo "Error: all worktree creations failed" >&2
-        exit 1
+    if [[ "$clone_success" -eq 0 ]]; then
+        rm -rf "$sandbox_dir"
+        die "all project clones failed"
     fi
-fi
 
-# Tag includes a hash of the base image so different bases get different cached builds
-IMAGE_TAG="${IMAGE_NAME}:$(echo "$BASE_IMAGE" | md5sum | cut -c1-12)"
+    # Build/cache image
+    local image_tag
+    image_tag=$(build_image)
 
-# Build the image if it doesn't exist
-if ! podman image exists "$IMAGE_TAG" 2>/dev/null; then
-    echo "Building sandbox image from $BASE_IMAGE..."
-    podman build \
-        --build-arg "BASE_IMAGE=$BASE_IMAGE" \
-        -t "$IMAGE_TAG" \
-        -f "$CONTAINERFILE" \
-        "$(dirname "$CONTAINERFILE")"
-fi
+    # Source local.rc for Vertex/API environment variables
+    local localrc="$HOME/.local.rc"
+    if [[ -f "$localrc" ]]; then
+        # shellcheck disable=SC1090
+        source "$localrc"
+    fi
 
-# Source local.rc for Vertex/API environment variables
-LOCALRC="$HOME/.local.rc"
-if [[ -f "$LOCALRC" ]]; then
-    # shellcheck disable=SC1090
-    source "$LOCALRC"
-fi
+    # Auto-detect devices to pass through
+    local device_args=()
+    for dev in /dev/fuse /dev/net/tun /dev/kvm; do
+        [[ -e "$dev" ]] && device_args+=(--device "$dev")
+    done
 
-# Map host credentials path to container path for GOOGLE_APPLICATION_CREDENTIALS
-CONTAINER_HOME="/home/claude"
-CONTAINER_GCLOUD_CREDS="$CONTAINER_HOME/.config/gcloud/application_default_credentials.json"
+    # Mount individual ~/.claude paths, skip local/
+    local claude_volume_args=()
+    for item in "$HOME/.claude"/* "$HOME/.claude"/.*; do
+        [[ -e "$item" ]] || continue
+        local item_name
+        item_name="$(basename "$item")"
+        [[ "$item_name" == "." || "$item_name" == ".." || "$item_name" == "local" ]] && continue
+        claude_volume_args+=(-v "$item":"$CONTAINER_HOME/.claude/$item_name")
+    done
 
-CONTAINER_NAME="claude-$(basename "$PWD")-$$"
+    # Locate user's git config
+    local gitconfig=""
+    for f in "$HOME/.gitconfig" "$HOME/.config/git/config"; do
+        [[ -f "$f" ]] && gitconfig="$f" && break
+    done
 
-# Clean up container on exit
-cleanup() {
-    podman rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+    local cname
+    cname="$(container_name "$name")"
+
+    # Create persistent container
+    podman create \
+        --name "$cname" \
+        --init \
+        --userns=keep-id \
+        --security-opt=no-new-privileges \
+        --security-opt label=disable \
+        -v "$sandbox_dir":"$sandbox_dir" \
+        -v "$PROJECTS_DIR":"$PROJECTS_DIR":ro \
+        "${claude_volume_args[@]}" \
+        ${gitconfig:+-v "$gitconfig":"$CONTAINER_HOME/.gitconfig":ro} \
+        -v "$HOME/.claude.json":"$CONTAINER_HOME/.claude.json" \
+        -v "$HOME/.claude.json.backup":"$CONTAINER_HOME/.claude.json.backup" \
+        ${GOOGLE_APPLICATION_CREDENTIALS:+-v "$GOOGLE_APPLICATION_CREDENTIALS":"$CONTAINER_HOME/.config/gcloud/application_default_credentials.json":ro} \
+        "${device_args[@]}" \
+        ${ANTHROPIC_API_KEY:+-e ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY"} \
+        ${CLAUDE_CODE_USE_VERTEX:+-e CLAUDE_CODE_USE_VERTEX="$CLAUDE_CODE_USE_VERTEX"} \
+        ${CLOUD_ML_REGION:+-e CLOUD_ML_REGION="$CLOUD_ML_REGION"} \
+        ${ANTHROPIC_VERTEX_PROJECT_ID:+-e ANTHROPIC_VERTEX_PROJECT_ID="$ANTHROPIC_VERTEX_PROJECT_ID"} \
+        ${ANTHROPIC_MODEL:+-e ANTHROPIC_MODEL="$ANTHROPIC_MODEL"} \
+        ${GOOGLE_CLOUD_PROJECT:+-e GOOGLE_CLOUD_PROJECT="$GOOGLE_CLOUD_PROJECT"} \
+        ${GOOGLE_APPLICATION_CREDENTIALS:+-e GOOGLE_APPLICATION_CREDENTIALS="$CONTAINER_HOME/.config/gcloud/application_default_credentials.json"} \
+        "$image_tag" >/dev/null
+
+    # Start the container
+    podman start "$cname" >/dev/null
+    podman wait --condition=running "$cname" >/dev/null
+
+    # Set up git safe.directory
+    podman exec "$cname" \
+        git config --global --add safe.directory '*' 2>/dev/null || true
+
+    # Create tmux session with 3-pane layout
+    local session
+    session="$(tmux_session "$name")"
+    local primary_dir="$sandbox_dir/$primary_project"
+
+    tmux new-session -ds "$session" -c "$primary_dir"
+    tmux rename-window -t "$session:1" sandbox
+
+    # Pane 1 (top): shell for nvim
+    tmux send-keys -t "$session:1.1" \
+        "podman exec -it -e TERM=$TERM -w '$primary_dir' '$cname' bash -l" Enter
+
+    # Bottom 50% split
+    tmux split-window -v -l 50% -t "$session:1"
+
+    # Pane 3 (bottom-right): shell
+    tmux split-window -h -l 50% -t "$session:1.2"
+    tmux send-keys -t "$session:1.3" \
+        "podman exec -it -e TERM=$TERM -w '$primary_dir' '$cname' bash -l" Enter
+
+    # Pane 2 (bottom-left): claude
+    tmux send-keys -t "$session:1.2" \
+        "podman exec -it -e TERM=$TERM -w '$primary_dir' '$cname' bash -lc 'source ~/.bashrc && exec claude --dangerously-skip-permissions'" Enter
+
+    # Focus top pane
+    tmux select-pane -t "$session:1.1"
+
+    echo ""
+    echo "Sandbox '$name' created."
+    echo "  Directory:  $sandbox_dir"
+    echo "  Container:  $cname"
+    echo "  Session:    $session"
+
+    # Attach or switch to the tmux session
+    if [[ -n "${TMUX:-}" ]]; then
+        tmux switch-client -t "$session"
+    else
+        tmux attach-session -t "$session"
+    fi
 }
-trap cleanup EXIT
 
-# Auto-detect devices to pass through
-DEVICE_ARGS=()
-for dev in /dev/fuse /dev/net/tun /dev/kvm; do
-    [[ -e "$dev" ]] && DEVICE_ARGS+=(--device "$dev")
-done
+# ─── cmd_commit ─────────────────────────────────────────────────────────────
 
-# Build volume args for extra directories
-VOLUME_ARGS=()
-for vol in "${EXTRA_VOLUMES[@]}"; do
-    VOLUME_ARGS+=(-v "$vol":"$vol")
-done
+cmd_commit() {
+    local name="${1:-}"
+    [[ -z "$name" ]] && die "usage: claude-sandbox commit <name>"
+    validate_name "$name"
 
-# Mount individual ~/.claude paths to avoid shadowing the container's
-# claude installation at ~/.claude/local/
-CLAUDE_VOLUME_ARGS=()
-for item in "$HOME/.claude"/* "$HOME/.claude"/.*; do
-    [[ -e "$item" ]] || continue
-    name="$(basename "$item")"
-    [[ "$name" == "." || "$name" == ".." || "$name" == "local" ]] && continue
-    CLAUDE_VOLUME_ARGS+=(-v "$item":"$CONTAINER_HOME/.claude/$name")
-done
+    local sandbox_dir="$SANDBOXES_DIR/$name"
+    [[ -d "$sandbox_dir" ]] || die "sandbox '$name' does not exist"
 
-# Locate user's git config
-GITCONFIG=""
-for f in "$HOME/.gitconfig" "$HOME/.config/git/config"; do
-    [[ -f "$f" ]] && GITCONFIG="$f" && break
-done
+    local project_count=0
+    for project_dir in "$sandbox_dir"/*/; do
+        [[ -d "$project_dir" ]] || continue
+        local project
+        project="$(basename "$project_dir")"
+        local host_project="$PROJECTS_DIR/$project"
 
-# Create the container with sleep infinity to keep it alive
-podman create \
-    --name "$CONTAINER_NAME" \
-    --init \
-    --userns=keep-id \
-    --security-opt=no-new-privileges \
-    --security-opt label=disable \
-    -v "$(pwd)":"$(pwd)" \
-    -v "$PROJECTS_DIR":"$PROJECTS_DIR" \
-    "${VOLUME_ARGS[@]}" \
-    "${CLAUDE_VOLUME_ARGS[@]}" \
-    ${GITCONFIG:+-v "$GITCONFIG":"$CONTAINER_HOME/.gitconfig":ro} \
-    -v "$HOME/.claude.json":"$CONTAINER_HOME/.claude.json" \
-    -v "$HOME/.claude.json.backup":"$CONTAINER_HOME/.claude.json.backup" \
-    ${GOOGLE_APPLICATION_CREDENTIALS:+-v "$GOOGLE_APPLICATION_CREDENTIALS":"$CONTAINER_GCLOUD_CREDS":ro} \
-    "${DEVICE_ARGS[@]}" \
-    ${ANTHROPIC_API_KEY:+-e ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY"} \
-    ${CLAUDE_CODE_USE_VERTEX:+-e CLAUDE_CODE_USE_VERTEX="$CLAUDE_CODE_USE_VERTEX"} \
-    ${CLOUD_ML_REGION:+-e CLOUD_ML_REGION="$CLOUD_ML_REGION"} \
-    ${ANTHROPIC_VERTEX_PROJECT_ID:+-e ANTHROPIC_VERTEX_PROJECT_ID="$ANTHROPIC_VERTEX_PROJECT_ID"} \
-    ${ANTHROPIC_MODEL:+-e ANTHROPIC_MODEL="$ANTHROPIC_MODEL"} \
-    ${GOOGLE_CLOUD_PROJECT:+-e GOOGLE_CLOUD_PROJECT="$GOOGLE_CLOUD_PROJECT"} \
-    ${GOOGLE_APPLICATION_CREDENTIALS:+-e GOOGLE_APPLICATION_CREDENTIALS="$CONTAINER_GCLOUD_CREDS"} \
-    "$IMAGE_TAG" >/dev/null
+        if [[ ! -d "$host_project" ]]; then
+            echo "Warning: host project $host_project not found, skipping $project" >&2
+            continue
+        fi
 
-# Start the container
-podman start "$CONTAINER_NAME" >/dev/null
+        local remote_name="sandbox-$name"
 
-# Wait for the container to be running
-podman wait --condition=running "$CONTAINER_NAME" >/dev/null
+        # Add git remote pointing to the sandbox clone
+        if ! git -C "$host_project" remote get-url "$remote_name" >/dev/null 2>&1; then
+            git -C "$host_project" remote add "$remote_name" "$project_dir"
+        fi
+        git -C "$host_project" fetch "$remote_name"
 
-# Set up git safe.directory to avoid ownership warnings from UID mapping
-# Use '*' to trust all directories since ~/projects is fully mounted
-podman exec "$CONTAINER_NAME" \
-    git config --global --add safe.directory '*' 2>/dev/null || true
+        # Determine the sandbox branch (usually HEAD)
+        local sandbox_head
+        sandbox_head="$(git -C "$project_dir" rev-parse HEAD 2>/dev/null)" || continue
+        local host_head
+        host_head="$(git -C "$host_project" rev-parse HEAD 2>/dev/null)" || continue
 
-# Exec into the container with a proper interactive TTY
-# Use bash -lc to source the shell profile so the claude install's PATH is picked up
-podman exec -it -e TERM="$TERM" \
-    -w "$(pwd)" "$CONTAINER_NAME" \
-    bash -lc 'source ~/.bashrc && exec claude --dangerously-skip-permissions "$@"' bash "${CLAUDE_ARGS[@]}"
+        if [[ "$sandbox_head" == "$host_head" ]]; then
+            echo "[$project] No new commits."
+            continue
+        fi
+
+        echo ""
+        echo "━━━ $project ━━━"
+        echo ""
+        echo "New commits:"
+        git -C "$host_project" log --oneline "HEAD..$remote_name/HEAD" 2>/dev/null || \
+            git -C "$host_project" log --oneline "$host_head..$sandbox_head"
+        echo ""
+        echo "Diff summary:"
+        git -C "$host_project" diff --stat "HEAD...$remote_name/HEAD" 2>/dev/null || \
+            git -C "$host_project" diff --stat "$host_head...$sandbox_head"
+        echo ""
+
+        while true; do
+            read -r -n 1 -p "(c)herry-pick, (m)erge, (d)iff, (s)kip? " action
+            echo ""
+            case "$action" in
+                c)
+                    # Cherry-pick commits one by one
+                    local commits
+                    commits=$(git -C "$host_project" rev-list --reverse "HEAD..$remote_name/HEAD" 2>/dev/null || \
+                        git -C "$host_project" rev-list --reverse "$host_head..$sandbox_head")
+                    for commit in $commits; do
+                        echo "Cherry-picking $(git -C "$host_project" log --oneline -1 "$commit")..."
+                        if ! git -C "$host_project" cherry-pick "$commit"; then
+                            echo "Cherry-pick conflict — resolve manually in $host_project"
+                            break
+                        fi
+                    done
+                    break
+                    ;;
+                m)
+                    local merge_ref
+                    merge_ref="$remote_name/HEAD"
+                    if ! git -C "$host_project" rev-parse "$merge_ref" >/dev/null 2>&1; then
+                        merge_ref="$sandbox_head"
+                    fi
+                    if ! git -C "$host_project" merge "$merge_ref"; then
+                        echo "Merge conflict — resolve manually in $host_project"
+                    fi
+                    break
+                    ;;
+                d)
+                    git -C "$host_project" diff "HEAD...$remote_name/HEAD" 2>/dev/null || \
+                        git -C "$host_project" diff "$host_head...$sandbox_head"
+                    ;;
+                s)
+                    echo "Skipping $project."
+                    break
+                    ;;
+                *)
+                    echo "Invalid option."
+                    ;;
+            esac
+        done
+
+        project_count=$((project_count + 1))
+    done
+
+    if [[ "$project_count" -eq 0 ]]; then
+        echo "No projects found in sandbox '$name'."
+    fi
+}
+
+# ─── cmd_delete ─────────────────────────────────────────────────────────────
+
+cmd_delete() {
+    local name="${1:-}"
+    [[ -z "$name" ]] && die "usage: claude-sandbox delete <name>"
+    validate_name "$name"
+
+    local sandbox_dir="$SANDBOXES_DIR/$name"
+    local cname
+    cname="$(container_name "$name")"
+    local session
+    session="$(tmux_session "$name")"
+
+    # Kill tmux session
+    tmux kill-session -t "$session" 2>/dev/null || true
+
+    # Remove container
+    podman rm -f "$cname" 2>/dev/null || true
+
+    # Remove git remotes from host projects
+    local remote_name="sandbox-$name"
+    if [[ -d "$sandbox_dir" ]]; then
+        for project_dir in "$sandbox_dir"/*/; do
+            [[ -d "$project_dir" ]] || continue
+            local project
+            project="$(basename "$project_dir")"
+            local host_project="$PROJECTS_DIR/$project"
+            if [[ -d "$host_project" ]]; then
+                git -C "$host_project" remote remove "$remote_name" 2>/dev/null || true
+            fi
+        done
+    fi
+
+    # Remove sandbox directory
+    rm -rf "$sandbox_dir"
+
+    echo "Sandbox '$name' deleted."
+}
+
+# ─── cmd_list ───────────────────────────────────────────────────────────────
+
+cmd_list() {
+    if [[ ! -d "$SANDBOXES_DIR" ]] || [[ -z "$(ls -A "$SANDBOXES_DIR" 2>/dev/null)" ]]; then
+        echo "No sandboxes found."
+        return
+    fi
+
+    printf "%-20s %-15s %-12s %s\n" "NAME" "CONTAINER" "TMUX" "PROJECTS"
+    printf "%-20s %-15s %-12s %s\n" "────" "─────────" "────" "────────"
+
+    for sandbox_dir in "$SANDBOXES_DIR"/*/; do
+        [[ -d "$sandbox_dir" ]] || continue
+        local name
+        name="$(basename "$sandbox_dir")"
+        local cname
+        cname="$(container_name "$name")"
+        local session
+        session="$(tmux_session "$name")"
+
+        # Container status
+        local container_status="absent"
+        if podman inspect --format '{{.State.Status}}' "$cname" >/dev/null 2>&1; then
+            container_status="$(podman inspect --format '{{.State.Status}}' "$cname")"
+        fi
+
+        # Tmux status
+        local tmux_status="none"
+        if tmux has-session -t="$session" 2>/dev/null; then
+            tmux_status="active"
+        fi
+
+        # Projects
+        local projects=""
+        for project_dir in "$sandbox_dir"/*/; do
+            [[ -d "$project_dir" ]] || continue
+            projects+="$(basename "$project_dir") "
+        done
+
+        printf "%-20s %-15s %-12s %s\n" "$name" "$container_status" "$tmux_status" "${projects% }"
+    done
+}
+
+# ─── Subcommand dispatch ───────────────────────────────────────────────────
+
+case "${1:-}" in
+    -h|--help)
+        usage
+        exit 0
+        ;;
+    commit)
+        shift
+        cmd_commit "$@"
+        ;;
+    delete)
+        shift
+        cmd_delete "$@"
+        ;;
+    list)
+        cmd_list
+        ;;
+    *)
+        cmd_create "$@"
+        ;;
+esac
