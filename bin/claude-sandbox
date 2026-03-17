@@ -14,7 +14,7 @@
 #   claude-sandbox --help            # usage
 #
 
-set -euo pipefail
+set -euxo pipefail
 
 IMAGE_NAME="claude-sandbox"
 DEFAULT_BASE="quay.io/fedora/fedora:43"
@@ -45,8 +45,12 @@ die() { echo "Error: $*" >&2; exit 1; }
 
 validate_name() {
     local name="$1"
-    [[ -z "$name" ]] && die "sandbox name must be non-empty"
-    [[ "$name" =~ [[:space:]/] ]] && die "sandbox name must not contain spaces or slashes"
+    if [[ -z "$name" ]]; then
+        die "sandbox name must be non-empty"
+    fi
+    if [[ "$name" =~ [[:space:]/] ]]; then
+        die "sandbox name must not contain spaces or slashes"
+    fi
 }
 
 container_name() { echo "claude-sandbox-$1"; }
@@ -86,7 +90,9 @@ cmd_create() {
     validate_name "$name"
 
     local sandbox_dir="$SANDBOXES_DIR/$name"
-    [[ -d "$sandbox_dir" ]] && die "sandbox '$name' already exists — use 'claude-sandbox delete $name' first"
+    if [[ -d "$sandbox_dir" ]]; then
+        die "sandbox '$name' already exists — use 'claude-sandbox delete $name' first"
+    fi
 
     # Enumerate git projects in ~/projects
     local git_projects=()
@@ -96,7 +102,9 @@ cmd_create() {
             git_projects+=("$(basename "$dir")")
         fi
     done
-    [[ ${#git_projects[@]} -eq 0 ]] && die "no git projects found in $PROJECTS_DIR"
+    if [[ ${#git_projects[@]} -eq 0 ]]; then
+        die "no git projects found in $PROJECTS_DIR"
+    fi
 
     # Sort current project to top and pre-select it
     local current_project=""
@@ -108,7 +116,9 @@ cmd_create() {
     if [[ -n "$current_project" ]]; then
         local sorted=("$current_project")
         for p in "${git_projects[@]}"; do
-            [[ "$p" != "$current_project" ]] && sorted+=("$p")
+            if [[ "$p" != "$current_project" ]]; then
+                sorted+=("$p")
+            fi
         done
         git_projects=("${sorted[@]}")
         fzf_args+=(--bind 'start:toggle')
@@ -157,7 +167,9 @@ cmd_create() {
             echo "Copied CLAUDE.md to $project clone"
         fi
 
-        [[ -z "$primary_project" ]] && primary_project="$project"
+        if [[ -z "$primary_project" ]]; then
+            primary_project="$project"
+        fi
         clone_success=$((clone_success + 1))
     done <<< "$selected"
 
@@ -180,7 +192,9 @@ cmd_create() {
     # Auto-detect devices to pass through
     local device_args=()
     for dev in /dev/fuse /dev/net/tun /dev/kvm; do
-        [[ -e "$dev" ]] && device_args+=(--device "$dev")
+        if [[ -e "$dev" ]]; then
+            device_args+=(--device "$dev")
+        fi
     done
 
     # Mount individual ~/.claude paths, skip local/
@@ -189,14 +203,19 @@ cmd_create() {
         [[ -e "$item" ]] || continue
         local item_name
         item_name="$(basename "$item")"
-        [[ "$item_name" == "." || "$item_name" == ".." || "$item_name" == "local" ]] && continue
+        if [[ "$item_name" == "." || "$item_name" == ".." || "$item_name" == "local" ]]; then
+            continue
+        fi
         claude_volume_args+=(-v "$item":"$CONTAINER_HOME/.claude/$item_name")
     done
 
     # Locate user's git config
     local gitconfig=""
     for f in "$HOME/.gitconfig" "$HOME/.config/git/config"; do
-        [[ -f "$f" ]] && gitconfig="$f" && break
+        if [[ -f "$f" ]]; then
+            gitconfig="$f"
+            break
+        fi
     done
 
     local cname
@@ -279,11 +298,15 @@ cmd_create() {
 
 cmd_commit() {
     local name="${1:-}"
-    [[ -z "$name" ]] && die "usage: claude-sandbox commit <name>"
+    if [[ -z "$name" ]]; then
+        die "usage: claude-sandbox commit <name>"
+    fi
     validate_name "$name"
 
     local sandbox_dir="$SANDBOXES_DIR/$name"
-    [[ -d "$sandbox_dir" ]] || die "sandbox '$name' does not exist"
+    if [[ ! -d "$sandbox_dir" ]]; then
+        die "sandbox '$name' does not exist"
+    fi
 
     local project_count=0
     for project_dir in "$sandbox_dir"/*/; do
@@ -383,7 +406,9 @@ cmd_commit() {
 
 cmd_delete() {
     local name="${1:-}"
-    [[ -z "$name" ]] && die "usage: claude-sandbox delete <name>"
+    if [[ -z "$name" ]]; then
+        die "usage: claude-sandbox delete <name>"
+    fi
     validate_name "$name"
 
     local sandbox_dir="$SANDBOXES_DIR/$name"
