@@ -65,4 +65,4 @@ export SDKMAN_DIR="/home/chris/.sdkman"
 
 export GPG_TTY=$(tty)
 
-. "$HOME/.cargo/env"
+[[ -f "$HOME/.cargo/env" ]] && . "$HOME/.cargo/env"

@@ -35,7 +35,7 @@ if command -v pyenv 1>/dev/null 2>&1; then
 fi
 
 #rust
-. "$HOME/.cargo/env"
+[[ -f "$HOME/.cargo/env" ]] && . "$HOME/.cargo/env"
 
 export TMT_VERBOSE=1
 
