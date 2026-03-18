@@ -7,7 +7,7 @@
 # with full dotfiles, and manages tmux sessions with a 3-pane layout.
 #
 # Usage:
-#   claude-sandbox [<name>]          # create a new sandbox (interactive)
+#   claude-sandbox [<name>]          # create or resume a sandbox
 #   claude-sandbox commit <name>     # review + pull changes back to host
 #   claude-sandbox delete <name>     # tear down sandbox
 #   claude-sandbox list              # list existing sandboxes
@@ -29,7 +29,7 @@ CONTAINER_HOME="/home/claude"
 usage() {
     cat <<'EOF'
 Usage:
-  claude-sandbox [<name>]          Create a new sandbox (interactive)
+  claude-sandbox [<name>]          Create or resume a sandbox
   claude-sandbox commit <name>     Review + pull changes back to host
   claude-sandbox delete <name>     Tear down sandbox, container, tmux session
   claude-sandbox list              List existing sandboxes
@@ -91,7 +91,8 @@ cmd_create() {
 
     local sandbox_dir="$SANDBOXES_DIR/$name"
     if [[ -d "$sandbox_dir" ]]; then
-        die "sandbox '$name' already exists — use 'claude-sandbox delete $name' first"
+        cmd_resume "$name"
+        return
     fi
 
     # Enumerate git projects in ~/projects
@@ -296,6 +297,99 @@ cmd_create() {
 
     echo ""
     echo "Sandbox '$name' created."
+    echo "  Directory:  $sandbox_dir"
+    echo "  Container:  $cname"
+    echo "  Session:    $session"
+
+    # Attach or switch to the tmux session
+    if [[ -n "${TMUX:-}" ]]; then
+        tmux switch-client -t "$session"
+    else
+        tmux attach-session -t "$session"
+    fi
+}
+
+# ─── cmd_resume ─────────────────────────────────────────────────────────────
+
+cmd_resume() {
+    local name="$1"
+    validate_name "$name"
+
+    local sandbox_dir="$SANDBOXES_DIR/$name"
+    if [[ ! -d "$sandbox_dir" ]]; then
+        die "sandbox '$name' does not exist"
+    fi
+
+    local cname
+    cname="$(container_name "$name")"
+    local session
+    session="$(tmux_session "$name")"
+
+    # If tmux session already exists, just switch to it
+    if tmux has-session -t="$session" 2>/dev/null; then
+        echo "Switching to sandbox '$name'."
+        if [[ -n "${TMUX:-}" ]]; then
+            tmux switch-client -t "$session"
+        else
+            tmux attach-session -t "$session"
+        fi
+        return
+    fi
+
+    # Determine primary project (first directory in sandbox)
+    local primary_project=""
+    for project_dir in "$sandbox_dir"/*/; do
+        [[ -d "$project_dir" ]] || continue
+        primary_project="$(basename "$project_dir")"
+        break
+    done
+
+    if [[ -z "$primary_project" ]]; then
+        die "no projects found in sandbox '$name'"
+    fi
+
+    # Ensure container is running
+    local container_status=""
+    if podman inspect --format '{{.State.Status}}' "$cname" >/dev/null 2>&1; then
+        container_status="$(podman inspect --format '{{.State.Status}}' "$cname")"
+    fi
+
+    if [[ "$container_status" != "running" ]]; then
+        if [[ -z "$container_status" ]]; then
+            die "container '$cname' not found — use 'claude-sandbox delete $name' and recreate"
+        fi
+        echo "Starting container '$cname'..."
+        podman start "$cname" >/dev/null
+        podman wait --condition=running "$cname" >/dev/null
+    fi
+
+    # Recreate tmux session with 3-pane layout
+    local primary_dir="$sandbox_dir/$primary_project"
+
+    tmux new-session -ds "$session" -c "$primary_dir"
+    tmux rename-window -t "$session:1" sandbox
+
+    # Pane 1 (top): shell for nvim
+    tmux send-keys -t "$session:1.1" \
+        "podman exec -it -e TERM=$TERM -w '$primary_dir' '$cname' zsh -l" Enter
+
+    # Bottom 50% split
+    tmux split-window -v -l 50% -t "$session:1"
+
+    # Pane 3 (bottom-right): shell
+    tmux split-window -h -l 50% -t "$session:1.2"
+    tmux send-keys -t "$session:1.3" \
+        "podman exec -it -e TERM=$TERM -w '$primary_dir' '$cname' zsh -l" Enter
+
+    # Pane 2 (bottom-left): claude
+    tmux send-keys -t "$session:1.2" \
+        "podman exec -it -e TERM=$TERM -w '$primary_dir' '$cname' zsh -lc 'exec claude --dangerously-skip-permissions'" Enter
+
+    # Focus top pane
+    tmux select-pane -t "$session:1.1"
+
+    echo ""
+    echo "Sandbox '$name' resumed."
     echo "  Directory:  $sandbox_dir"
     echo "  Container:  $cname"
     echo "  Session:    $session"

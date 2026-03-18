@@ -343,6 +343,29 @@ MOCK
     chmod +x "$MOCK_BIN/tmux"
 }
 
+# Make podman inspect return "exited" status (container exists but stopped)
+mock_podman_container_exited() {
+    cat > "$MOCK_BIN/podman" <<'MOCK'
+#!/usr/bin/env bash
+echo "podman $*" >> "${MOCK_LOG_DIR}/podman.log"
+case "$1" in
+    image)
+        if [[ "${2:-}" == "exists" ]]; then exit 0; fi
+        ;;
+    inspect)
+        if [[ "$*" == *"State.Status"* ]]; then echo "exited"; fi
+        if [[ "$*" == *"State.Running"* ]]; then echo "false"; fi
+        ;;
+    create) echo "mock-container-id" ;;
+    start|stop|wait|exec) ;;
+    rm) ;;
+    *)  ;;
+esac
+exit 0
+MOCK
+    chmod +x "$MOCK_BIN/podman"
+}
+
 # Make podman inspect fail (container absent)
 mock_podman_container_absent() {
     cat > "$MOCK_BIN/podman" <<'MOCK'
@@ -627,14 +650,13 @@ test_create_multiple_projects() {
     assert_file_exists "$TEST_ROOT/home/sandboxes/multi-sb/proj-b" "proj-b clone"
 }
 
-test_create_duplicate_name_rejected() {
+test_create_existing_sandbox_resumes() {
     create_git_project "myproject"
-    mkdir -p "$TEST_ROOT/home/sandboxes/existing-sb"
+    create_sandbox_manually "existing-sb" "myproject"
 
-    local output exit_code
-    output=$(run_cmd "existing-sb" 2>&1) && exit_code=$? || exit_code=$?
-    assert_contains "$output" "already exists" "duplicate error" &&
-    assert_exit_code 1 $exit_code "duplicate exit code"
+    local output
+    output=$(run_cmd "existing-sb")
+    assert_contains "$output" "resumed" "resumes existing sandbox"
 }
 
 test_create_no_git_projects() {
@@ -1420,6 +1442,89 @@ test_name_with_dots() {
     assert_contains "$output" "Sandbox 'v1.2.3' created."
 }
 
+# ─── Tests: Resume ───────────────────────────────────────────────────────────
+
+test_resume_switches_to_existing_session() {
+    create_git_project "myproject"
+    create_sandbox_manually "active-resume" "myproject"
+    mock_tmux_session_exists
+
+    local output
+    output=$(run_cmd "active-resume")
+    assert_contains "$output" "Switching to sandbox 'active-resume'" "switch message" &&
+    assert_mock_called "tmux" "attach-session -t sandbox/active-resume" "attaches to session"
+}
+
+test_resume_restarts_exited_container() {
+    create_git_project "myproject"
+    create_sandbox_manually "exited-resume" "myproject"
+    mock_podman_container_exited
+
+    local output
+    output=$(run_cmd "exited-resume")
+    assert_contains "$output" "Starting container" "starts container" &&
+    assert_mock_called "podman" "start claude-sandbox-exited-resume" "podman start called" &&
+    assert_contains "$output" "resumed" "resumed message"
+}
+
+test_resume_creates_tmux_session() {
+    create_git_project "myproject"
+    create_sandbox_manually "tmux-resume" "myproject"
+
+    run_cmd "tmux-resume" >/dev/null
+    assert_mock_called "tmux" "new-session -ds sandbox/tmux-resume" "tmux new-session"
+}
+
+test_resume_creates_3_panes() {
+    create_git_project "myproject"
+    create_sandbox_manually "panes-resume" "myproject"
+
+    run_cmd "panes-resume" >/dev/null
+    local splits
+    splits=$(mock_call_count "tmux" "split-window")
+    assert_eq "2" "$splits" "split count"
+}
+
+test_resume_pane2_runs_claude() {
+    create_git_project "myproject"
+    create_sandbox_manually "claude-resume" "myproject"
+
+    run_cmd "claude-resume" >/dev/null
+    assert_mock_called "tmux" "send-keys -t sandbox/claude-resume:1.2.*claude --dangerously-skip-permissions" "pane 2 claude"
+}
+
+test_resume_container_absent_dies() {
+    create_git_project "myproject"
+    create_sandbox_manually "absent-resume" "myproject"
+    mock_podman_container_absent
+
+    local output exit_code
+    output=$(run_cmd "absent-resume" 2>&1) && exit_code=$? || exit_code=$?
+    assert_contains "$output" "not found" "container not found error" &&
+    assert_exit_code 1 $exit_code "exit code"
+}
+
+test_resume_no_projects_dies() {
+    mkdir -p "$TEST_ROOT/home/sandboxes/empty-resume"
+
+    local output exit_code
+    output=$(run_cmd "empty-resume" 2>&1) && exit_code=$? || exit_code=$?
+    assert_contains "$output" "no projects found" "no projects error" &&
+    assert_exit_code 1 $exit_code "exit code"
+}
+
+test_resume_output_summary() {
+    create_git_project "myproject"
+    create_sandbox_manually "summary-resume" "myproject"
+
+    local output
+    output=$(run_cmd "summary-resume")
+    assert_contains "$output" "Directory:" "directory in summary" &&
+    assert_contains "$output" "Container:" "container in summary" &&
+    assert_contains "$output" "Session:" "session in summary" &&
+    assert_contains "$output" "sandbox/summary-resume" "session name"
+}
+
 # ─── Main ────────────────────────────────────────────────────────────────────
 
 main() {
@@ -1459,7 +1564,7 @@ main() {
     echo "--- Create ---"
     run_test "create: basic sandbox" test_create_basic
     run_test "create: multiple projects" test_create_multiple_projects
-    run_test "create: duplicate name rejected" test_create_duplicate_name_rejected
+    run_test "create: existing sandbox resumes" test_create_existing_sandbox_resumes
     run_test "create: no git projects fails" test_create_no_git_projects
     run_test "create: skips non-git directories" test_create_skips_non_git_dirs
     run_test "create: no selection exits cleanly" test_create_no_selection_exits_cleanly
@@ -1543,6 +1648,17 @@ main() {
     echo "--- Naming ---"
     run_test "naming: container name format" test_container_name_format
     run_test "naming: tmux session name format" test_tmux_session_name_format
+
+    echo ""
+    echo "--- Resume ---"
+    run_test "resume: switches to existing tmux session" test_resume_switches_to_existing_session
+    run_test "resume: restarts exited container" test_resume_restarts_exited_container
+    run_test "resume: creates tmux session" test_resume_creates_tmux_session
+    run_test "resume: creates 3 panes" test_resume_creates_3_panes
+    run_test "resume: pane 2 runs claude" test_resume_pane2_runs_claude
+    run_test "resume: container absent dies" test_resume_container_absent_dies
+    run_test "resume: no projects dies" test_resume_no_projects_dies
+    run_test "resume: output summary" test_resume_output_summary
 
     echo ""
     echo "--- Edge Cases ---"
