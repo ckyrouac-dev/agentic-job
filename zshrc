@@ -1,7 +1,7 @@
-# Enter dev toolbox automatically if not already inside one
-if [[ ! -f /run/.toolboxenv ]]; then
-  exec toolbox enter dev
-fi
+# # Enter dev toolbox automatically if not already inside one
+# if [[ ! -f /run/.toolboxenv ]]; then
+#   exec toolbox enter dev
+# fi
 
 # Enable Powerlevel10k instant prompt. Should stay close to the top of ~/.zshrc.
 # Initialization code that may require console input (password prompts, [y/n]

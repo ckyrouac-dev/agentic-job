@@ -15,7 +15,6 @@ return {
         ensure_installed = {
           "bash-language-server",
           "clangd",
-          "codelldb",
           "delve",
           "gopls",
           "lua-language-server",

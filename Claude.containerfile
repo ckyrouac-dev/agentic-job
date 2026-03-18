@@ -3,7 +3,6 @@ FROM ${BASE_IMAGE}
 
 COPY claude-sandbox-packages /run/claude-sandbox-packages
 
-# System packages: dev tools + neovim deps + tmux deps
 RUN <<EOF
     dnf -y copr enable atim/lazygit
 
@@ -37,7 +36,7 @@ USER claude
 WORKDIR /home/claude
 RUN <<EOF
     mkdir -p ~/.config
-    dotfiles/setup.sh -v -m
+    dotfiles/setup.sh -v -z
 EOF
 
 # Install zsh/prezto config and plugins

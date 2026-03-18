@@ -79,7 +79,7 @@ function setup-zsh () {
   ln -s ~/dotfiles/zshrc ~/.zshrc
   ln -s ~/dotfiles/p10k.zsh ~/.p10k.zsh
   ~/dotfiles/setup.zsh
-  chsh -s /usr/bin/zsh
+  # chsh -s /usr/bin/zsh
 }
 
 function setup-git () {
