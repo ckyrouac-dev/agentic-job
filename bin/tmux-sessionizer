@@ -262,6 +262,15 @@ function init_session()
     tmux send-keys -t "$session_name:1.1" "nvim" Enter
 }
 
+function start_sandbox_container()
+{
+    local container="$1"
+    if ! podman inspect --format '{{.State.Running}}' "$container" 2>/dev/null | grep -q true; then
+        podman start "$container" >/dev/null
+        podman wait --condition=running "$container" >/dev/null
+    fi
+}
+
 function init_sandbox_session()
 {
     local dir=$1 session_name=$2
@@ -269,11 +278,7 @@ function init_sandbox_session()
     sandbox_name="$(basename "$dir")"
     container="claude-sandbox-${sandbox_name}"
 
-    # Start container if stopped
-    if ! podman inspect --format '{{.State.Running}}' "$container" 2>/dev/null | grep -q true; then
-        podman start "$container" >/dev/null
-        podman wait --condition=running "$container" >/dev/null
-    fi
+    start_sandbox_container "$container"
 
     primary_project="$(ls -1 "$dir" | head -1)"
     primary_dir="$dir/$primary_project"
@@ -299,6 +304,36 @@ function init_sandbox_session()
 
     # Focus top pane
     tmux select-pane -t "$session_name:1.1"
+}
+
+# Reconnect an existing sandbox tmux session after reboot.
+# Restarts the container if stopped and re-sends podman exec to each pane.
+function reconnect_sandbox_session()
+{
+    local session_name="$1"
+    local sandbox_name="${session_name#sandbox/}"
+    local container="claude-sandbox-${sandbox_name}"
+    local sandbox_dir="$HOME/sandboxes/$sandbox_name"
+
+    # If the container is already running, panes should be fine
+    if podman inspect --format '{{.State.Running}}' "$container" 2>/dev/null | grep -q true; then
+        return
+    fi
+
+    start_sandbox_container "$container"
+
+    local primary_project primary_dir
+    primary_project="$(ls -1 "$sandbox_dir" 2>/dev/null | head -1)"
+    [[ -n "$primary_project" ]] || return
+    primary_dir="$sandbox_dir/$primary_project"
+
+    # Re-send podman exec commands to each pane
+    tmux send-keys -t "$session_name:1.1" \
+        "podman exec -it -e TERM=$TERM -w '$primary_dir' '$container' zsh -l" Enter
+    tmux send-keys -t "$session_name:1.2" \
+        "podman exec -it -e TERM=$TERM -w '$primary_dir' '$container' zsh -lc 'exec claude --continue --dangerously-skip-permissions'" Enter
+    tmux send-keys -t "$session_name:1.3" \
+        "podman exec -it -e TERM=$TERM -w '$primary_dir' '$container' zsh -l" Enter
 }
 
 function switch-session()
@@ -359,6 +394,8 @@ function switch-session()
         else
             init_session "$selected" "$selected_name"
         fi
+    elif [[ "$selected_name" == sandbox/* ]]; then
+        reconnect_sandbox_session "$selected_name"
     fi
 
     tmux switch-client -t "$selected_name"
