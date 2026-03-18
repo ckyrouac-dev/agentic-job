@@ -430,6 +430,45 @@ cmd_delete() {
         die "sandbox '$name' does not exist"
     fi
 
+    # Check for uncommitted or unpulled changes
+    local dirty_projects=()
+    for project_dir in "$sandbox_dir"/*/; do
+        [[ -d "$project_dir" ]] || continue
+        local project
+        project="$(basename "$project_dir")"
+
+        # Check for uncommitted changes (staged, unstaged, or untracked)
+        if [[ -n "$(git -C "$project_dir" status --porcelain 2>/dev/null)" ]]; then
+            dirty_projects+=("$project (uncommitted changes)")
+            continue
+        fi
+
+        # Check for commits not in the host repo
+        local host_project="$PROJECTS_DIR/$project"
+        if [[ -d "$host_project" ]]; then
+            local sandbox_head host_head
+            sandbox_head="$(git -C "$project_dir" rev-parse HEAD 2>/dev/null)"
+            host_head="$(git -C "$host_project" rev-parse HEAD 2>/dev/null)"
+            if [[ -n "$sandbox_head" && -n "$host_head" && "$sandbox_head" != "$host_head" ]]; then
+                dirty_projects+=("$project (unpulled commits)")
+            fi
+        fi
+    done
+
+    if [[ ${#dirty_projects[@]} -gt 0 ]]; then
+        echo "Warning: sandbox '$name' has uncommitted work:"
+        for dp in "${dirty_projects[@]}"; do
+            echo "  - $dp"
+        done
+        echo ""
+        read -r -n 1 -p "Delete anyway? (y/N) " confirm
+        echo ""
+        if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
+            echo "Aborted."
+            exit 1
+        fi
+    fi
+
     local cname
     cname="$(container_name "$name")"
     local session
