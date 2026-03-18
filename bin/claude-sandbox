@@ -366,7 +366,7 @@ cmd_commit() {
         echo ""
 
         while true; do
-            read -r -n 1 -p "(c)herry-pick, (m)erge, (d)iff, (s)kip? " action
+            read -r -n 1 -p "(c)herry-pick, (r)ebase, (d)iff, (s)kip? " action
             echo ""
             case "$action" in
                 c)
@@ -383,14 +383,14 @@ cmd_commit() {
                     done
                     break
                     ;;
-                m)
-                    local merge_ref
-                    merge_ref="$remote_name/HEAD"
-                    if ! git -C "$host_project" rev-parse "$merge_ref" >/dev/null 2>&1; then
-                        merge_ref="$sandbox_head"
+                r)
+                    local rebase_ref
+                    rebase_ref="$remote_name/HEAD"
+                    if ! git -C "$host_project" rev-parse "$rebase_ref" >/dev/null 2>&1; then
+                        rebase_ref="$sandbox_head"
                     fi
-                    if ! git -C "$host_project" merge "$merge_ref"; then
-                        echo "Merge conflict — resolve manually in $host_project"
+                    if ! git -C "$host_project" rebase "$rebase_ref"; then
+                        echo "Rebase conflict — resolve manually in $host_project with 'git rebase --continue'"
                     fi
                     break
                     ;;
