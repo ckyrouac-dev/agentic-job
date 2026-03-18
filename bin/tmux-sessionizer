@@ -227,11 +227,29 @@ function get_sessions_with_status()
 # Get sandbox sessions with projects and Claude status as tab-separated columns
 # Output format: session_name\tdisplay_name\tprojects\tstatus
 # Field 1 is hidden (used for switching), fields 2-4 are displayed.
+function sandbox_has_uncommitted_changes()
+{
+    local sandbox_dir="$1"
+    for project_dir in "$sandbox_dir"/*/; do
+        [[ -d "$project_dir" ]] || continue
+        if [[ -n "$(git -C "$project_dir" status --porcelain 2>/dev/null)" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 function get_sandbox_sessions()
 {
     while IFS= read -r session; do
         [[ "$session" == sandbox/* ]] || continue
-        local display_name="${session#sandbox/}"
+        local sandbox_name="${session#sandbox/}"
+        local sandbox_dir="$HOME/sandboxes/$sandbox_name"
+        local dirty_marker=""
+        if [[ -d "$sandbox_dir" ]] && sandbox_has_uncommitted_changes "$sandbox_dir"; then
+            dirty_marker="* "
+        fi
+        local display_name="${dirty_marker}${sandbox_name}"
         local projects claude_status
         projects=$(get_projects_for_session "$session")
         claude_status=$(claude-session-status "$session" 2>/dev/null)
@@ -422,7 +440,11 @@ if [ "$ALL" = true ]; then
 
     if [[ -d "$HOME/sandboxes" ]]; then
         while IFS= read -r path; do
-            name="sandbox/$(basename "$path")"
+            local dirty_marker=""
+            if sandbox_has_uncommitted_changes "$path"; then
+                dirty_marker="* "
+            fi
+            name="${dirty_marker}sandbox/$(basename "$path")"
             entries+="${name}\t${path}\n"
         done < <(find ~/sandboxes -mindepth 1 -maxdepth 1 -type d)
     fi
