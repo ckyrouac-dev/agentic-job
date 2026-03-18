@@ -48,16 +48,18 @@ RUN /bin/zsh -c ' \
     for rcfile in ~/.zprezto/runcoms/^README.md(.N); do \
         ln -s "$rcfile" ~/.${rcfile:t}; \
     done && \
-    rm -f ~/.zshrc ~/.zpreztorc && \
+    rm -f ~/.zshrc ~/.zpreztorc ~/.bashrc && \
     ln -s ~/dotfiles/zshrc ~/.zshrc && \
     ln -s ~/dotfiles/zpreztorc ~/.zpreztorc && \
-    ln -s ~/dotfiles/p10k.zsh ~/.p10k.zsh'
+    ln -s ~/dotfiles/p10k.zsh ~/.p10k.zsh && \
+    ln -s ~/dotfiles/bashrc ~/.bashrc && \
+    touch ~/.local.rc'
 
 # Pre-install neovim plugins from lock file
 RUN nvim --headless "+Lazy! restore" +qa
 
 # Install Claude Code
 RUN curl -fsSL https://claude.ai/install.sh | bash
-RUN echo 'export PATH="$HOME/.local/bin:$PATH"' >> $HOME/.bashrc
+RUN echo 'export PATH="$HOME/.local/bin:$PATH"' >> $HOME/.local.rc
 
 CMD ["sleep", "infinity"]
