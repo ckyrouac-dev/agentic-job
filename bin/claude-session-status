@@ -169,8 +169,15 @@ function get_claude_status() {
 
     # Find claude pane in window 1
     local claude_pane
-    claude_pane=$(tmux list-panes -t "$session_name:1" -F "#{pane_id} #{pane_current_command}" 2>/dev/null | \
-        grep -m1 "claude" | awk '{print $1}')
+    if [[ "$session_name" == sandbox/* ]]; then
+        # Sandbox sessions run Claude inside podman (pane 1.2), so
+        # pane_current_command is "podman", not "claude". Use the
+        # known layout position directly.
+        claude_pane=$(tmux list-panes -t "$session_name:1.2" -F "#{pane_id}" 2>/dev/null | head -1)
+    else
+        claude_pane=$(tmux list-panes -t "$session_name:1" -F "#{pane_id} #{pane_current_command}" 2>/dev/null | \
+            grep -m1 "claude" | awk '{print $1}')
+    fi
 
     if [[ -z "$claude_pane" ]]; then
         echo ""
