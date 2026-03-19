@@ -2,16 +2,18 @@
 #
 # claude-sandbox — Isolated sandbox environments for Claude Code.
 #
-# Creates sandboxes in ~/sandboxes/ with git clone --shared for
-# disk-efficient code isolation, runs Claude in a Podman container
-# with full dotfiles, and manages tmux sessions with a 3-pane layout.
+# Creates sandboxes using Podman named volumes so sandbox code never
+# lives on the host filesystem. Projects are cloned inside the container
+# with git clone --shared (alternates point to the read-only ~/projects mount).
 #
 # Usage:
-#   claude-sandbox [<name>]          # create or resume a sandbox
-#   claude-sandbox commit <name>     # review + pull changes back to host
-#   claude-sandbox delete <name>     # tear down sandbox
-#   claude-sandbox list              # list existing sandboxes
-#   claude-sandbox --help            # usage
+#   claude-sandbox [<name>]          Create or resume a sandbox
+#   claude-sandbox pull <name>       Unlock, review + pull changes, re-lock
+#   claude-sandbox unlock <name>     Mount sandbox volume to host (for inspection)
+#   claude-sandbox lock <name>       Unmount sandbox volume from host
+#   claude-sandbox delete <name>     Tear down sandbox, container, tmux session
+#   claude-sandbox list              List existing sandboxes
+#   claude-sandbox --help            Usage
 #
 
 set -euo pipefail
@@ -23,6 +25,7 @@ CONTAINERFILE="$(dirname "$(readlink -f "$0")")/../Claude.containerfile"
 PROJECTS_DIR="$HOME/projects"
 SANDBOXES_DIR="$HOME/sandboxes"
 CONTAINER_HOME="/home/claude"
+SANDBOX_MOUNT="/sandbox"
 
 # ─── Usage ──────────────────────────────────────────────────────────────────
 
@@ -30,7 +33,9 @@ usage() {
     cat <<'EOF'
 Usage:
   claude-sandbox [<name>]          Create or resume a sandbox
-  claude-sandbox commit <name>     Review + pull changes back to host
+  claude-sandbox pull <name>       Unlock, review + pull changes, re-lock
+  claude-sandbox unlock <name>     Mount sandbox volume to host (for inspection)
+  claude-sandbox lock <name>       Unmount sandbox volume from host
   claude-sandbox delete <name>     Tear down sandbox, container, tmux session
   claude-sandbox list              List existing sandboxes
 
@@ -55,6 +60,25 @@ validate_name() {
 
 container_name() { echo "claude-sandbox-$1"; }
 tmux_session()   { echo "sandbox/$1"; }
+volume_name()    { echo "sandbox-$1"; }
+
+# Ensure the sandbox container is running; die if absent
+ensure_container_running() {
+    local cname="$1" name="$2"
+    local container_status=""
+    if podman inspect --format '{{.State.Status}}' "$cname" >/dev/null 2>&1; then
+        container_status="$(podman inspect --format '{{.State.Status}}' "$cname")"
+    fi
+
+    if [[ "$container_status" != "running" ]]; then
+        if [[ -z "$container_status" ]]; then
+            die "container '$cname' not found — use 'claude-sandbox delete $name' and recreate"
+        fi
+        echo "Starting container '$cname'..."
+        podman start "$cname" >/dev/null
+        podman wait --condition=running "$cname" >/dev/null
+    fi
+}
 
 # Build or reuse the sandbox container image
 build_image() {
@@ -143,41 +167,22 @@ cmd_create() {
         echo "  - $p"
     done <<< "$selected"
 
-    # Create sandbox directory
+    # Create metadata directory (no code — just a projects file)
     mkdir -p "$sandbox_dir"
 
-    # Clone projects with --shared
-    local clone_success=0
+    # Write project list to metadata file
     local primary_project=""
     while IFS= read -r project; do
-        local project_root="$PROJECTS_DIR/$project"
-        local clone_path="$sandbox_dir/$project"
-
-        if ! git clone --shared "$project_root" "$clone_path" 2>&1; then
-            echo "Warning: failed to clone $project, skipping" >&2
-            continue
-        fi
-
-        # Copy .claude directory and CLAUDE.md from project root
-        if [[ -d "$project_root/.claude" ]]; then
-            cp -r "$project_root/.claude" "$clone_path/"
-            echo "Copied .claude directory to $project clone"
-        fi
-        if [[ -f "$project_root/CLAUDE.md" ]]; then
-            cp "$project_root/CLAUDE.md" "$clone_path/"
-            echo "Copied CLAUDE.md to $project clone"
-        fi
-
         if [[ -z "$primary_project" ]]; then
             primary_project="$project"
         fi
-        clone_success=$((clone_success + 1))
     done <<< "$selected"
+    echo "$selected" > "$sandbox_dir/projects"
 
-    if [[ "$clone_success" -eq 0 ]]; then
-        rm -rf "$sandbox_dir"
-        die "all project clones failed"
-    fi
+    # Create Podman named volume
+    local vol
+    vol="$(volume_name "$name")"
+    podman volume create "$vol" >/dev/null
 
     # Build/cache image
     local image_tag
@@ -228,14 +233,14 @@ cmd_create() {
     local cname
     cname="$(container_name "$name")"
 
-    # Create persistent container
+    # Create persistent container — volume mounted at SANDBOX_MOUNT
     podman create \
         --name "$cname" \
         --init \
         --userns=keep-id \
         --security-opt=no-new-privileges \
         --security-opt label=disable \
-        -v "$sandbox_dir":"$sandbox_dir" \
+        -v "$vol":"$SANDBOX_MOUNT" \
         -v "$PROJECTS_DIR":"$PROJECTS_DIR":ro \
         "${claude_volume_args[@]}" \
         ${gitconfig:+-v "$gitconfig":"$CONTAINER_HOME/.gitconfig":ro} \
@@ -268,12 +273,45 @@ cmd_create() {
             git config --global user.signingKey "$container_key" 2>/dev/null || true
     fi
 
+    # Clone projects inside the container
+    local clone_success=0
+    while IFS= read -r project; do
+        local project_root="$PROJECTS_DIR/$project"
+
+        if ! podman exec "$cname" \
+            git clone --shared "$project_root" "$SANDBOX_MOUNT/$project" 2>&1; then
+            echo "Warning: failed to clone $project, skipping" >&2
+            continue
+        fi
+
+        # Copy .claude directory and CLAUDE.md via podman cp
+        if [[ -d "$project_root/.claude" ]]; then
+            podman cp "$project_root/.claude" "$cname:$SANDBOX_MOUNT/$project/.claude"
+            echo "Copied .claude directory to $project clone"
+        fi
+        if [[ -f "$project_root/CLAUDE.md" ]]; then
+            podman cp "$project_root/CLAUDE.md" "$cname:$SANDBOX_MOUNT/$project/CLAUDE.md"
+            echo "Copied CLAUDE.md to $project clone"
+        fi
+
+        clone_success=$((clone_success + 1))
+    done <<< "$selected"
+
+    if [[ "$clone_success" -eq 0 ]]; then
+        # Clean up volume and metadata
+        podman stop "$cname" 2>/dev/null || true
+        podman rm -f "$cname" 2>/dev/null || true
+        podman volume rm "$vol" 2>/dev/null || true
+        rm -rf "$sandbox_dir"
+        die "all project clones failed"
+    fi
+
     # Create tmux session with 3-pane layout
     local session
     session="$(tmux_session "$name")"
-    local primary_dir="$sandbox_dir/$primary_project"
+    local primary_dir="$SANDBOX_MOUNT/$primary_project"
 
-    tmux new-session -ds "$session" -c "$primary_dir"
+    tmux new-session -ds "$session" -c "$HOME"
     tmux rename-window -t "$session:1" sandbox
 
     # Pane 1 (top): shell for nvim
@@ -297,7 +335,7 @@ cmd_create() {
 
     echo ""
     echo "Sandbox '$name' created."
-    echo "  Directory:  $sandbox_dir"
+    echo "  Volume:     $vol"
     echo "  Container:  $cname"
     echo "  Session:    $session"
 
@@ -336,37 +374,24 @@ cmd_resume() {
         return
     fi
 
-    # Determine primary project (first directory in sandbox)
+    # Determine primary project from metadata
+    local projects_file="$sandbox_dir/projects"
     local primary_project=""
-    for project_dir in "$sandbox_dir"/*/; do
-        [[ -d "$project_dir" ]] || continue
-        primary_project="$(basename "$project_dir")"
-        break
-    done
+    if [[ -f "$projects_file" ]]; then
+        primary_project="$(head -1 "$projects_file")"
+    fi
 
     if [[ -z "$primary_project" ]]; then
         die "no projects found in sandbox '$name'"
     fi
 
     # Ensure container is running
-    local container_status=""
-    if podman inspect --format '{{.State.Status}}' "$cname" >/dev/null 2>&1; then
-        container_status="$(podman inspect --format '{{.State.Status}}' "$cname")"
-    fi
-
-    if [[ "$container_status" != "running" ]]; then
-        if [[ -z "$container_status" ]]; then
-            die "container '$cname' not found — use 'claude-sandbox delete $name' and recreate"
-        fi
-        echo "Starting container '$cname'..."
-        podman start "$cname" >/dev/null
-        podman wait --condition=running "$cname" >/dev/null
-    fi
+    ensure_container_running "$cname" "$name"
 
     # Recreate tmux session with 3-pane layout
-    local primary_dir="$sandbox_dir/$primary_project"
+    local primary_dir="$SANDBOX_MOUNT/$primary_project"
 
-    tmux new-session -ds "$session" -c "$primary_dir"
+    tmux new-session -ds "$session" -c "$HOME"
     tmux rename-window -t "$session:1" sandbox
 
     # Pane 1 (top): shell for nvim
@@ -390,7 +415,7 @@ cmd_resume() {
 
     echo ""
     echo "Sandbox '$name' resumed."
-    echo "  Directory:  $sandbox_dir"
+    echo "  Volume:     $(volume_name "$name")"
     echo "  Container:  $cname"
     echo "  Session:    $session"
 
@@ -402,12 +427,12 @@ cmd_resume() {
     fi
 }
 
-# ─── cmd_commit ─────────────────────────────────────────────────────────────
+# ─── cmd_unlock ─────────────────────────────────────────────────────────────
 
-cmd_commit() {
+cmd_unlock() {
     local name="${1:-}"
     if [[ -z "$name" ]]; then
-        die "usage: claude-sandbox commit <name>"
+        die "usage: claude-sandbox unlock <name>"
     fi
     validate_name "$name"
 
@@ -416,29 +441,112 @@ cmd_commit() {
         die "sandbox '$name' does not exist"
     fi
 
+    local vol
+    vol="$(volume_name "$name")"
+
+    if [[ -f "$sandbox_dir/mountpoint" ]]; then
+        echo "Sandbox '$name' is already unlocked."
+        echo "  Mount: $(cat "$sandbox_dir/mountpoint")"
+        return
+    fi
+
+    # Mount the volume to the host
+    local mount_path
+    mount_path="$(podman volume mount "$vol")"
+
+    echo "$mount_path" > "$sandbox_dir/mountpoint"
+
+    echo "Sandbox '$name' unlocked."
+    echo "  Mount: $mount_path"
+}
+
+# ─── cmd_lock ───────────────────────────────────────────────────────────────
+
+cmd_lock() {
+    local name="${1:-}"
+    if [[ -z "$name" ]]; then
+        die "usage: claude-sandbox lock <name>"
+    fi
+    validate_name "$name"
+
+    local sandbox_dir="$SANDBOXES_DIR/$name"
+    if [[ ! -d "$sandbox_dir" ]]; then
+        die "sandbox '$name' does not exist"
+    fi
+
+    local vol
+    vol="$(volume_name "$name")"
+
+    if [[ ! -f "$sandbox_dir/mountpoint" ]]; then
+        echo "Sandbox '$name' is already locked."
+        return
+    fi
+
+    podman volume unmount "$vol" 2>/dev/null || true
+    rm -f "$sandbox_dir/mountpoint"
+
+    echo "Sandbox '$name' locked."
+}
+
+# ─── cmd_pull ───────────────────────────────────────────────────────────────
+
+cmd_pull() {
+    local name="${1:-}"
+    if [[ -z "$name" ]]; then
+        die "usage: claude-sandbox pull <name>"
+    fi
+    validate_name "$name"
+
+    local sandbox_dir="$SANDBOXES_DIR/$name"
+    if [[ ! -d "$sandbox_dir" ]]; then
+        die "sandbox '$name' does not exist"
+    fi
+
+    local projects_file="$sandbox_dir/projects"
+    if [[ ! -f "$projects_file" ]]; then
+        echo "No projects found in sandbox '$name'."
+        return
+    fi
+
+    # Auto-unlock if not already unlocked
+    local was_locked=false
+    if [[ ! -f "$sandbox_dir/mountpoint" ]]; then
+        was_locked=true
+        cmd_unlock "$name"
+    fi
+
+    local mount_path
+    mount_path="$(cat "$sandbox_dir/mountpoint")"
+
     local project_count=0
-    for project_dir in "$sandbox_dir"/*/; do
-        [[ -d "$project_dir" ]] || continue
-        local project
-        project="$(basename "$project_dir")"
+    while IFS= read -r project <&3; do
+        [[ -n "$project" ]] || continue
         local host_project="$PROJECTS_DIR/$project"
+        local sandbox_project="$mount_path/$project"
 
         if [[ ! -d "$host_project" ]]; then
             echo "Warning: host project $host_project not found, skipping $project" >&2
             continue
         fi
 
+        if [[ ! -d "$sandbox_project" ]]; then
+            echo "Warning: sandbox project $sandbox_project not found, skipping $project" >&2
+            continue
+        fi
+
         local remote_name="sandbox-$name"
 
-        # Add git remote pointing to the sandbox clone
+        # Add git remote pointing to the mounted sandbox clone
         if ! git -C "$host_project" remote get-url "$remote_name" >/dev/null 2>&1; then
-            git -C "$host_project" remote add "$remote_name" "$project_dir"
+            git -C "$host_project" remote add "$remote_name" "$sandbox_project"
+        else
+            git -C "$host_project" remote set-url "$remote_name" "$sandbox_project"
         fi
         git -C "$host_project" fetch "$remote_name"
 
         # Determine the sandbox branch (usually HEAD)
         local sandbox_head
-        sandbox_head="$(git -C "$project_dir" rev-parse HEAD 2>/dev/null)" || continue
+        sandbox_head="$(git -C "$sandbox_project" rev-parse HEAD 2>/dev/null)" || continue
         local host_head
         host_head="$(git -C "$host_project" rev-parse HEAD 2>/dev/null)" || continue
 
@@ -460,7 +568,7 @@ cmd_commit() {
         echo ""
 
         while true; do
-            read -r -n 1 -p "(c)herry-pick, (r)ebase, (d)iff, (s)kip? " action
+            read -r -n 1 -p "(c)herry-pick, (r)ebase, (a)pply patches, (d)iff, (s)kip? " action
             echo ""
             case "$action" in
                 c)
@@ -488,6 +596,19 @@ cmd_commit() {
                     fi
                     break
                     ;;
+                a)
+                    # Apply patches via format-patch | am
+                    local patch_range
+                    patch_range="HEAD..$remote_name/HEAD"
+                    if ! git -C "$host_project" rev-parse "$remote_name/HEAD" >/dev/null 2>&1; then
+                        patch_range="$host_head..$sandbox_head"
+                    fi
+                    if ! git -C "$sandbox_project" format-patch --stdout "$patch_range" | \
+                        git -C "$host_project" am; then
+                        echo "Patch apply conflict — resolve manually in $host_project with 'git am --continue'"
+                    fi
+                    break
+                    ;;
                 d)
                     git -C "$host_project" diff "HEAD...$remote_name/HEAD" 2>/dev/null || \
                         git -C "$host_project" diff "$host_head...$sandbox_head"
@@ -503,10 +624,15 @@ cmd_commit() {
         done
 
         project_count=$((project_count + 1))
-    done
+    done 3< "$projects_file"
 
     if [[ "$project_count" -eq 0 ]]; then
-        echo "No projects found in sandbox '$name'."
+        echo "No projects with changes found in sandbox '$name'."
+    fi
+
+    # Auto-lock after pull
+    if [[ "$was_locked" == "true" ]]; then
+        cmd_lock "$name"
     fi
 }
 
@@ -524,30 +650,40 @@ cmd_delete() {
         die "sandbox '$name' does not exist"
     fi
 
-    # Check for uncommitted or unpulled changes
+    local cname
+    cname="$(container_name "$name")"
+    local vol
+    vol="$(volume_name "$name")"
+
+    # Check for uncommitted or unpulled changes via podman exec
     local dirty_projects=()
-    for project_dir in "$sandbox_dir"/*/; do
-        [[ -d "$project_dir" ]] || continue
-        local project
-        project="$(basename "$project_dir")"
+    local projects_file="$sandbox_dir/projects"
+    if [[ -f "$projects_file" ]]; then
+        while IFS= read -r project <&3; do
+            [[ -n "$project" ]] || continue
+            local sandbox_project="$SANDBOX_MOUNT/$project"
+            local host_project="$PROJECTS_DIR/$project"
 
-        # Check for uncommitted changes (staged, unstaged, or untracked)
-        if [[ -n "$(git -C "$project_dir" status --porcelain 2>/dev/null)" ]]; then
-            dirty_projects+=("$project (uncommitted changes)")
-            continue
-        fi
+            # Try checking via exec (container may or may not be running)
+            local porcelain=""
+            porcelain="$(podman exec "$cname" git -C "$sandbox_project" status --porcelain 2>/dev/null)" || true
 
-        # Check for commits not in the host repo
-        local host_project="$PROJECTS_DIR/$project"
-        if [[ -d "$host_project" ]]; then
-            local sandbox_head host_head
-            sandbox_head="$(git -C "$project_dir" rev-parse HEAD 2>/dev/null)"
-            host_head="$(git -C "$host_project" rev-parse HEAD 2>/dev/null)"
-            if [[ -n "$sandbox_head" && -n "$host_head" && "$sandbox_head" != "$host_head" ]]; then
-                dirty_projects+=("$project (unpulled commits)")
+            if [[ -n "$porcelain" ]]; then
+                dirty_projects+=("$project (uncommitted changes)")
+                continue
             fi
-        fi
-    done
+
+            # Check for commits not in the host repo
+            if [[ -d "$host_project" ]]; then
+                local sandbox_head host_head
+                sandbox_head="$(podman exec "$cname" git -C "$sandbox_project" rev-parse HEAD 2>/dev/null)" || true
+                host_head="$(git -C "$host_project" rev-parse HEAD 2>/dev/null)" || true
+                if [[ -n "$sandbox_head" && -n "$host_head" && "$sandbox_head" != "$host_head" ]]; then
+                    dirty_projects+=("$project (unpulled commits)")
+                fi
+            fi
+        done 3< "$projects_file"
+    fi
 
     if [[ ${#dirty_projects[@]} -gt 0 ]]; then
         echo "Warning: sandbox '$name' has uncommitted work:"
@@ -563,8 +699,6 @@ cmd_delete() {
         fi
     fi
 
-    local cname
-    cname="$(container_name "$name")"
     local session
     session="$(tmux_session "$name")"
 
@@ -577,19 +711,25 @@ cmd_delete() {
 
     # Remove git remotes from host projects
     local remote_name="sandbox-$name"
-    if [[ -d "$sandbox_dir" ]]; then
-        for project_dir in "$sandbox_dir"/*/; do
-            [[ -d "$project_dir" ]] || continue
-            local project
-            project="$(basename "$project_dir")"
+    if [[ -f "$projects_file" ]]; then
+        while IFS= read -r project <&3; do
+            [[ -n "$project" ]] || continue
             local host_project="$PROJECTS_DIR/$project"
             if [[ -d "$host_project" ]]; then
                 git -C "$host_project" remote remove "$remote_name" 2>/dev/null || true
             fi
-        done
+        done 3< "$projects_file"
     fi
 
-    # Remove sandbox directory
+    # Unmount volume if unlocked
+    if [[ -f "$sandbox_dir/mountpoint" ]]; then
+        podman volume unmount "$vol" 2>/dev/null || true
+    fi
+
+    # Remove volume
+    podman volume rm "$vol" 2>/dev/null || true
+
+    # Remove metadata directory
     rm -rf "$sandbox_dir"
 
     echo "Sandbox '$name' deleted."
@@ -603,8 +743,8 @@ cmd_list() {
         return
     fi
 
-    printf "%-20s %-15s %-12s %s\n" "NAME" "CONTAINER" "TMUX" "PROJECTS"
-    printf "%-20s %-15s %-12s %s\n" "----" "---------" "----" "--------"
+    printf "%-20s %-15s %-12s %-10s %s\n" "NAME" "CONTAINER" "TMUX" "VOLUME" "PROJECTS"
+    printf "%-20s %-15s %-12s %-10s %s\n" "----" "---------" "----" "------" "--------"
 
     for sandbox_dir in "$SANDBOXES_DIR"/*/; do
         [[ -d "$sandbox_dir" ]] || continue
@@ -614,6 +754,8 @@ cmd_list() {
         cname="$(container_name "$name")"
         local session
         session="$(tmux_session "$name")"
+        local vol
+        vol="$(volume_name "$name")"
 
         # Container status
         local container_status="absent"
@@ -627,14 +769,25 @@ cmd_list() {
             tmux_status="active"
         fi
 
-        # Projects
-        local projects=""
-        for project_dir in "$sandbox_dir"/*/; do
-            [[ -d "$project_dir" ]] || continue
-            projects+="$(basename "$project_dir") "
-        done
+        # Volume status
+        local volume_status="absent"
+        if podman volume exists "$vol" 2>/dev/null; then
+            if [[ -f "$sandbox_dir/mountpoint" ]]; then
+                volume_status="unlocked"
+            else
+                volume_status="locked"
+            fi
+        fi
 
-        printf "%-20s %-15s %-12s %s\n" "$name" "$container_status" "$tmux_status" "${projects% }"
+        # Projects from metadata
+        local projects=""
+        local projects_file="$sandbox_dir/projects"
+        if [[ -f "$projects_file" ]]; then
+            projects="$(tr '\n' ' ' < "$projects_file")"
+            projects="${projects% }"
+        fi
+
+        printf "%-20s %-15s %-12s %-10s %s\n" "$name" "$container_status" "$tmux_status" "$volume_status" "$projects"
     done
 }
 
@@ -645,9 +798,17 @@ case "${1:-}" in
         usage
         exit 0
         ;;
-    commit)
+    pull)
         shift
-        cmd_commit "$@"
+        cmd_pull "$@"
+        ;;
+    unlock)
+        shift
+        cmd_unlock "$@"
+        ;;
+    lock)
+        shift
+        cmd_lock "$@"
         ;;
     delete)
         shift
