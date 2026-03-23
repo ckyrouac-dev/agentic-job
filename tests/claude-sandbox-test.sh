@@ -1112,6 +1112,23 @@ test_create_image_built_when_missing() {
     assert_mock_called "podman" "build" "build when missing"
 }
 
+test_create_session_symlink() {
+    create_git_project "myproject"
+
+    run_cmd "symlink-sb" >/dev/null
+    local claude_projects_dir="$TEST_ROOT/home/.claude/projects"
+    local sandbox_mangled
+    sandbox_mangled="$(echo "/sandbox/myproject" | tr '/' '-')"
+    local host_mangled
+    host_mangled="$(echo "$TEST_ROOT/home/projects/myproject" | tr '/' '-')"
+
+    assert_file_exists "$claude_projects_dir/$sandbox_mangled" "symlink exists" &&
+    [[ -L "$claude_projects_dir/$sandbox_mangled" ]] || { fail "expected symlink, not regular file"; return 1; }
+    local target
+    target="$(readlink "$claude_projects_dir/$sandbox_mangled")"
+    assert_eq "$host_mangled" "$target" "symlink target is relative host mangled path"
+}
+
 test_create_primary_project_is_first() {
     create_git_project "alpha"
     create_git_project "beta"
@@ -1613,6 +1630,25 @@ test_delete_removes_sandbox_dir() {
     assert_file_not_exists "$TEST_ROOT/home/sandboxes/rmdir-del" "dir removed"
 }
 
+test_delete_removes_session_symlinks() {
+    create_git_project "myproject"
+    local claude_projects_dir="$TEST_ROOT/home/.claude/projects"
+    local sandbox_mangled
+    sandbox_mangled="$(echo "/sandbox/myproject" | tr '/' '-')"
+    local host_mangled
+    host_mangled="$(echo "$TEST_ROOT/home/projects/myproject" | tr '/' '-')"
+
+    # Create the symlink that cmd_create would have made
+    mkdir -p "$claude_projects_dir/$host_mangled"
+    ln -snf -- "$host_mangled" "$claude_projects_dir/$sandbox_mangled"
+
+    create_sandbox_manually "symlink-del" "myproject"
+
+    run_cmd delete "symlink-del" >/dev/null
+    assert_file_not_exists "$claude_projects_dir/$sandbox_mangled" "symlink removed" &&
+    assert_file_exists "$claude_projects_dir/$host_mangled" "host dir preserved"
+}
+
 # Note: dirty checks in delete now go through podman exec, which in our mock
 # returns empty output (clean), so we can't easily test dirty warnings without
 # a more complex mock. We test the basic flow above.
@@ -1890,6 +1926,7 @@ main() {
     run_test "create: attach session outside tmux" test_create_tmux_attach_outside_tmux
     run_test "create: switch client inside tmux" test_create_tmux_switch_inside_tmux
     run_test "create: output summary" test_create_output_summary
+    run_test "create: session symlink created" test_create_session_symlink
     run_test "create: primary project is first selected" test_create_primary_project_is_first
 
     echo ""
@@ -1937,6 +1974,7 @@ main() {
     run_test "delete: removes git remote from host" test_delete_removes_git_remote
     run_test "delete: unmounts if unlocked" test_delete_unmounts_if_unlocked
     run_test "delete: removes sandbox directory" test_delete_removes_sandbox_dir
+    run_test "delete: removes session symlinks" test_delete_removes_session_symlinks
 
     echo ""
     echo "--- Build ---"

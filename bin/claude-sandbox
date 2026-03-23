@@ -303,6 +303,16 @@ cmd_create() {
             echo "Copied CLAUDE.md to $project clone"
         fi
 
+        # Link sandbox session data to host project sessions
+        local claude_projects_dir="$HOME/.claude/projects"
+        local host_mangled sandbox_mangled
+        host_mangled="$(echo "$project_root" | tr '/' '-')"
+        sandbox_mangled="$(echo "$SANDBOX_MOUNT/$project" | tr '/' '-')"
+        if [[ -d "$claude_projects_dir" && ! -e "$claude_projects_dir/$sandbox_mangled" ]]; then
+            mkdir -p "$claude_projects_dir/$host_mangled"
+            ln -snf -- "$host_mangled" "$claude_projects_dir/$sandbox_mangled"
+        fi
+
         clone_success=$((clone_success + 1))
     done <<< "$selected"
 
@@ -727,6 +737,17 @@ cmd_delete() {
             if [[ -d "$host_project" ]]; then
                 git -C "$host_project" remote remove "$remote_name" 2>/dev/null || true
             fi
+        done 3< "$projects_file"
+    fi
+
+    # Remove session symlinks
+    local claude_projects_dir="$HOME/.claude/projects"
+    if [[ -f "$projects_file" ]]; then
+        while IFS= read -r project <&3; do
+            [[ -n "$project" ]] || continue
+            local sandbox_mangled
+            sandbox_mangled="$(echo "$SANDBOX_MOUNT/$project" | tr '/' '-')"
+            rm -f "$claude_projects_dir/$sandbox_mangled" 2>/dev/null || true
         done 3< "$projects_file"
     fi
 
