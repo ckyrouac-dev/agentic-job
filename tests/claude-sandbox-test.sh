@@ -1051,11 +1051,11 @@ test_create_tmux_pane3_shell() {
     assert_mock_called "tmux" "send-keys -t sandbox/p3-sb:1.3.*podman exec.*-w.*/sandbox/myproject.*zsh -l" "pane 3 shell"
 }
 
-test_create_tmux_focus_top_pane() {
+test_create_tmux_focus_claude_pane() {
     create_git_project "myproject"
 
     run_cmd "focus-sb" >/dev/null
-    assert_mock_called "tmux" "select-pane -t sandbox/focus-sb:1.1" "focus top pane"
+    assert_mock_called "tmux" "select-pane -t sandbox/focus-sb:1.2" "focus claude pane"
 }
 
 test_create_tmux_attach_outside_tmux() {
@@ -1886,7 +1886,7 @@ main() {
     run_test "create: pane 1 runs shell" test_create_tmux_pane1_shell
     run_test "create: pane 2 runs claude" test_create_tmux_pane2_claude
     run_test "create: pane 3 runs shell" test_create_tmux_pane3_shell
-    run_test "create: focus on top pane" test_create_tmux_focus_top_pane
+    run_test "create: focus on claude pane" test_create_tmux_focus_claude_pane
     run_test "create: attach session outside tmux" test_create_tmux_attach_outside_tmux
     run_test "create: switch client inside tmux" test_create_tmux_switch_inside_tmux
     run_test "create: output summary" test_create_output_summary

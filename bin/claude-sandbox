@@ -339,8 +339,8 @@ cmd_create() {
     tmux send-keys -t "$session:1.2" \
         "podman exec -it -e TERM=$TERM -w '$primary_dir' '$cname' zsh -lc 'exec claude --dangerously-skip-permissions'" Enter
 
-    # Focus top pane
-    tmux select-pane -t "$session:1.1"
+    # Focus Claude pane
+    tmux select-pane -t "$session:1.2"
 
     echo ""
     echo "Sandbox '$name' created."
@@ -419,8 +419,8 @@ cmd_resume() {
     tmux send-keys -t "$session:1.2" \
         "podman exec -it -e TERM=$TERM -w '$primary_dir' '$cname' zsh -lc 'exec claude --dangerously-skip-permissions'" Enter
 
-    # Focus top pane
-    tmux select-pane -t "$session:1.1"
+    # Focus Claude pane
+    tmux select-pane -t "$session:1.2"
 
     echo ""
     echo "Sandbox '$name' resumed."
