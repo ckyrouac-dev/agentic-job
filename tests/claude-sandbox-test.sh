@@ -957,11 +957,11 @@ test_create_container_projects_readonly() {
     assert_mock_called "podman" "create.*-v $TEST_ROOT/home/projects:$TEST_ROOT/home/projects:ro" "projects ro"
 }
 
-test_create_container_gitconfig_mounted() {
+test_create_container_gitconfig_copied() {
     create_git_project "myproject"
 
     run_cmd "gitcfg-sb" >/dev/null
-    assert_mock_called "podman" "create.*-v $TEST_ROOT/home/.gitconfig:/home/claude/.gitconfig:ro" "gitconfig"
+    assert_mock_called "podman" "cp $TEST_ROOT/home/.gitconfig.*:/home/claude/.gitconfig" "gitconfig copied"
 }
 
 test_create_container_claude_json_mounted() {
@@ -1142,26 +1142,12 @@ test_create_env_vars_passed() {
     assert_mock_called "podman" "ANTHROPIC_API_KEY=test-key-123" "API key passed"
 }
 
-test_create_ssh_signing_key_mounted() {
-    create_git_project "myproject"
-    # Set up SSH signing key in git config
-    mkdir -p "$TEST_ROOT/home/.ssh"
-    touch "$TEST_ROOT/home/.ssh/id_ed25519.pub"
-    git config --global user.signingKey "$TEST_ROOT/home/.ssh/id_ed25519.pub"
-
-    run_cmd "ssh-sb" >/dev/null
-    assert_mock_called "podman" "create.*-v $TEST_ROOT/home/.ssh:/home/claude/.ssh:ro" "ssh dir mounted" &&
-    assert_mock_called "podman" "exec.*git config --global user.signingKey /home/claude/.ssh/id_ed25519.pub" "signing key remapped"
-
-    # Clean up global git config
-    git config --global --unset user.signingKey 2>/dev/null || true
-}
-
-test_create_no_ssh_key_no_mount() {
+test_create_commit_signing_disabled() {
     create_git_project "myproject"
 
-    run_cmd "nossh-sb" >/dev/null
-    assert_mock_not_called "podman" "create.*\.ssh:/home/claude/.ssh" "no ssh mount"
+    run_cmd "nosign-sb" >/dev/null
+    assert_mock_called "podman" "exec.*git config --global commit.gpgsign false" "commit signing disabled" &&
+    assert_mock_called "podman" "exec.*git config --global tag.gpgsign false" "tag signing disabled"
 }
 
 test_create_gitconfig_xdg_fallback() {
@@ -1176,7 +1162,7 @@ test_create_gitconfig_xdg_fallback() {
 GITCFG
 
     run_cmd "xdg-sb" >/dev/null
-    assert_mock_called "podman" "create.*-v $TEST_ROOT/home/.config/git/config:/home/claude/.gitconfig:ro" "xdg git config"
+    assert_mock_called "podman" "cp $TEST_ROOT/home/.config/git/config.*:/home/claude/.gitconfig" "xdg git config copied"
 
     # Restore for subsequent tests
     cat > "$TEST_ROOT/home/.gitconfig" <<'GITCFG'
@@ -1860,12 +1846,11 @@ main() {
     run_test "create: container security opts" test_create_container_security_opts
     run_test "create: volume mount at /sandbox" test_create_container_volume_mount
     run_test "create: projects dir mounted readonly" test_create_container_projects_readonly
-    run_test "create: gitconfig mounted" test_create_container_gitconfig_mounted
+    run_test "create: gitconfig copied" test_create_container_gitconfig_copied
     run_test "create: gitconfig XDG fallback" test_create_gitconfig_xdg_fallback
     run_test "create: claude.json mounted" test_create_container_claude_json_mounted
     run_test "create: claude dir items mounted (local excluded)" test_create_claude_dir_items_mounted
-    run_test "create: SSH signing key mounted" test_create_ssh_signing_key_mounted
-    run_test "create: no SSH key = no mount" test_create_no_ssh_key_no_mount
+    run_test "create: commit signing disabled" test_create_commit_signing_disabled
     run_test "create: container started" test_create_container_started
     run_test "create: container wait running" test_create_container_wait_running
     run_test "create: git safe.directory set" test_create_git_safe_directory

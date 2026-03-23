@@ -224,12 +224,6 @@ cmd_create() {
         fi
     done
 
-    # Locate SSH signing key (for git commit signing with gpg.format=ssh)
-    local ssh_signing_key=""
-    if [[ -n "$gitconfig" ]]; then
-        ssh_signing_key=$(git config --get user.signingKey 2>/dev/null || true)
-    fi
-
     local cname
     cname="$(container_name "$name")"
 
@@ -243,8 +237,6 @@ cmd_create() {
         -v "$vol":"$SANDBOX_MOUNT" \
         -v "$PROJECTS_DIR":"$PROJECTS_DIR":ro \
         "${claude_volume_args[@]}" \
-        ${gitconfig:+-v "$gitconfig":"$CONTAINER_HOME/.gitconfig":ro} \
-        ${ssh_signing_key:+-v "$(dirname "$ssh_signing_key")":"$CONTAINER_HOME/.ssh":ro} \
         -v "$HOME/.claude.json":"$CONTAINER_HOME/.claude.json" \
         -v "$HOME/.claude.json.backup":"$CONTAINER_HOME/.claude.json.backup" \
         ${GOOGLE_APPLICATION_CREDENTIALS:+-v "$GOOGLE_APPLICATION_CREDENTIALS":"$CONTAINER_HOME/.config/gcloud/application_default_credentials.json":ro} \
@@ -262,16 +254,18 @@ cmd_create() {
     podman start "$cname" >/dev/null
     podman wait --condition=running "$cname" >/dev/null
 
-    # Set up git safe.directory
+    # Copy user's git config into container (writable so we can modify it)
+    if [[ -n "$gitconfig" ]]; then
+        podman cp "$gitconfig" "$cname:$CONTAINER_HOME/.gitconfig"
+    fi
+
+    # Set up git safe.directory and disable commit signing
     podman exec "$cname" \
         git config --global --add safe.directory '*' 2>/dev/null || true
-
-    # Remap git signing key path to container home
-    if [[ -n "$ssh_signing_key" ]]; then
-        local container_key="$CONTAINER_HOME/.ssh/$(basename "$ssh_signing_key")"
-        podman exec "$cname" \
-            git config --global user.signingKey "$container_key" 2>/dev/null || true
-    fi
+    podman exec "$cname" \
+        git config --global commit.gpgsign false 2>/dev/null || true
+    podman exec "$cname" \
+        git config --global tag.gpgsign false 2>/dev/null || true
 
     # Clone projects inside the container
     local clone_success=0
