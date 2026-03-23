@@ -1,0 +1,9 @@
+FROM quay.io/fedora/fedora:43
+
+COPY packages /run/packages
+
+RUN dnf -y install 'dnf5-command(copr)' && \
+    dnf -y copr enable atim/lazygit && \
+    dnf -y copr enable gmaglione/podman-bootc && \
+    xargs dnf -y install < /run/packages && \
+    rm /run/packages
