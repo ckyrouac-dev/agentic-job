@@ -249,13 +249,12 @@ case "\$1" in
                 # Default: volume exists
                 exit 0
                 ;;
-            mount)
-                # Return a temp directory path as mount point
-                local vol_mount="$TEST_ROOT/vol-mounts/\${3:-unknown}"
+            inspect)
+                # Return a temp directory path as mountpoint
+                local vol_name="\${4:-unknown}"
+                local vol_mount="$TEST_ROOT/vol-mounts/\$vol_name"
                 mkdir -p "\$vol_mount"
                 echo "\$vol_mount"
-                ;;
-            unmount)
                 ;;
         esac
         ;;
@@ -362,12 +361,12 @@ case "\$1" in
             create) ;;
             rm) ;;
             exists) exit 0 ;;
-            mount)
-                local vol_mount="$TEST_ROOT/vol-mounts/\${3:-unknown}"
+            inspect)
+                local vol_name="\${4:-unknown}"
+                local vol_mount="$TEST_ROOT/vol-mounts/\$vol_name"
                 mkdir -p "\$vol_mount"
                 echo "\$vol_mount"
                 ;;
-            unmount) ;;
         esac
         ;;
     *) ;;
@@ -413,12 +412,12 @@ case "\$1" in
             create) ;;
             rm) ;;
             exists) exit 0 ;;
-            mount)
-                local vol_mount="$TEST_ROOT/vol-mounts/\${3:-unknown}"
+            inspect)
+                local vol_name="\${4:-unknown}"
+                local vol_mount="$TEST_ROOT/vol-mounts/\$vol_name"
                 mkdir -p "\$vol_mount"
                 echo "\$vol_mount"
                 ;;
-            unmount) ;;
         esac
         ;;
     *)  ;;
@@ -446,12 +445,12 @@ case "\$1" in
             create) ;;
             rm) ;;
             exists) exit 0 ;;
-            mount)
-                local vol_mount="$TEST_ROOT/vol-mounts/\${3:-unknown}"
+            inspect)
+                local vol_name="\${4:-unknown}"
+                local vol_mount="$TEST_ROOT/vol-mounts/\$vol_name"
                 mkdir -p "\$vol_mount"
                 echo "\$vol_mount"
                 ;;
-            unmount) ;;
         esac
         ;;
     *) ;;
@@ -483,12 +482,12 @@ case "\$1" in
             create) ;;
             rm) ;;
             exists) exit 1 ;;  # volume does not exist
-            mount)
-                local vol_mount="$TEST_ROOT/vol-mounts/\${3:-unknown}"
+            inspect)
+                local vol_name="\${4:-unknown}"
+                local vol_mount="$TEST_ROOT/vol-mounts/\$vol_name"
                 mkdir -p "\$vol_mount"
                 echo "\$vol_mount"
                 ;;
-            unmount) ;;
         esac
         ;;
     *) ;;
@@ -1281,7 +1280,7 @@ test_unlock_mounts_volume() {
     local output
     output=$(run_cmd unlock "unlock-test")
     assert_contains "$output" "unlocked" "unlock message" &&
-    assert_mock_called "podman" "volume mount sandbox-unlock-test" "volume mount called" &&
+    assert_mock_called "podman" "volume inspect --format.*sandbox-unlock-test" "volume inspect called" &&
     assert_file_exists "$TEST_ROOT/home/sandboxes/unlock-test/mountpoint" "mountpoint file created"
 }
 
@@ -1318,7 +1317,6 @@ test_lock_unmounts_volume() {
     local output
     output=$(run_cmd lock "lock-test")
     assert_contains "$output" "locked" "lock message" &&
-    assert_mock_called "podman" "volume unmount sandbox-lock-test" "volume unmount called" &&
     assert_file_not_exists "$TEST_ROOT/home/sandboxes/lock-test/mountpoint" "mountpoint file removed"
 }
 
@@ -1498,7 +1496,7 @@ test_pull_auto_unlocks() {
 
     local output
     output=$(run_cmd pull "auto-unlock")
-    assert_mock_called "podman" "volume mount sandbox-auto-unlock" "auto-unlock called"
+    assert_mock_called "podman" "volume inspect --format.*sandbox-auto-unlock" "auto-unlock called"
 }
 
 test_pull_auto_locks_after() {
@@ -1507,7 +1505,7 @@ test_pull_auto_locks_after() {
     # No mountpoint file = locked — pull should auto-lock after
 
     run_cmd pull "auto-lock" >/dev/null 2>&1 || true
-    assert_mock_called "podman" "volume unmount sandbox-auto-lock" "auto-lock after pull"
+    assert_file_not_exists "$TEST_ROOT/home/sandboxes/auto-lock/mountpoint" "mountpoint removed after pull"
 }
 
 test_pull_invalid_option_loops() {
@@ -1601,15 +1599,6 @@ test_delete_removes_git_remote() {
     local remotes
     remotes=$(git -C "$TEST_ROOT/home/projects/myproject" remote)
     assert_not_contains "$remotes" "sandbox-remote-del" "remote removed"
-}
-
-test_delete_unmounts_if_unlocked() {
-    create_git_project "myproject"
-    create_sandbox_manually "unmount-del" "myproject"
-    echo "/some/mount/path" > "$TEST_ROOT/home/sandboxes/unmount-del/mountpoint"
-
-    run_cmd delete "unmount-del" >/dev/null
-    assert_mock_called "podman" "volume unmount sandbox-unmount-del" "volume unmounted"
 }
 
 test_delete_clean_no_prompt() {
@@ -1972,7 +1961,6 @@ main() {
     run_test "delete: removes container" test_delete_removes_container
     run_test "delete: removes volume" test_delete_removes_volume
     run_test "delete: removes git remote from host" test_delete_removes_git_remote
-    run_test "delete: unmounts if unlocked" test_delete_unmounts_if_unlocked
     run_test "delete: removes sandbox directory" test_delete_removes_sandbox_dir
     run_test "delete: removes session symlinks" test_delete_removes_session_symlinks
 

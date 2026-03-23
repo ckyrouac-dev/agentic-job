@@ -469,9 +469,9 @@ cmd_unlock() {
         return
     fi
 
-    # Mount the volume to the host
+    # Resolve the volume's data path on the host filesystem
     local mount_path
-    mount_path="$(podman volume mount "$vol")"
+    mount_path="$(podman volume inspect --format '{{.Mountpoint}}' "$vol")"
 
     echo "$mount_path" > "$sandbox_dir/mountpoint"
 
@@ -493,15 +493,11 @@ cmd_lock() {
         die "sandbox '$name' does not exist"
     fi
 
-    local vol
-    vol="$(volume_name "$name")"
-
     if [[ ! -f "$sandbox_dir/mountpoint" ]]; then
         echo "Sandbox '$name' is already locked."
         return
     fi
 
-    podman volume unmount "$vol" 2>/dev/null || true
     rm -f "$sandbox_dir/mountpoint"
 
     echo "Sandbox '$name' locked."
@@ -749,11 +745,6 @@ cmd_delete() {
             sandbox_mangled="$(echo "$SANDBOX_MOUNT/$project" | tr '/' '-')"
             rm -f "$claude_projects_dir/$sandbox_mangled" 2>/dev/null || true
         done 3< "$projects_file"
-    fi
-
-    # Unmount volume if unlocked
-    if [[ -f "$sandbox_dir/mountpoint" ]]; then
-        podman volume unmount "$vol" 2>/dev/null || true
     fi
 
     # Remove volume
