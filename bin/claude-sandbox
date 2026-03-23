@@ -13,6 +13,7 @@
 #   claude-sandbox lock <name>       Unmount sandbox volume from host
 #   claude-sandbox delete <name>     Tear down sandbox, container, tmux session
 #   claude-sandbox list              List existing sandboxes
+#   claude-sandbox build [-f]        Build container image (-f to force rebuild)
 #   claude-sandbox --help            Usage
 #
 
@@ -38,6 +39,7 @@ Usage:
   claude-sandbox lock <name>       Unmount sandbox volume from host
   claude-sandbox delete <name>     Tear down sandbox, container, tmux session
   claude-sandbox list              List existing sandboxes
+  claude-sandbox build [-f]        Build container image (-f to force rebuild)
 
 Options:
   -h, --help                       Show this help message
@@ -81,11 +83,25 @@ ensure_container_running() {
 }
 
 # Build or reuse the sandbox container image
+# Usage: build_image [--force]
 build_image() {
+    local force=false
+    if [[ "${1:-}" == "--force" ]]; then
+        force=true
+        shift
+    fi
     local base_image="${1:-$DEFAULT_BASE}"
     local image_tag="${IMAGE_NAME}:$(echo "$base_image" | md5sum | cut -c1-12)"
 
-    if ! podman image exists "$image_tag" 2>/dev/null; then
+    if $force; then
+        podman rmi -f "$image_tag" 2>/dev/null || true
+        echo "Building sandbox image from $base_image..."
+        podman build \
+            --build-arg "BASE_IMAGE=$base_image" \
+            -t "$image_tag" \
+            -f "$CONTAINERFILE" \
+            "$(dirname "$CONTAINERFILE")"
+    elif ! podman image exists "$image_tag" 2>/dev/null; then
         echo "Building sandbox image from $base_image..."
         podman build \
             --build-arg "BASE_IMAGE=$base_image" \
@@ -784,6 +800,16 @@ cmd_list() {
     done
 }
 
+# ─── cmd_build ─────────────────────────────────────────────────────────────
+
+cmd_build() {
+    local force_flag=""
+    if [[ "${1:-}" == "-f" || "${1:-}" == "--force" ]]; then
+        force_flag="--force"
+    fi
+    build_image $force_flag
+}
+
 # ─── Subcommand dispatch ───────────────────────────────────────────────────
 
 case "${1:-}" in
@@ -809,6 +835,10 @@ case "${1:-}" in
         ;;
     list)
         cmd_list
+        ;;
+    build)
+        shift
+        cmd_build "$@"
         ;;
     *)
         cmd_create "$@"

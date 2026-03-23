@@ -1617,6 +1617,26 @@ test_delete_removes_sandbox_dir() {
 # returns empty output (clean), so we can't easily test dirty warnings without
 # a more complex mock. We test the basic flow above.
 
+# ─── Tests: Build ────────────────────────────────────────────────────────────
+
+test_build_skips_when_cached() {
+    run_cmd build >/dev/null
+    assert_mock_not_called "podman" "^podman build" "no build when cached"
+}
+
+test_build_when_missing() {
+    mock_podman_image_not_exists
+
+    run_cmd build >/dev/null
+    assert_mock_called "podman" "build" "build when missing"
+}
+
+test_build_force_removes_and_rebuilds() {
+    run_cmd build -f >/dev/null
+    assert_mock_called "podman" "rmi -f" "force removes existing image" &&
+    assert_mock_called "podman" "build" "rebuilds after force remove"
+}
+
 # ─── Tests: Subcommand dispatch ──────────────────────────────────────────────
 
 test_dispatch_no_args_creates() {
@@ -1917,6 +1937,12 @@ main() {
     run_test "delete: removes git remote from host" test_delete_removes_git_remote
     run_test "delete: unmounts if unlocked" test_delete_unmounts_if_unlocked
     run_test "delete: removes sandbox directory" test_delete_removes_sandbox_dir
+
+    echo ""
+    echo "--- Build ---"
+    run_test "build: skips when cached" test_build_skips_when_cached
+    run_test "build: builds when missing" test_build_when_missing
+    run_test "build: -f force removes and rebuilds" test_build_force_removes_and_rebuilds
 
     echo ""
     echo "--- Dispatch ---"
