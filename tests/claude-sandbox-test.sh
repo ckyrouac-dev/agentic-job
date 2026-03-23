@@ -939,8 +939,8 @@ test_create_container_security_opts() {
     create_git_project "myproject"
 
     run_cmd "secopt-sb" >/dev/null
-    assert_mock_called "podman" "create.*--security-opt=no-new-privileges" "no-new-privileges" &&
-    assert_mock_called "podman" "create.*--security-opt label=disable" "label=disable"
+    assert_mock_called "podman" "create.*--security-opt label=disable" "label=disable" &&
+    assert_mock_not_called "podman" "create.*no-new-privileges" "no no-new-privileges (allows sudo)"
 }
 
 test_create_container_volume_mount() {

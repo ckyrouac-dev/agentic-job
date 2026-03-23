@@ -26,7 +26,8 @@ RUN <<EOF
     dnf clean all
 EOF
 
-RUN useradd -m -s /bin/zsh claude
+RUN useradd -m -s /bin/zsh claude && \
+    echo 'claude ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/claude
 
 # Copy dotfiles repo into image
 COPY --chown=claude:claude . /home/claude/dotfiles

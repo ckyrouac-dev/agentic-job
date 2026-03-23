@@ -232,7 +232,6 @@ cmd_create() {
         --name "$cname" \
         --init \
         --userns=keep-id \
-        --security-opt=no-new-privileges \
         --security-opt label=disable \
         -v "$vol":"$SANDBOX_MOUNT" \
         -v "$PROJECTS_DIR":"$PROJECTS_DIR":ro \
