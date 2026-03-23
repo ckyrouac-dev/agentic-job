@@ -320,8 +320,8 @@ function init_sandbox_session()
     tmux send-keys -t "$session_name:1.2" \
         "podman exec -it -e TERM=$TERM -w '$primary_dir' '$container' zsh -lc 'exec claude --continue --dangerously-skip-permissions'" Enter
 
-    # Focus top pane
-    tmux select-pane -t "$session_name:1.1"
+    # Focus Claude pane
+    tmux select-pane -t "$session_name:1.2"
 }
 
 # Reconnect an existing sandbox tmux session after reboot.
@@ -414,6 +414,10 @@ function switch-session()
         fi
     elif [[ "$selected_name" == sandbox/* ]]; then
         reconnect_sandbox_session "$selected_name"
+    fi
+
+    if [[ "$selected_name" == sandbox/* ]]; then
+        tmux select-pane -t "$selected_name:1.2"
     fi
 
     tmux switch-client -t "$selected_name"
