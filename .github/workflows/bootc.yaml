@@ -1,6 +1,7 @@
 name: Build and Push Fedora Dev Bootc Image
 
 permissions:
+  contents: read
   packages: write
 
 on:
