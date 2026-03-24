@@ -212,14 +212,16 @@ cmd_create() {
     echo "$selected" > "$sandbox_dir/projects"
 
     # Create OpenShell sandbox (non-interactive, keep alive)
-    # Run in background because `sleep infinity` blocks the create command
+    # Run in background because `sleep infinity` blocks the create command.
+    # stderr is kept visible so image build progress is shown to the user.
     echo "Creating OpenShell sandbox '$name'..."
-    openshell sandbox create --name "$name" --from "$SANDBOX_IMAGE" --policy "$SANDBOX_POLICY" --no-tty -- sleep infinity &>/dev/null &
+    openshell sandbox create --name "$name" --from "$SANDBOX_IMAGE" --policy "$SANDBOX_POLICY" --no-tty -- sleep infinity >/dev/null &
     disown
 
-    # Wait for sandbox to become ready (accepts commands, not just exists)
+    # Wait for sandbox to become ready (accepts commands, not just exists).
+    # Default timeout is 300s to allow for first-time image builds.
     local retries=0
-    local max_retries="${OPENSHELL_CREATE_TIMEOUT:-30}"
+    local max_retries="${OPENSHELL_CREATE_TIMEOUT:-300}"
     while ! sandbox_ssh "$name" true >/dev/null 2>&1; do
         retries=$((retries + 1))
         if [[ "$retries" -gt "$max_retries" ]]; then
