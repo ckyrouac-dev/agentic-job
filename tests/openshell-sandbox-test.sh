@@ -314,7 +314,7 @@ case "\$1" in
     sandbox)
         case "\${2:-}" in
             create) exit 1 ;;
-            get) ;;
+            get) exit 1 ;;
             list) ;;
             *) ;;
         esac
@@ -457,6 +457,7 @@ run_cmd() {
     output=$(
         HOME="$TEST_ROOT/home" \
         TMUX="" \
+        OPENSHELL_CREATE_TIMEOUT=1 \
         bash "$SANDBOX_CMD" "$@" 2>&1
     ) && exit_code=$? || exit_code=$?
     echo "$output"
@@ -471,6 +472,7 @@ run_cmd_with_input() {
         echo "$input" |
         HOME="$TEST_ROOT/home" \
         TMUX="" \
+        OPENSHELL_CREATE_TIMEOUT=1 \
         bash "$SANDBOX_CMD" "$@" 2>&1
     ) && exit_code=$? || exit_code=$?
     echo "$output"
@@ -808,7 +810,7 @@ test_create_cleanup_on_create_fail() {
     local output exit_code
     output=$(run_cmd "fail-sb" 2>&1) && exit_code=$? || exit_code=$?
     assert_file_not_exists "$TEST_ROOT/home/sandboxes/fail-sb" "cleaned up on failure" &&
-    assert_contains "$output" "failed to create" "error message"
+    assert_contains "$output" "timed out" "error message"
 }
 
 test_create_cleanup_on_all_uploads_fail() {
@@ -894,6 +896,7 @@ test_create_tmux_switch_inside_tmux() {
     output=$(
         HOME="$TEST_ROOT/home" \
         TMUX="some-session" \
+        OPENSHELL_CREATE_TIMEOUT=1 \
         bash "$SANDBOX_CMD" "switch-sb" 2>&1
     )
     assert_mock_called "tmux" "switch-client -t sandbox/switch-sb" "switch inside tmux"

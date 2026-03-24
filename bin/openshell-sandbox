@@ -144,11 +144,22 @@ cmd_create() {
     echo "$selected" > "$sandbox_dir/projects"
 
     # Create OpenShell sandbox (non-interactive, keep alive)
+    # Run in background because `sleep infinity` blocks the create command
     echo "Creating OpenShell sandbox '$name'..."
-    if ! openshell sandbox create --name "$name" --auto-providers --no-tty -- sleep infinity; then
-        rm -rf "$sandbox_dir"
-        die "failed to create OpenShell sandbox"
-    fi
+    openshell sandbox create --name "$name" --auto-providers --no-tty -- sleep infinity &>/dev/null &
+    disown
+
+    # Wait for sandbox to become available
+    local retries=0
+    local max_retries="${OPENSHELL_CREATE_TIMEOUT:-30}"
+    while ! openshell sandbox get "$name" >/dev/null 2>&1; do
+        retries=$((retries + 1))
+        if [[ "$retries" -gt "$max_retries" ]]; then
+            rm -rf "$sandbox_dir"
+            die "timed out waiting for OpenShell sandbox '$name' to start"
+        fi
+        sleep 1
+    done
 
     # Upload each selected project into the sandbox
     local upload_success=0
