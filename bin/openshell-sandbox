@@ -213,9 +213,9 @@ cmd_create() {
 
     # Create OpenShell sandbox (non-interactive, keep alive)
     # Run in background because `sleep infinity` blocks the create command.
-    # stderr is kept visible so image build progress is shown to the user.
-    echo "Creating OpenShell sandbox '$name'..."
-    openshell sandbox create --name "$name" --from "$SANDBOX_IMAGE" --policy "$SANDBOX_POLICY" --no-tty -- sleep infinity >/dev/null &
+    echo "Creating OpenShell sandbox '$name' (image: $SANDBOX_IMAGE)..."
+    echo "Pulling image and starting sandbox..."
+    openshell sandbox create --name "$name" --from "$SANDBOX_IMAGE" --policy "$SANDBOX_POLICY" --no-tty -- sleep infinity &
     disown
 
     # Wait for sandbox to become ready (accepts commands, not just exists).
