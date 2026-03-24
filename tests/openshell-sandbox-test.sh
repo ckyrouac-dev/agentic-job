@@ -243,6 +243,14 @@ exit 0
 MOCK
     chmod +x "$MOCK_BIN/openshell"
 
+    # ssh mock (for sandbox_ssh readiness check)
+    cat > "$MOCK_BIN/ssh" <<'MOCK'
+#!/usr/bin/env bash
+echo "ssh $*" >> "${MOCK_LOG_DIR}/ssh.log"
+exit 0
+MOCK
+    chmod +x "$MOCK_BIN/ssh"
+
     # tmux mock
     cat > "$MOCK_BIN/tmux" <<'MOCK'
 #!/usr/bin/env bash
@@ -323,6 +331,14 @@ esac
 exit 0
 MOCK
     chmod +x "$MOCK_BIN/openshell"
+
+    # ssh must also fail so sandbox_ssh readiness check times out
+    cat > "$MOCK_BIN/ssh" <<'MOCK'
+#!/usr/bin/env bash
+echo "ssh $*" >> "${MOCK_LOG_DIR}/ssh.log"
+exit 1
+MOCK
+    chmod +x "$MOCK_BIN/ssh"
 }
 
 # Make openshell sandbox upload fail

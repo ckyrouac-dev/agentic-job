@@ -218,10 +218,10 @@ cmd_create() {
     openshell sandbox create --name "$name" --policy "$SANDBOX_POLICY" --no-tty -- sleep infinity &>/dev/null &
     disown
 
-    # Wait for sandbox to become available
+    # Wait for sandbox to become ready (accepts commands, not just exists)
     local retries=0
     local max_retries="${OPENSHELL_CREATE_TIMEOUT:-30}"
-    while ! openshell sandbox get "$name" >/dev/null 2>&1; do
+    while ! sandbox_ssh "$name" true >/dev/null 2>&1; do
         retries=$((retries + 1))
         if [[ "$retries" -gt "$max_retries" ]]; then
             rm -rf "$sandbox_dir"
