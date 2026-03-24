@@ -774,6 +774,13 @@ test_create_openshell_sandbox_created() {
     assert_mock_called "openshell" "sandbox create --name os-create-sb" "openshell create called"
 }
 
+test_create_openshell_from_flag() {
+    create_git_project "myproject"
+
+    run_cmd "from-sb" >/dev/null
+    assert_mock_called "openshell" "sandbox create.*--from.*/sandbox" "from flag"
+}
+
 test_create_openshell_policy_flag() {
     create_git_project "myproject"
 
@@ -1315,6 +1322,7 @@ main() {
     run_test "create: skips non-git directories" test_create_skips_non_git_dirs
     run_test "create: no selection exits cleanly" test_create_no_selection_exits_cleanly
     run_test "create: openshell sandbox create called" test_create_openshell_sandbox_created
+    run_test "create: from flag uses sandbox image" test_create_openshell_from_flag
     run_test "create: policy flag" test_create_openshell_policy_flag
     run_test "create: no-tty flag" test_create_openshell_no_tty
     run_test "create: sleep infinity" test_create_openshell_sleep_infinity

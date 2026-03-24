@@ -24,6 +24,7 @@ SANDBOX_MOUNT="/sandbox"
 SANDBOX_ENV_FILE="$SANDBOX_MOUNT/.sandbox-env"
 SANDBOX_CREDENTIALS_DIR="$SANDBOX_MOUNT/.credentials"
 SANDBOX_POLICY="$REPO_DIR/dotconfig/openshell/sandbox-policy.yaml"
+SANDBOX_IMAGE="$REPO_DIR/sandbox"
 
 # ─── Usage ──────────────────────────────────────────────────────────────────
 
@@ -213,7 +214,7 @@ cmd_create() {
     # Create OpenShell sandbox (non-interactive, keep alive)
     # Run in background because `sleep infinity` blocks the create command
     echo "Creating OpenShell sandbox '$name'..."
-    openshell sandbox create --name "$name" --policy "$SANDBOX_POLICY" --no-tty -- sleep infinity &>/dev/null &
+    openshell sandbox create --name "$name" --from "$SANDBOX_IMAGE" --policy "$SANDBOX_POLICY" --no-tty -- sleep infinity &>/dev/null &
     disown
 
     # Wait for sandbox to become ready (accepts commands, not just exists)
@@ -260,14 +261,6 @@ cmd_create() {
 
     # Upload API credentials and env vars
     upload_credentials "$name"
-
-    # Ensure claude is on PATH at the expected location inside the sandbox.
-    # The sandbox image installs claude at /usr/local/bin/claude, but
-    # claude's config expects ~/.local/bin/claude (HOME=/sandbox inside).
-    sandbox_ssh "$name" 'mkdir -p "$HOME/.local/bin" && \
-        command -v claude >/dev/null 2>&1 && \
-        [ ! -e "$HOME/.local/bin/claude" ] && \
-        ln -s "$(command -v claude)" "$HOME/.local/bin/claude"' 2>/dev/null || true
 
     # Shell init: source env file if present
     local shell_init="test -f '$SANDBOX_ENV_FILE' && . '$SANDBOX_ENV_FILE';"
