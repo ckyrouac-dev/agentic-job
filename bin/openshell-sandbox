@@ -53,7 +53,23 @@ validate_name() {
 
 tmux_session() { echo "sandbox/$1"; }
 
-# Upload API credentials and env vars into the sandbox
+# Run a command inside the sandbox via SSH
+sandbox_ssh() {
+    local name="$1"
+    shift
+    ssh -o StrictHostKeyChecking=no \
+        -o UserKnownHostsFile=/dev/null \
+        -o GlobalKnownHostsFile=/dev/null \
+        -o LogLevel=ERROR \
+        -o "ProxyCommand=openshell ssh-proxy --gateway-name openshell --name $name" \
+        "sandbox@openshell-$name" "$@"
+}
+
+# Upload API credentials and env vars into the sandbox.
+#
+# openshell sandbox upload places the source *inside* the destination as a
+# directory entry (like cp), so to create /sandbox/.sandbox-env as a file we
+# must name the local file ".sandbox-env" and upload it to /sandbox/.
 upload_credentials() {
     local name="$1"
 
@@ -64,19 +80,22 @@ upload_credentials() {
         source "$localrc"
     fi
 
-    # Build env file
     local tmpdir
     tmpdir=$(mktemp -d)
 
-    local env_file="$tmpdir/sandbox-env"
+    # Stage env file with the exact filename we want inside the sandbox
+    local env_file="$tmpdir/.sandbox-env"
     : > "$env_file"
 
     local credentials_path=""
 
     # Upload Google credentials file if set
     if [[ -n "${GOOGLE_APPLICATION_CREDENTIALS:-}" && -f "$GOOGLE_APPLICATION_CREDENTIALS" ]]; then
-        credentials_path="$SANDBOX_CREDENTIALS_DIR/application_default_credentials.json"
-        openshell sandbox upload "$name" "$GOOGLE_APPLICATION_CREDENTIALS" "$credentials_path" 2>/dev/null || true
+        credentials_path="$SANDBOX_CREDENTIALS_DIR/adc.json"
+        # Copy to a staging file with the target filename
+        local creds_staging="$tmpdir/adc.json"
+        cp "$GOOGLE_APPLICATION_CREDENTIALS" "$creds_staging"
+        openshell sandbox upload "$name" "$creds_staging" "$SANDBOX_CREDENTIALS_DIR" 2>/dev/null || true
         echo "export GOOGLE_APPLICATION_CREDENTIALS='$credentials_path'" >> "$env_file"
     fi
 
@@ -91,7 +110,7 @@ upload_credentials() {
 
     # Upload env file if non-empty
     if [[ -s "$env_file" ]]; then
-        openshell sandbox upload "$name" "$env_file" "$SANDBOX_ENV_FILE" 2>/dev/null || true
+        openshell sandbox upload "$name" "$env_file" "$SANDBOX_MOUNT" 2>/dev/null || true
         echo "Uploaded API credentials to sandbox"
     fi
 
@@ -240,6 +259,14 @@ cmd_create() {
 
     # Upload API credentials and env vars
     upload_credentials "$name"
+
+    # Ensure claude is on PATH at the expected location inside the sandbox.
+    # The sandbox image installs claude at /usr/local/bin/claude, but
+    # claude's config expects ~/.local/bin/claude (HOME=/sandbox inside).
+    sandbox_ssh "$name" 'mkdir -p "$HOME/.local/bin" && \
+        command -v claude >/dev/null 2>&1 && \
+        [ ! -e "$HOME/.local/bin/claude" ] && \
+        ln -s "$(command -v claude)" "$HOME/.local/bin/claude"' 2>/dev/null || true
 
     # Shell init: source env file if present
     local shell_init="test -f '$SANDBOX_ENV_FILE' && . '$SANDBOX_ENV_FILE';"
