@@ -70,6 +70,14 @@ cmd_create() {
 
     local sandbox_dir="$SANDBOXES_DIR/$name"
     if [[ -d "$sandbox_dir" ]]; then
+        # Check if existing sandbox is the right type
+        local existing_type="claude"
+        if [[ -f "$sandbox_dir/type" ]]; then
+            existing_type="$(cat "$sandbox_dir/type")"
+        fi
+        if [[ "$existing_type" != "openshell" ]]; then
+            die "sandbox '$name' already exists as type '$existing_type' — delete it first or choose a different name"
+        fi
         cmd_resume "$name"
         return
     fi

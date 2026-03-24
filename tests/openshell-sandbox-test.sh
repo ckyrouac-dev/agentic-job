@@ -693,6 +693,31 @@ test_create_existing_sandbox_resumes() {
     assert_contains "$output" "resumed" "resumes existing sandbox"
 }
 
+test_create_rejects_wrong_type() {
+    create_git_project "myproject"
+    # Create a claude-type sandbox with same name
+    mkdir -p "$TEST_ROOT/home/sandboxes/wrong-type"
+    echo "claude" > "$TEST_ROOT/home/sandboxes/wrong-type/type"
+    echo "myproject" > "$TEST_ROOT/home/sandboxes/wrong-type/projects"
+
+    local output exit_code
+    output=$(run_cmd "wrong-type" 2>&1) && exit_code=$? || exit_code=$?
+    assert_contains "$output" "already exists as type 'claude'" "wrong type error" &&
+    assert_exit_code 1 $exit_code "exit code"
+}
+
+test_create_rejects_no_type_file() {
+    create_git_project "myproject"
+    # Create a sandbox with no type file (defaults to claude)
+    mkdir -p "$TEST_ROOT/home/sandboxes/no-type"
+    echo "myproject" > "$TEST_ROOT/home/sandboxes/no-type/projects"
+
+    local output exit_code
+    output=$(run_cmd "no-type" 2>&1) && exit_code=$? || exit_code=$?
+    assert_contains "$output" "already exists as type 'claude'" "no type defaults to claude" &&
+    assert_exit_code 1 $exit_code "exit code"
+}
+
 test_create_no_git_projects() {
     rm -rf "$TEST_ROOT/home/projects"
     mkdir -p "$TEST_ROOT/home/projects"
@@ -1265,6 +1290,8 @@ main() {
     run_test "create: no code on host" test_create_no_code_on_host
     run_test "create: multiple projects" test_create_multiple_projects
     run_test "create: existing sandbox resumes" test_create_existing_sandbox_resumes
+    run_test "create: rejects existing sandbox of wrong type" test_create_rejects_wrong_type
+    run_test "create: rejects sandbox with no type file (defaults claude)" test_create_rejects_no_type_file
     run_test "create: no git projects fails" test_create_no_git_projects
     run_test "create: skips non-git directories" test_create_skips_non_git_dirs
     run_test "create: no selection exits cleanly" test_create_no_selection_exits_cleanly
