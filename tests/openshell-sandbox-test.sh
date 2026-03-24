@@ -762,19 +762,7 @@ test_create_openshell_policy_flag() {
     create_git_project "myproject"
 
     run_cmd "policy-sb" >/dev/null
-    assert_mock_called "openshell" "sandbox create.*--policy" "policy flag"
-}
-
-test_create_policy_contains_vertex_endpoints() {
-    create_git_project "myproject"
-
-    # Set CLOUD_ML_REGION so the policy includes Vertex AI endpoints
-    export CLOUD_ML_REGION="us-east5"
-    run_cmd "vertex-sb" >/dev/null
-    unset CLOUD_ML_REGION
-
-    # The openshell mock logs the --policy <file> argument; verify the create call used --policy
-    assert_mock_called "openshell" "sandbox create.*--policy" "policy flag with vertex"
+    assert_mock_called "openshell" "sandbox create.*--policy.*sandbox-policy.yaml" "policy flag"
 }
 
 test_create_openshell_no_tty() {
@@ -1312,7 +1300,6 @@ main() {
     run_test "create: no selection exits cleanly" test_create_no_selection_exits_cleanly
     run_test "create: openshell sandbox create called" test_create_openshell_sandbox_created
     run_test "create: policy flag" test_create_openshell_policy_flag
-    run_test "create: policy includes vertex endpoints" test_create_policy_contains_vertex_endpoints
     run_test "create: no-tty flag" test_create_openshell_no_tty
     run_test "create: sleep infinity" test_create_openshell_sleep_infinity
     run_test "create: uploads project" test_create_uploads_project

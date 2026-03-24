@@ -16,11 +16,14 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 PROJECTS_DIR="$HOME/projects"
 SANDBOXES_DIR="$HOME/sandboxes"
 SANDBOX_MOUNT="/sandbox"
 SANDBOX_ENV_FILE="$SANDBOX_MOUNT/.sandbox-env"
 SANDBOX_CREDENTIALS_DIR="$SANDBOX_MOUNT/.credentials"
+SANDBOX_POLICY="$REPO_DIR/dotconfig/openshell/sandbox-policy.yaml"
 
 # ─── Usage ──────────────────────────────────────────────────────────────────
 
@@ -52,111 +55,6 @@ validate_name() {
 }
 
 tmux_session() { echo "sandbox/$1"; }
-
-# Generate a sandbox policy YAML that includes the default claude_code endpoints
-# plus Vertex AI endpoints for Google Cloud authentication.
-# Writes the policy to a temp file and prints the path.
-generate_sandbox_policy() {
-    local localrc="$HOME/.local.rc"
-    local region="${CLOUD_ML_REGION:-}"
-
-    if [[ -z "$region" && -f "$localrc" ]]; then
-        # shellcheck disable=SC1090
-        source "$localrc"
-        region="${CLOUD_ML_REGION:-}"
-    fi
-
-    local policy_file
-    policy_file=$(mktemp --suffix=.yaml)
-
-    cat > "$policy_file" <<POLICY
-version: 1
-filesystem_policy:
-  include_workdir: true
-  read_only:
-    - /usr
-    - /lib
-    - /proc
-    - /dev/urandom
-    - /app
-    - /etc
-    - /var/log
-  read_write:
-    - /sandbox
-    - /tmp
-    - /dev/null
-landlock:
-  compatibility: best_effort
-process:
-  run_as_user: sandbox
-  run_as_group: sandbox
-network_policies:
-  claude_code:
-    name: claude-code
-    endpoints:
-      - host: api.anthropic.com
-        port: 443
-        protocol: rest
-        tls: terminate
-        enforcement: enforce
-        access: full
-      - host: statsig.anthropic.com
-        port: 443
-      - host: sentry.io
-        port: 443
-      - host: raw.githubusercontent.com
-        port: 443
-      - host: platform.claude.com
-        port: 443
-POLICY
-
-    # Add Vertex AI endpoints if region is configured
-    if [[ -n "$region" ]]; then
-        cat >> "$policy_file" <<VERTEX
-      - host: ${region}-aiplatform.googleapis.com
-        port: 443
-      - host: oauth2.googleapis.com
-        port: 443
-VERTEX
-    fi
-
-    cat >> "$policy_file" <<'POLICY'
-    binaries:
-      - path: /usr/local/bin/claude
-      - path: /usr/bin/node
-  github_rest_api:
-    name: github-rest-api
-    endpoints:
-      - host: api.github.com
-        port: 443
-        protocol: rest
-        tls: terminate
-        enforcement: enforce
-        access: read-only
-    binaries:
-      - path: /usr/local/bin/claude
-      - path: /usr/bin/gh
-  github_ssh_over_https:
-    name: github-ssh-over-https
-    endpoints:
-      - host: github.com
-        port: 443
-        protocol: rest
-        tls: terminate
-        enforcement: enforce
-        rules:
-          - allow:
-              method: GET
-              path: /**/info/refs*
-          - allow:
-              method: POST
-              path: /**/git-upload-pack
-    binaries:
-      - path: /usr/bin/git
-POLICY
-
-    echo "$policy_file"
-}
 
 # Run a command inside the sandbox via SSH
 sandbox_ssh() {
@@ -314,14 +212,10 @@ cmd_create() {
     done <<< "$selected"
     echo "$selected" > "$sandbox_dir/projects"
 
-    # Generate custom network policy with Vertex AI endpoints
-    local policy_file
-    policy_file="$(generate_sandbox_policy)"
-
     # Create OpenShell sandbox (non-interactive, keep alive)
     # Run in background because `sleep infinity` blocks the create command
     echo "Creating OpenShell sandbox '$name'..."
-    openshell sandbox create --name "$name" --policy "$policy_file" --no-tty -- sleep infinity &>/dev/null &
+    openshell sandbox create --name "$name" --policy "$SANDBOX_POLICY" --no-tty -- sleep infinity &>/dev/null &
     disown
 
     # Wait for sandbox to become available
@@ -330,15 +224,11 @@ cmd_create() {
     while ! openshell sandbox get "$name" >/dev/null 2>&1; do
         retries=$((retries + 1))
         if [[ "$retries" -gt "$max_retries" ]]; then
-            rm -f "$policy_file"
             rm -rf "$sandbox_dir"
             die "timed out waiting for OpenShell sandbox '$name' to start"
         fi
         sleep 1
     done
-
-    # Clean up the temp policy file now that openshell has read it
-    rm -f "$policy_file"
 
     # Upload each selected project into the sandbox
     local upload_success=0
