@@ -8,18 +8,11 @@ RUN dnf -y install 'dnf5-command(copr)' && \
     dnf clean all && \
     rm /run/packages
 
-# Create sandbox user (matches OpenShell policy run_as_user)
-RUN useradd -m -d /sandbox -s /bin/bash sandbox && \
-    echo 'sandbox ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/sandbox
-
-USER sandbox
-WORKDIR /sandbox
-
-# Install Claude Code and pre-install marketplace extensions
+# Install Claude Code system-wide.
+# OpenShell creates the sandbox user and mounts /sandbox at runtime,
+# so we install as root to /usr/local/bin and avoid touching /sandbox.
 RUN curl -fsSL https://claude.ai/install.sh | bash && \
-    /sandbox/.local/bin/claude --version && \
-    /sandbox/.local/bin/claude mcp install-marketplace 2>/dev/null || true
-
-ENV PATH="/sandbox/.local/bin:$PATH"
+    mv /root/.claude/local/bin/claude /usr/local/bin/claude || \
+    mv /root/.local/bin/claude /usr/local/bin/claude
 
 CMD ["sleep", "infinity"]
