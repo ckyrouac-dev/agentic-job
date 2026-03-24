@@ -32,16 +32,9 @@ jobs:
           swap-storage: true
 
       - name: Checkout repository
-        uses: actions/checkout@v2
+        uses: actions/checkout@v4
         with:
           ref: master
-
-      - name: Log in to Quay.io
-        uses: redhat-actions/podman-login@v1
-        with:
-          username: ${{ env.REGISTRY_USER }}
-          password: ${{ env.REGISTRY_PASSWORD }}
-          registry: ${{ env.IMAGE_REGISTRY }}
 
       - name: Update podman
         run: |
@@ -54,6 +47,10 @@ jobs:
           /bin/time -f '%E %C' sudo apt update
           # skopeo is currently older in plucky for some reason hence --allow-downgrades
           /bin/time -f '%E %C' sudo apt install -y --allow-downgrades crun/plucky podman/plucky skopeo/plucky
+
+      - name: Log in to ghcr.io
+        run: |
+          echo "${{ env.REGISTRY_PASSWORD }}" | sudo podman login -u "${{ env.REGISTRY_USER }}" --password-stdin ${{ env.IMAGE_REGISTRY }}
 
       - name: Build base
         run: |
