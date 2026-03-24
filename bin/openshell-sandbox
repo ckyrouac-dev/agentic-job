@@ -88,7 +88,8 @@ upload_credentials() {
 
     # Stage env file with the exact filename we want inside the sandbox
     local env_file="$tmpdir/.sandbox-env"
-    : > "$env_file"
+    # Ensure $HOME/.local/bin is on PATH (claude symlink lives there)
+    echo 'export PATH="$HOME/.local/bin:$PATH"' > "$env_file"
 
     local credentials_path=""
 
@@ -111,11 +112,8 @@ upload_credentials() {
         fi
     done
 
-    # Upload env file if non-empty
-    if [[ -s "$env_file" ]]; then
-        openshell sandbox upload "$name" "$env_file" "$SANDBOX_MOUNT" 2>/dev/null || true
-        echo "Uploaded API credentials to sandbox"
-    fi
+    # Upload env file
+    openshell sandbox upload "$name" "$env_file" "$SANDBOX_MOUNT" 2>/dev/null || true
 
     rm -rf "$tmpdir"
 }
