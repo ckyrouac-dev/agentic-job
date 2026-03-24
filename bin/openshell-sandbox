@@ -24,7 +24,7 @@ SANDBOX_MOUNT="/sandbox"
 SANDBOX_ENV_FILE="$SANDBOX_MOUNT/.sandbox-env"
 SANDBOX_CREDENTIALS_DIR="$SANDBOX_MOUNT/.credentials"
 SANDBOX_POLICY="$REPO_DIR/dotconfig/openshell/sandbox-policy.yaml"
-SANDBOX_IMAGE="$REPO_DIR/sandbox"
+SANDBOX_IMAGE="quay.io/ckyrouac/sandbox:latest"
 
 # ─── Usage ──────────────────────────────────────────────────────────────────
 
