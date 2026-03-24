@@ -185,6 +185,7 @@ cmd_create() {
 
     # Create metadata directory (no code — just a projects file)
     mkdir -p "$sandbox_dir"
+    echo "claude" > "$sandbox_dir/type"
 
     # Write project list to metadata file
     local primary_project=""
