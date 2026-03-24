@@ -19,6 +19,8 @@ set -euo pipefail
 PROJECTS_DIR="$HOME/projects"
 SANDBOXES_DIR="$HOME/sandboxes"
 SANDBOX_MOUNT="/sandbox"
+SANDBOX_ENV_FILE="$SANDBOX_MOUNT/.sandbox-env"
+SANDBOX_CREDENTIALS_DIR="$SANDBOX_MOUNT/.credentials"
 
 # ─── Usage ──────────────────────────────────────────────────────────────────
 
@@ -50,6 +52,51 @@ validate_name() {
 }
 
 tmux_session() { echo "sandbox/$1"; }
+
+# Upload API credentials and env vars into the sandbox
+upload_credentials() {
+    local name="$1"
+
+    # Source local.rc for Vertex/API environment variables
+    local localrc="$HOME/.local.rc"
+    if [[ -f "$localrc" ]]; then
+        # shellcheck disable=SC1090
+        source "$localrc"
+    fi
+
+    # Build env file
+    local tmpdir
+    tmpdir=$(mktemp -d)
+
+    local env_file="$tmpdir/sandbox-env"
+    : > "$env_file"
+
+    local credentials_path=""
+
+    # Upload Google credentials file if set
+    if [[ -n "${GOOGLE_APPLICATION_CREDENTIALS:-}" && -f "$GOOGLE_APPLICATION_CREDENTIALS" ]]; then
+        credentials_path="$SANDBOX_CREDENTIALS_DIR/application_default_credentials.json"
+        openshell sandbox upload "$name" "$GOOGLE_APPLICATION_CREDENTIALS" "$credentials_path" 2>/dev/null || true
+        echo "export GOOGLE_APPLICATION_CREDENTIALS='$credentials_path'" >> "$env_file"
+    fi
+
+    # Write env vars (only if set)
+    for var in ANTHROPIC_API_KEY CLAUDE_CODE_USE_VERTEX CLOUD_ML_REGION \
+               ANTHROPIC_VERTEX_PROJECT_ID ANTHROPIC_MODEL \
+               GOOGLE_CLOUD_PROJECT VERTEX_LOCATION; do
+        if [[ -n "${!var:-}" ]]; then
+            echo "export $var='${!var}'" >> "$env_file"
+        fi
+    done
+
+    # Upload env file if non-empty
+    if [[ -s "$env_file" ]]; then
+        openshell sandbox upload "$name" "$env_file" "$SANDBOX_ENV_FILE" 2>/dev/null || true
+        echo "Uploaded API credentials to sandbox"
+    fi
+
+    rm -rf "$tmpdir"
+}
 
 # ─── cmd_create ─────────────────────────────────────────────────────────────
 
@@ -191,6 +238,12 @@ cmd_create() {
         die "all project uploads failed"
     fi
 
+    # Upload API credentials and env vars
+    upload_credentials "$name"
+
+    # Shell init: source env file if present
+    local shell_init="test -f '$SANDBOX_ENV_FILE' && . '$SANDBOX_ENV_FILE';"
+
     # Create tmux session with 3-pane layout
     local session
     session="$(tmux_session "$name")"
@@ -214,10 +267,10 @@ cmd_create() {
     # Pane 2 (bottom-left): claude
     tmux send-keys -t "$session:1.2" \
         "openshell sandbox connect '$name'" Enter
-    # Wait briefly for shell to start, then launch claude
+    # Wait briefly for shell to start, then source env and launch claude
     sleep 0.5
     tmux send-keys -t "$session:1.2" \
-        "cd '$primary_dir' && claude --dangerously-skip-permissions" Enter
+        "${shell_init} cd '$primary_dir' && claude --dangerously-skip-permissions" Enter
 
     # Focus Claude pane
     tmux select-pane -t "$session:1.2"
@@ -276,6 +329,12 @@ cmd_resume() {
         die "no projects found in sandbox '$name'"
     fi
 
+    # Re-upload credentials (may have changed since create)
+    upload_credentials "$name"
+
+    # Shell init: source env file if present
+    local shell_init="test -f '$SANDBOX_ENV_FILE' && . '$SANDBOX_ENV_FILE';"
+
     # Recreate tmux session with 3-pane layout
     local primary_dir="$SANDBOX_MOUNT/$primary_project"
 
@@ -299,7 +358,7 @@ cmd_resume() {
         "openshell sandbox connect '$name'" Enter
     sleep 0.5
     tmux send-keys -t "$session:1.2" \
-        "cd '$primary_dir' && claude --continue --dangerously-skip-permissions" Enter
+        "${shell_init} cd '$primary_dir' && claude --continue --dangerously-skip-permissions" Enter
 
     # Focus Claude pane
     tmux select-pane -t "$session:1.2"
