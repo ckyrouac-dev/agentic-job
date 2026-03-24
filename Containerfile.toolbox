@@ -1,0 +1,3 @@
+FROM quay.io/ckyrouac/toolbox-dev
+
+USER root
