@@ -40,6 +40,8 @@ network_policies:
         port: 443
       - host: oauth2.googleapis.com
         port: 443
+      - host: registry.npmjs.org
+        port: 443
     binaries:
       - path: /usr/local/bin/claude
       - path: /usr/bin/node
