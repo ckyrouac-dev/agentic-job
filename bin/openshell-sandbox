@@ -324,20 +324,21 @@ cmd_create() {
     openshell sandbox create --name "$name" --policy "$policy_file" --no-tty -- sleep infinity &>/dev/null &
     disown
 
-    # Clean up the temp policy file (already read by openshell)
-    rm -f "$policy_file"
-
     # Wait for sandbox to become available
     local retries=0
     local max_retries="${OPENSHELL_CREATE_TIMEOUT:-30}"
     while ! openshell sandbox get "$name" >/dev/null 2>&1; do
         retries=$((retries + 1))
         if [[ "$retries" -gt "$max_retries" ]]; then
+            rm -f "$policy_file"
             rm -rf "$sandbox_dir"
             die "timed out waiting for OpenShell sandbox '$name' to start"
         fi
         sleep 1
     done
+
+    # Clean up the temp policy file now that openshell has read it
+    rm -f "$policy_file"
 
     # Upload each selected project into the sandbox
     local upload_success=0
