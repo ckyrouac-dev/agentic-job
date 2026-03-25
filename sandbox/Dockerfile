@@ -30,6 +30,9 @@ RUN curl -fsSL https://claude.ai/install.sh | bash && \
     cp /root/.local/bin/claude /usr/local/bin/claude && \
     chmod 755 /usr/local/bin/claude
 
+# Configure git for sandbox user
+COPY --chown=sandbox:sandbox sandbox/gitconfig /sandbox/.gitconfig
+
 COPY --chmod=755 sandbox/entrypoint.sh /entrypoint.sh
 ENTRYPOINT ["/entrypoint.sh"]
 CMD ["sleep", "infinity"]
