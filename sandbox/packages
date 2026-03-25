@@ -15,6 +15,7 @@ make
 man-db
 man-pages
 neovim
+powerline
 python3-neovim
 ripgrep
 rust
