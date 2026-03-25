@@ -46,7 +46,7 @@ alias vim='nvim'
 alias stop-clowder='kubectl scale --replicas=0 deployments/clowder-controller-manager -n clowder-system'
 alias start-clowder='kubectl scale --replicas=1 deployments/clowder-controller-manager -n clowder-system'
 
-if [ -f `which powerline-daemon` ]; then
+if command -v powerline-daemon &>/dev/null; then
 	powerline-daemon -q
 	POWERLINE_BASH_CONTINUATION=1
 	POWERLINE_BASH_SELECT=1
