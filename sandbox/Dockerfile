@@ -41,4 +41,6 @@ RUN GITSTATUS_DIR="/sandbox/.zprezto/modules/prompt/external/powerlevel10k/gitst
     curl -fsSL https://github.com/romkatv/gitstatus/releases/download/v1.5.4/gitstatusd-linux-x86_64.tar.gz | \
     tar -xz -C "$GITSTATUS_DIR/usrbin"
 
-ENTRYPOINT ["/bin/sh", "-c"]
+COPY --chmod=755 sandbox/entrypoint.sh /entrypoint.sh
+ENTRYPOINT ["/entrypoint.sh"]
+CMD ["sleep", "infinity"]
