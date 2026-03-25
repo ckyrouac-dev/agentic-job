@@ -242,6 +242,11 @@ cmd_create() {
             continue
         fi
 
+        # Upload .git directory (excluded by default gitignore filtering)
+        if [[ -d "$project_root/.git" ]]; then
+            openshell sandbox upload --no-git-ignore "$name" "$project_root/.git" "$SANDBOX_MOUNT/$project/.git"
+        fi
+
         # Upload .claude directory and CLAUDE.md if present
         if [[ -d "$project_root/.claude" ]]; then
             openshell sandbox upload "$name" "$project_root/.claude" "$SANDBOX_MOUNT/$project/.claude"
