@@ -36,4 +36,9 @@ USER sandbox
 WORKDIR /sandbox
 RUN /sandbox/dotfiles/setup.sh -z
 
+# Pre-install gitstatusd so P10k doesn't need network at runtime
+RUN GITSTATUS_DIR="/sandbox/.zprezto/modules/prompt/external/powerlevel10k/gitstatus" && \
+    curl -fsSL https://github.com/romkatv/gitstatus/releases/download/v1.5.4/gitstatusd-linux-x86_64.tar.gz | \
+    tar -xz -C "$GITSTATUS_DIR/usrbin"
+
 ENTRYPOINT ["/bin/zsh"]
