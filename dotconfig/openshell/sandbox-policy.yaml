@@ -42,7 +42,7 @@ network_policies:
         port: 443
       - host: registry.npmjs.org
         port: 443
-      - host: testing-farm.io
+      - host: "*.testing-farm.io"
         port: 443
     binaries:
       - path: /usr/local/bin/claude
