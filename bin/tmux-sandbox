@@ -59,6 +59,23 @@ validate_name() {
 
 tmux_session() { echo "sandbox/$1"; }
 
+# Build the SSH command used to connect to a sandbox.
+#
+# Includes keepalive settings to prevent idle connection drops (the gateway
+# proxy silently closes connections after ~30 min of inactivity).
+sandbox_ssh_cmd() {
+    local name="$1"
+    echo "ssh -t" \
+        "-o StrictHostKeyChecking=no" \
+        "-o UserKnownHostsFile=/dev/null" \
+        "-o GlobalKnownHostsFile=/dev/null" \
+        "-o LogLevel=ERROR" \
+        "-o ServerAliveInterval=30" \
+        "-o ServerAliveCountMax=3" \
+        "-o 'ProxyCommand=openshell ssh-proxy --gateway-name openshell --name $name'" \
+        "sandbox@openshell-$name"
+}
+
 # Run a command inside the sandbox via SSH
 sandbox_ssh() {
     local name="$1"
@@ -67,6 +84,8 @@ sandbox_ssh() {
         -o UserKnownHostsFile=/dev/null \
         -o GlobalKnownHostsFile=/dev/null \
         -o LogLevel=ERROR \
+        -o ServerAliveInterval=30 \
+        -o ServerAliveCountMax=3 \
         -o "ProxyCommand=openshell ssh-proxy --gateway-name openshell --name $name" \
         "sandbox@openshell-$name" "$@"
 }
@@ -316,13 +335,15 @@ cmd_create() {
     local session
     session="$(tmux_session "$name")"
     local primary_dir="$SANDBOX_MOUNT/$primary_project"
+    local connect_cmd
+    connect_cmd="$(sandbox_ssh_cmd "$name")"
 
     tmux new-session -ds "$session" -c "$HOME"
     tmux rename-window -t "$session:1" sandbox
 
     # Pane 1 (top): shell for editor
     tmux send-keys -t "$session:1.1" \
-        "openshell sandbox connect '$name'" Enter
+        "$connect_cmd" Enter
 
     # Bottom 50% split
     tmux split-window -v -l 50% -t "$session:1"
@@ -330,11 +351,11 @@ cmd_create() {
     # Pane 3 (bottom-right): shell
     tmux split-window -h -l 50% -t "$session:1.2"
     tmux send-keys -t "$session:1.3" \
-        "openshell sandbox connect '$name'" Enter
+        "$connect_cmd" Enter
 
     # Pane 2 (bottom-left): claude
     tmux send-keys -t "$session:1.2" \
-        "openshell sandbox connect '$name'" Enter
+        "$connect_cmd" Enter
     # Wait briefly for shell to start, then source env and launch claude
     sleep 0.5
     tmux send-keys -t "$session:1.2" \
@@ -406,13 +427,15 @@ cmd_resume() {
 
     # Recreate tmux session with 3-pane layout
     local primary_dir="$SANDBOX_MOUNT/$primary_project"
+    local connect_cmd
+    connect_cmd="$(sandbox_ssh_cmd "$name")"
 
     tmux new-session -ds "$session" -c "$HOME"
     tmux rename-window -t "$session:1" sandbox
 
     # Pane 1 (top): shell for editor
     tmux send-keys -t "$session:1.1" \
-        "openshell sandbox connect '$name'" Enter
+        "$connect_cmd" Enter
 
     # Bottom 50% split
     tmux split-window -v -l 50% -t "$session:1"
@@ -420,11 +443,11 @@ cmd_resume() {
     # Pane 3 (bottom-right): shell
     tmux split-window -h -l 50% -t "$session:1.2"
     tmux send-keys -t "$session:1.3" \
-        "openshell sandbox connect '$name'" Enter
+        "$connect_cmd" Enter
 
     # Pane 2 (bottom-left): claude with --continue
     tmux send-keys -t "$session:1.2" \
-        "openshell sandbox connect '$name'" Enter
+        "$connect_cmd" Enter
     sleep 0.5
     tmux send-keys -t "$session:1.2" \
         "${shell_init} cd '$primary_dir' && claude --continue --dangerously-skip-permissions" Enter

@@ -893,7 +893,7 @@ test_create_tmux_pane1_openshell() {
     create_git_project "myproject"
 
     run_cmd "p1-sb" >/dev/null
-    assert_mock_called "tmux" "send-keys -t sandbox/p1-sb:1.1.*openshell sandbox connect" "pane 1 openshell"
+    assert_mock_called "tmux" "send-keys -t sandbox/p1-sb:1.1.*ssh -t.*ServerAliveInterval" "pane 1 ssh connect"
 }
 
 test_create_tmux_pane2_claude() {
@@ -907,7 +907,7 @@ test_create_tmux_pane3_openshell() {
     create_git_project "myproject"
 
     run_cmd "p3-sb" >/dev/null
-    assert_mock_called "tmux" "send-keys -t sandbox/p3-sb:1.3.*openshell sandbox connect" "pane 3 openshell"
+    assert_mock_called "tmux" "send-keys -t sandbox/p3-sb:1.3.*ssh -t.*ServerAliveInterval" "pane 3 ssh connect"
 }
 
 test_create_tmux_focus_claude_pane() {
