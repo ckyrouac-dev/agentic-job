@@ -137,6 +137,12 @@ upload_credentials() {
     # Upload env file
     openshell sandbox upload "$name" "$env_file" "$SANDBOX_MOUNT" 2>/dev/null || true
 
+    # Ensure every new shell inside the sandbox sources the env file
+    # automatically (survives SSH reconnects).
+    sandbox_ssh "$name" \
+        "grep -q 'sandbox-env' ~/.bashrc 2>/dev/null || echo 'test -f $SANDBOX_ENV_FILE && . $SANDBOX_ENV_FILE' >> ~/.bashrc" \
+        2>/dev/null || true
+
     rm -rf "$tmpdir"
 }
 
