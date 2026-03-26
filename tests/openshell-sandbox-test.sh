@@ -970,7 +970,9 @@ test_create_uploads_claude_settings() {
     create_git_project "myproject"
 
     run_cmd "cs-sb" >/dev/null
-    assert_mock_called "openshell" "sandbox upload cs-sb .*/.claude /sandbox/.claude" "settings dir uploaded"
+    assert_mock_called "openshell" "sandbox upload cs-sb .*/settings.json /sandbox/.claude" "settings.json uploaded" &&
+    assert_mock_called "openshell" "sandbox upload cs-sb .*/.credentials.json /sandbox/.claude" ".credentials.json uploaded" &&
+    assert_mock_called "openshell" "sandbox upload cs-sb .*/CLAUDE.md /sandbox/.claude" "CLAUDE.md uploaded"
 }
 
 test_create_no_claude_json_still_works() {
@@ -992,12 +994,12 @@ test_create_no_claude_dir_still_works() {
     assert_contains "$output" "Sandbox 'no-cd-sb' created." "still created"
 }
 
-test_resume_uploads_claude_json() {
+test_resume_skips_claude_json() {
     create_git_project "myproject"
     create_sandbox_manually "rcj-sb" "myproject"
 
     run_cmd "rcj-sb" >/dev/null
-    assert_mock_called "openshell" "sandbox upload rcj-sb .*/.claude.json /sandbox" ".claude.json uploaded on resume"
+    assert_mock_not_called "openshell" "sandbox upload rcj-sb .*/.claude.json /sandbox" ".claude.json NOT uploaded on resume"
 }
 
 test_resume_uploads_claude_settings() {
@@ -1005,7 +1007,9 @@ test_resume_uploads_claude_settings() {
     create_sandbox_manually "rcs-sb" "myproject"
 
     run_cmd "rcs-sb" >/dev/null
-    assert_mock_called "openshell" "sandbox upload rcs-sb .*/.claude /sandbox/.claude" "settings dir uploaded on resume"
+    assert_mock_called "openshell" "sandbox upload rcs-sb .*/settings.json /sandbox/.claude" "settings.json uploaded on resume" &&
+    assert_mock_called "openshell" "sandbox upload rcs-sb .*/.credentials.json /sandbox/.claude" ".credentials.json uploaded on resume" &&
+    assert_mock_called "openshell" "sandbox upload rcs-sb .*/CLAUDE.md /sandbox/.claude" "CLAUDE.md uploaded on resume"
 }
 
 # ─── Tests: Resume ───────────────────────────────────────────────────────────
@@ -1582,7 +1586,7 @@ main() {
     run_test "create: uploads claude settings dir" test_create_uploads_claude_settings
     run_test "create: works without .claude.json" test_create_no_claude_json_still_works
     run_test "create: works without .claude dir" test_create_no_claude_dir_still_works
-    run_test "resume: uploads .claude.json" test_resume_uploads_claude_json
+    run_test "resume: skips .claude.json" test_resume_skips_claude_json
     run_test "resume: uploads claude settings dir" test_resume_uploads_claude_settings
 
     echo ""
