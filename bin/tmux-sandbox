@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 #
-# openshell-sandbox — Isolated sandbox environments using NVIDIA OpenShell.
+# tmux-sandbox — Isolated sandbox environments using NVIDIA OpenShell.
 #
 # Creates sandboxes using OpenShell for kernel-level isolation (Landlock LSM,
 # seccomp, network namespaces). Projects are uploaded into the sandbox
 # filesystem — no host-accessible volume exists.
 #
 # Usage:
-#   openshell-sandbox [<name>]          Create or resume a sandbox
-#   openshell-sandbox add <name>        Add project(s) to an existing sandbox
-#   openshell-sandbox pull <name>       Download, review + pull changes
-#   openshell-sandbox delete <name>     Tear down sandbox and tmux session
-#   openshell-sandbox list              List existing sandboxes
-#   openshell-sandbox --help            Usage
+#   tmux-sandbox [<name>]          Create or resume a sandbox
+#   tmux-sandbox add <name>        Add project(s) to an existing sandbox
+#   tmux-sandbox pull <name>       Download, review + pull changes
+#   tmux-sandbox delete <name>     Tear down sandbox and tmux session
+#   tmux-sandbox list              List existing sandboxes
+#   tmux-sandbox --help            Usage
 #
 
 set -euo pipefail
@@ -32,11 +32,11 @@ SANDBOX_IMAGE="quay.io/ckyrouac/sandbox:latest"
 usage() {
     cat <<'EOF'
 Usage:
-  openshell-sandbox [<name>]          Create or resume a sandbox
-  openshell-sandbox add <name>        Add project(s) to an existing sandbox
-  openshell-sandbox pull <name>       Download, review + pull changes
-  openshell-sandbox delete <name>     Tear down sandbox and tmux session
-  openshell-sandbox list              List existing sandboxes
+  tmux-sandbox [<name>]          Create or resume a sandbox
+  tmux-sandbox add <name>        Add project(s) to an existing sandbox
+  tmux-sandbox pull <name>       Download, review + pull changes
+  tmux-sandbox delete <name>     Tear down sandbox and tmux session
+  tmux-sandbox list              List existing sandboxes
 
 Options:
   -h, --help                          Show this help message
@@ -372,7 +372,7 @@ cmd_resume() {
 
     # Verify sandbox still exists in OpenShell
     if ! openshell sandbox get "$name" >/dev/null 2>&1; then
-        die "OpenShell sandbox '$name' not found — use 'openshell-sandbox delete $name' and recreate"
+        die "OpenShell sandbox '$name' not found — use 'tmux-sandbox delete $name' and recreate"
     fi
 
     # If tmux session already exists, just switch to it
@@ -450,7 +450,7 @@ cmd_resume() {
 cmd_add() {
     local name="${1:-}"
     if [[ -z "$name" ]]; then
-        die "usage: openshell-sandbox add <name>"
+        die "usage: tmux-sandbox add <name>"
     fi
     validate_name "$name"
 
@@ -567,7 +567,7 @@ cmd_add() {
 cmd_pull() {
     local name="${1:-}"
     if [[ -z "$name" ]]; then
-        die "usage: openshell-sandbox pull <name>"
+        die "usage: tmux-sandbox pull <name>"
     fi
     validate_name "$name"
 
@@ -719,7 +719,7 @@ cmd_pull() {
 cmd_delete() {
     local name="${1:-}"
     if [[ -z "$name" ]]; then
-        die "usage: openshell-sandbox delete <name>"
+        die "usage: tmux-sandbox delete <name>"
     fi
     validate_name "$name"
 

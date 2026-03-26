@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 #
-# Comprehensive test suite for openshell-sandbox
+# Comprehensive test suite for tmux-sandbox
 #
 # Runs entirely in a temp directory with mock wrappers for openshell, tmux, and fzf.
 # Uses real git repos for filesystem/git behavior validation.
 #
-# Usage: ./tests/openshell-sandbox-test.sh
+# Usage: ./tests/tmux-sandbox-test.sh
 #
 
 set -uo pipefail
@@ -139,7 +139,7 @@ run_test() {
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-SANDBOX_CMD="$REPO_DIR/bin/openshell-sandbox"
+SANDBOX_CMD="$REPO_DIR/bin/tmux-sandbox"
 
 TEST_ROOT=""
 MOCK_BIN=""
@@ -512,7 +512,7 @@ test_help_short_flag() {
     local output
     output=$(run_cmd -h)
     assert_contains "$output" "Usage:" "help text" &&
-    assert_contains "$output" "openshell-sandbox" "command name" &&
+    assert_contains "$output" "tmux-sandbox" "command name" &&
     assert_contains "$output" "--help" "help option listed"
 }
 
@@ -542,7 +542,7 @@ test_help_no_unlock_lock() {
 test_validate_name_empty() {
     local output exit_code
     output=$(run_cmd pull "" 2>&1) && exit_code=$? || exit_code=$?
-    assert_contains "$output" "usage: openshell-sandbox pull" "empty name caught" &&
+    assert_contains "$output" "usage: tmux-sandbox pull" "empty name caught" &&
     assert_exit_code 1 $exit_code "exits with error"
 }
 
@@ -1096,7 +1096,7 @@ test_resume_output_summary() {
 test_add_no_name() {
     local output exit_code
     output=$(run_cmd add 2>&1) && exit_code=$? || exit_code=$?
-    assert_contains "$output" "usage: openshell-sandbox add" "usage hint" &&
+    assert_contains "$output" "usage: tmux-sandbox add" "usage hint" &&
     assert_exit_code 1 $exit_code "exit code"
 }
 
@@ -1265,7 +1265,7 @@ test_add_help_shows_add() {
 test_pull_no_name() {
     local output exit_code
     output=$(run_cmd pull 2>&1) && exit_code=$? || exit_code=$?
-    assert_contains "$output" "usage: openshell-sandbox pull" "usage hint" &&
+    assert_contains "$output" "usage: tmux-sandbox pull" "usage hint" &&
     assert_exit_code 1 $exit_code "exit code"
 }
 
@@ -1390,7 +1390,7 @@ test_pull_cleans_up_remotes() {
 test_delete_no_name() {
     local output exit_code
     output=$(run_cmd delete 2>&1) && exit_code=$? || exit_code=$?
-    assert_contains "$output" "usage: openshell-sandbox delete" "usage hint"
+    assert_contains "$output" "usage: tmux-sandbox delete" "usage hint"
 }
 
 test_delete_nonexistent() {
@@ -1513,7 +1513,7 @@ test_name_with_dots() {
 # ─── Main ────────────────────────────────────────────────────────────────────
 
 main() {
-    echo "=== openshell-sandbox test suite ==="
+    echo "=== tmux-sandbox test suite ==="
     echo ""
 
     setup_test_env
