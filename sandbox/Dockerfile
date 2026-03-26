@@ -33,6 +33,10 @@ RUN curl -fsSL https://claude.ai/install.sh | bash && \
 # Configure git for sandbox user
 COPY --chown=sandbox:sandbox sandbox/gitconfig /sandbox/.gitconfig
 
+# Install Neovim configuration and pre-install plugins
+COPY --chown=sandbox:sandbox nvim /sandbox/.config/nvim
+RUN HOME=/sandbox su -s /bin/bash sandbox -c 'nvim --headless "+Lazy! sync" +qa' 2>/dev/null || true
+
 COPY --chmod=755 sandbox/entrypoint.sh /entrypoint.sh
 ENTRYPOINT ["/entrypoint.sh"]
 CMD ["sleep", "infinity"]
