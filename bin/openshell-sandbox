@@ -121,6 +121,43 @@ upload_credentials() {
     rm -rf "$tmpdir"
 }
 
+# Upload Claude Code configuration files into the sandbox.
+#
+# Copies the host's global Claude Code config so that the sandbox Claude
+# behaves identically (VIM mode, no first-run prompts, auth tokens, etc.).
+upload_claude_config() {
+    local name="$1"
+
+    local tmpdir
+    tmpdir=$(mktemp -d)
+
+    # Stage files using exact target filenames (openshell upload places
+    # source inside destination as a directory entry)
+
+    # ~/.claude.json — main config (editor mode, onboarding state, etc.)
+    if [[ -f "$HOME/.claude.json" ]]; then
+        cp "$HOME/.claude.json" "$tmpdir/.claude.json"
+        openshell sandbox upload "$name" "$tmpdir/.claude.json" "$SANDBOX_MOUNT" 2>/dev/null || true
+    fi
+
+    # ~/.claude/ directory — settings, credentials, global CLAUDE.md
+    local claude_dir="$HOME/.claude"
+    if [[ -d "$claude_dir" ]]; then
+        local staging="$tmpdir/.claude"
+        mkdir -p "$staging"
+
+        for f in settings.json .credentials.json CLAUDE.md; do
+            if [[ -f "$claude_dir/$f" ]]; then
+                cp "$claude_dir/$f" "$staging/$f"
+            fi
+        done
+
+        openshell sandbox upload "$name" "$staging" "$SANDBOX_MOUNT/.claude" 2>/dev/null || true
+    fi
+
+    rm -rf "$tmpdir"
+}
+
 # ─── cmd_create ─────────────────────────────────────────────────────────────
 
 cmd_create() {
@@ -268,8 +305,9 @@ cmd_create() {
         die "all project uploads failed"
     fi
 
-    # Upload API credentials and env vars
+    # Upload API credentials, env vars, and Claude Code config
     upload_credentials "$name"
+    upload_claude_config "$name"
 
     # Shell init: source env file if present
     local shell_init="test -f '$SANDBOX_ENV_FILE' && . '$SANDBOX_ENV_FILE';"
@@ -359,8 +397,9 @@ cmd_resume() {
         die "no projects found in sandbox '$name'"
     fi
 
-    # Re-upload credentials (may have changed since create)
+    # Re-upload credentials and Claude config (may have changed since create)
     upload_credentials "$name"
+    upload_claude_config "$name"
 
     # Shell init: source env file if present
     local shell_init="test -f '$SANDBOX_ENV_FILE' && . '$SANDBOX_ENV_FILE';"

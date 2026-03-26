@@ -155,8 +155,11 @@ setup_test_env() {
     mkdir -p "$TEST_ROOT/home/sandboxes"
     mkdir -p "$TEST_ROOT/home/.claude/projects"
     mkdir -p "$TEST_ROOT/home/.claude/settings"
-    touch "$TEST_ROOT/home/.claude.json"
+    echo '{"editorMode":"vim","hasCompletedOnboarding":true}' > "$TEST_ROOT/home/.claude.json"
     touch "$TEST_ROOT/home/.claude.json.backup"
+    echo '{"model":"test-model"}' > "$TEST_ROOT/home/.claude/settings.json"
+    echo '{"claudeAiOauth":{"accessToken":"test"}}' > "$TEST_ROOT/home/.claude/.credentials.json"
+    echo '# Test CLAUDE.md' > "$TEST_ROOT/home/.claude/CLAUDE.md"
 
     cat > "$TEST_ROOT/home/.gitconfig" <<'GITCFG'
 [user]
@@ -185,6 +188,14 @@ reset_mocks() {
     rm -rf "$TEST_ROOT/downloads"
     mkdir -p "$TEST_ROOT/home/projects"
     mkdir -p "$TEST_ROOT/home/sandboxes"
+
+    # Re-seed Claude config files (may have been removed by earlier tests)
+    mkdir -p "$TEST_ROOT/home/.claude"
+    echo '{"editorMode":"vim","hasCompletedOnboarding":true}' > "$TEST_ROOT/home/.claude.json"
+    echo '{"model":"test-model"}' > "$TEST_ROOT/home/.claude/settings.json"
+    echo '{"claudeAiOauth":{"accessToken":"test"}}' > "$TEST_ROOT/home/.claude/.credentials.json"
+    echo '# Test CLAUDE.md' > "$TEST_ROOT/home/.claude/CLAUDE.md"
+
     create_mocks
 }
 
@@ -822,7 +833,8 @@ test_create_no_claude_files_still_works() {
 
     local output
     output=$(run_cmd "plain-sb")
-    assert_mock_not_called "openshell" "upload.*\.claude" "no .claude upload" &&
+    assert_mock_not_called "openshell" "upload plain-sb .*/plain-proj/\.claude" "no project .claude upload" &&
+    assert_mock_not_called "openshell" "upload plain-sb .*/plain-proj/CLAUDE\.md" "no project CLAUDE.md upload" &&
     assert_contains "$output" "Sandbox 'plain-sb' created." "still created"
 }
 
@@ -943,6 +955,57 @@ test_create_primary_project_is_first() {
 
     run_cmd "primary-sb" >/dev/null
     assert_mock_called "tmux" "send-keys.*alpha" "primary project used"
+}
+
+# ─── Tests: Claude config upload ─────────────────────────────────────────────
+
+test_create_uploads_claude_json() {
+    create_git_project "myproject"
+
+    run_cmd "cj-sb" >/dev/null
+    assert_mock_called "openshell" "sandbox upload cj-sb .*/.claude.json /sandbox" ".claude.json uploaded"
+}
+
+test_create_uploads_claude_settings() {
+    create_git_project "myproject"
+
+    run_cmd "cs-sb" >/dev/null
+    assert_mock_called "openshell" "sandbox upload cs-sb .*/.claude /sandbox/.claude" "settings dir uploaded"
+}
+
+test_create_no_claude_json_still_works() {
+    create_git_project "myproject"
+    rm -f "$TEST_ROOT/home/.claude.json"
+
+    local output
+    output=$(run_cmd "no-cj-sb")
+    assert_contains "$output" "Sandbox 'no-cj-sb' created." "still created" &&
+    assert_mock_not_called "openshell" "sandbox upload no-cj-sb .*/.claude.json /sandbox" "no .claude.json upload"
+}
+
+test_create_no_claude_dir_still_works() {
+    create_git_project "myproject"
+    rm -rf "$TEST_ROOT/home/.claude"
+
+    local output
+    output=$(run_cmd "no-cd-sb")
+    assert_contains "$output" "Sandbox 'no-cd-sb' created." "still created"
+}
+
+test_resume_uploads_claude_json() {
+    create_git_project "myproject"
+    create_sandbox_manually "rcj-sb" "myproject"
+
+    run_cmd "rcj-sb" >/dev/null
+    assert_mock_called "openshell" "sandbox upload rcj-sb .*/.claude.json /sandbox" ".claude.json uploaded on resume"
+}
+
+test_resume_uploads_claude_settings() {
+    create_git_project "myproject"
+    create_sandbox_manually "rcs-sb" "myproject"
+
+    run_cmd "rcs-sb" >/dev/null
+    assert_mock_called "openshell" "sandbox upload rcs-sb .*/.claude /sandbox/.claude" "settings dir uploaded on resume"
 }
 
 # ─── Tests: Resume ───────────────────────────────────────────────────────────
@@ -1512,6 +1575,15 @@ main() {
     run_test "create: switch client inside tmux" test_create_tmux_switch_inside_tmux
     run_test "create: output summary" test_create_output_summary
     run_test "create: primary project is first selected" test_create_primary_project_is_first
+
+    echo ""
+    echo "--- Claude Config ---"
+    run_test "create: uploads .claude.json" test_create_uploads_claude_json
+    run_test "create: uploads claude settings dir" test_create_uploads_claude_settings
+    run_test "create: works without .claude.json" test_create_no_claude_json_still_works
+    run_test "create: works without .claude dir" test_create_no_claude_dir_still_works
+    run_test "resume: uploads .claude.json" test_resume_uploads_claude_json
+    run_test "resume: uploads claude settings dir" test_resume_uploads_claude_settings
 
     echo ""
     echo "--- Resume ---"
