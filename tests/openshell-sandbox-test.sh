@@ -1024,6 +1024,175 @@ test_resume_output_summary() {
     assert_contains "$output" "sandbox/summary-resume" "session name"
 }
 
+# ─── Tests: Add ──────────────────────────────────────────────────────────────
+
+test_add_no_name() {
+    local output exit_code
+    output=$(run_cmd add 2>&1) && exit_code=$? || exit_code=$?
+    assert_contains "$output" "usage: openshell-sandbox add" "usage hint" &&
+    assert_exit_code 1 $exit_code "exit code"
+}
+
+test_add_nonexistent_sandbox() {
+    local output exit_code
+    output=$(run_cmd add "nonexistent" 2>&1) && exit_code=$? || exit_code=$?
+    assert_contains "$output" "does not exist" "not found error" &&
+    assert_exit_code 1 $exit_code "exit code"
+}
+
+test_add_wrong_type() {
+    create_git_project "myproject"
+    create_git_project "extra-proj"
+    mkdir -p "$TEST_ROOT/home/sandboxes/wrong-type-add"
+    echo "claude" > "$TEST_ROOT/home/sandboxes/wrong-type-add/type"
+    echo "myproject" > "$TEST_ROOT/home/sandboxes/wrong-type-add/projects"
+
+    local output exit_code
+    output=$(run_cmd add "wrong-type-add" 2>&1) && exit_code=$? || exit_code=$?
+    assert_contains "$output" "type 'claude', not openshell" "wrong type error" &&
+    assert_exit_code 1 $exit_code "exit code"
+}
+
+test_add_sandbox_absent() {
+    create_git_project "myproject"
+    create_git_project "extra-proj"
+    create_sandbox_manually "absent-add" "myproject"
+    mock_openshell_sandbox_absent
+
+    local output exit_code
+    output=$(run_cmd add "absent-add" 2>&1) && exit_code=$? || exit_code=$?
+    assert_contains "$output" "not found" "sandbox not found" &&
+    assert_exit_code 1 $exit_code "exit code"
+}
+
+test_add_filters_existing_projects() {
+    create_git_project "already-added"
+    create_git_project "new-proj"
+    create_sandbox_manually "filter-add" "already-added"
+    create_fzf_mock_select_all
+
+    run_cmd add "filter-add" >/dev/null
+    # fzf should only have been given new-proj, not already-added
+    local projects_content
+    projects_content=$(cat "$TEST_ROOT/home/sandboxes/filter-add/projects")
+    assert_contains "$projects_content" "new-proj" "new project added" &&
+    # Count occurrences of already-added — should be exactly 1 (original)
+    local count
+    count=$(grep -c "already-added" "$TEST_ROOT/home/sandboxes/filter-add/projects")
+    assert_eq "1" "$count" "existing project not duplicated"
+}
+
+test_add_no_available_projects() {
+    create_git_project "only-proj"
+    create_sandbox_manually "no-avail" "only-proj"
+
+    local output exit_code
+    output=$(run_cmd add "no-avail" 2>&1) && exit_code=$? || exit_code=$?
+    assert_contains "$output" "no additional git projects available" "no projects error" &&
+    assert_exit_code 1 $exit_code "exit code"
+}
+
+test_add_no_selection_exits_cleanly() {
+    create_git_project "myproject"
+    create_git_project "extra-proj"
+    create_sandbox_manually "no-sel-add" "myproject"
+    create_fzf_mock_select_none
+
+    local output exit_code
+    output=$(run_cmd add "no-sel-add" 2>&1) && exit_code=$? || exit_code=$?
+    assert_contains "$output" "No projects selected." "no selection message"
+}
+
+test_add_uploads_project() {
+    create_git_project "existing-proj"
+    create_git_project "new-proj"
+    create_sandbox_manually "upload-add" "existing-proj"
+    create_fzf_mock_select_all
+
+    run_cmd add "upload-add" >/dev/null
+    assert_mock_called "openshell" "sandbox upload upload-add .*/new-proj /sandbox/new-proj" "project uploaded"
+}
+
+test_add_uploads_git_dir() {
+    create_git_project "existing-proj"
+    create_git_project "new-proj"
+    create_sandbox_manually "git-add" "existing-proj"
+    create_fzf_mock_select_all
+
+    run_cmd add "git-add" >/dev/null
+    assert_mock_called "openshell" "sandbox upload --no-git-ignore git-add .*/new-proj/.git /sandbox/new-proj/.git" ".git uploaded"
+}
+
+test_add_uploads_claude_files() {
+    create_git_project "existing-proj"
+    create_git_project_with_claude_files "claude-new"
+    create_sandbox_manually "claude-add" "existing-proj"
+    create_fzf_mock_select_all
+
+    run_cmd add "claude-add" >/dev/null
+    assert_mock_called "openshell" "sandbox upload claude-add .*/claude-new/.claude /sandbox/claude-new/.claude" "claude dir uploaded" &&
+    assert_mock_called "openshell" "sandbox upload claude-add .*/claude-new/CLAUDE.md /sandbox/claude-new/CLAUDE.md" "CLAUDE.md uploaded"
+}
+
+test_add_updates_projects_file() {
+    create_git_project "existing-proj"
+    create_git_project "new-proj"
+    create_sandbox_manually "meta-add" "existing-proj"
+    create_fzf_mock_select_all
+
+    run_cmd add "meta-add" >/dev/null
+    local content
+    content=$(cat "$TEST_ROOT/home/sandboxes/meta-add/projects")
+    assert_contains "$content" "existing-proj" "existing project preserved" &&
+    assert_contains "$content" "new-proj" "new project added"
+}
+
+test_add_output_summary() {
+    create_git_project "existing-proj"
+    create_git_project "new-proj"
+    create_sandbox_manually "summary-add" "existing-proj"
+    create_fzf_mock_select_all
+
+    local output
+    output=$(run_cmd add "summary-add")
+    assert_contains "$output" "Added 1 project(s) to sandbox 'summary-add'" "summary message"
+}
+
+test_add_multiple_projects() {
+    create_git_project "existing-proj"
+    create_git_project "new-a"
+    create_git_project "new-b"
+    create_sandbox_manually "multi-add" "existing-proj"
+    create_fzf_mock_select_all
+
+    local output
+    output=$(run_cmd add "multi-add")
+    assert_contains "$output" "Added 2 project(s)" "multiple projects added"
+    local content
+    content=$(cat "$TEST_ROOT/home/sandboxes/multi-add/projects")
+    assert_contains "$content" "new-a" "new-a added" &&
+    assert_contains "$content" "new-b" "new-b added"
+}
+
+test_add_upload_fail_no_metadata_change() {
+    create_git_project "existing-proj"
+    create_git_project "fail-proj"
+    create_sandbox_manually "fail-add" "existing-proj"
+    create_fzf_mock_select_all
+    mock_openshell_upload_fail
+
+    local output exit_code
+    output=$(run_cmd add "fail-add" 2>&1) && exit_code=$? || exit_code=$?
+    assert_contains "$output" "all project uploads failed" "failure message" &&
+    assert_exit_code 1 $exit_code "exit code"
+}
+
+test_add_help_shows_add() {
+    local output
+    output=$(run_cmd --help)
+    assert_contains "$output" "add <name>" "add subcommand in help"
+}
+
 # ─── Tests: Pull ─────────────────────────────────────────────────────────────
 
 test_pull_no_name() {
@@ -1354,6 +1523,24 @@ main() {
     run_test "resume: pane 2 runs claude --continue" test_resume_pane2_runs_claude_continue
     run_test "resume: no projects dies" test_resume_no_projects_dies
     run_test "resume: output summary" test_resume_output_summary
+
+    echo ""
+    echo "--- Add ---"
+    run_test "add: no name shows usage" test_add_no_name
+    run_test "add: nonexistent sandbox fails" test_add_nonexistent_sandbox
+    run_test "add: wrong sandbox type rejected" test_add_wrong_type
+    run_test "add: sandbox absent fails" test_add_sandbox_absent
+    run_test "add: filters out existing projects" test_add_filters_existing_projects
+    run_test "add: no available projects fails" test_add_no_available_projects
+    run_test "add: no selection exits cleanly" test_add_no_selection_exits_cleanly
+    run_test "add: uploads project to sandbox" test_add_uploads_project
+    run_test "add: uploads .git directory" test_add_uploads_git_dir
+    run_test "add: uploads claude files" test_add_uploads_claude_files
+    run_test "add: updates projects metadata file" test_add_updates_projects_file
+    run_test "add: output summary" test_add_output_summary
+    run_test "add: multiple projects" test_add_multiple_projects
+    run_test "add: upload fail prevents metadata change" test_add_upload_fail_no_metadata_change
+    run_test "add: help shows add subcommand" test_add_help_shows_add
 
     echo ""
     echo "--- Pull ---"

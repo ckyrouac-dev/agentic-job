@@ -8,6 +8,7 @@
 #
 # Usage:
 #   openshell-sandbox [<name>]          Create or resume a sandbox
+#   openshell-sandbox add <name>        Add project(s) to an existing sandbox
 #   openshell-sandbox pull <name>       Download, review + pull changes
 #   openshell-sandbox delete <name>     Tear down sandbox and tmux session
 #   openshell-sandbox list              List existing sandboxes
@@ -32,6 +33,7 @@ usage() {
     cat <<'EOF'
 Usage:
   openshell-sandbox [<name>]          Create or resume a sandbox
+  openshell-sandbox add <name>        Add project(s) to an existing sandbox
   openshell-sandbox pull <name>       Download, review + pull changes
   openshell-sandbox delete <name>     Tear down sandbox and tmux session
   openshell-sandbox list              List existing sandboxes
@@ -404,6 +406,123 @@ cmd_resume() {
     fi
 }
 
+# ─── cmd_add ─────────────────────────────────────────────────────────────────
+
+cmd_add() {
+    local name="${1:-}"
+    if [[ -z "$name" ]]; then
+        die "usage: openshell-sandbox add <name>"
+    fi
+    validate_name "$name"
+
+    local sandbox_dir="$SANDBOXES_DIR/$name"
+    if [[ ! -d "$sandbox_dir" ]]; then
+        die "sandbox '$name' does not exist"
+    fi
+
+    # Verify sandbox type
+    local sandbox_type="claude"
+    if [[ -f "$sandbox_dir/type" ]]; then
+        sandbox_type="$(cat "$sandbox_dir/type")"
+    fi
+    if [[ "$sandbox_type" != "openshell" ]]; then
+        die "sandbox '$name' is type '$sandbox_type', not openshell"
+    fi
+
+    # Verify sandbox is running
+    if ! openshell sandbox get "$name" >/dev/null 2>&1; then
+        die "OpenShell sandbox '$name' not found — recreate it first"
+    fi
+
+    # Read existing projects
+    local projects_file="$sandbox_dir/projects"
+    local existing_projects=()
+    if [[ -f "$projects_file" ]]; then
+        while IFS= read -r p; do
+            [[ -n "$p" ]] && existing_projects+=("$p")
+        done < "$projects_file"
+    fi
+
+    # Enumerate git projects in ~/projects, excluding already-added ones
+    local available_projects=()
+    for dir in "$PROJECTS_DIR"/*/; do
+        [[ -d "$dir" ]] || continue
+        if ! git -C "$dir" rev-parse --git-dir >/dev/null 2>&1; then
+            continue
+        fi
+        local proj_name
+        proj_name="$(basename "$dir")"
+        local already_added=false
+        for existing in "${existing_projects[@]}"; do
+            if [[ "$existing" == "$proj_name" ]]; then
+                already_added=true
+                break
+            fi
+        done
+        if [[ "$already_added" == "false" ]]; then
+            available_projects+=("$proj_name")
+        fi
+    done
+
+    if [[ ${#available_projects[@]} -eq 0 ]]; then
+        die "no additional git projects available to add"
+    fi
+
+    # Select projects via fzf
+    local fzf_args=(--multi --reverse --header="Select projects to add (TAB to toggle, ENTER to confirm)")
+    local selected
+    selected=$(printf '%s\n' "${available_projects[@]}" | fzf "${fzf_args[@]}") || true
+
+    if [[ -z "$selected" ]]; then
+        echo "No projects selected."
+        exit 0
+    fi
+
+    echo "Adding projects to sandbox '$name':"
+    while IFS= read -r p; do
+        echo "  - $p"
+    done <<< "$selected"
+
+    # Upload each selected project into the sandbox
+    local upload_success=0
+    while IFS= read -r project; do
+        local project_root="$PROJECTS_DIR/$project"
+
+        echo "Uploading $project..."
+        if ! openshell sandbox upload "$name" "$project_root" "$SANDBOX_MOUNT/$project"; then
+            echo "Warning: failed to upload $project, skipping" >&2
+            continue
+        fi
+
+        # Upload .git directory (excluded by default gitignore filtering)
+        if [[ -d "$project_root/.git" ]]; then
+            openshell sandbox upload --no-git-ignore "$name" "$project_root/.git" "$SANDBOX_MOUNT/$project/.git"
+        fi
+
+        # Upload .claude directory and CLAUDE.md if present
+        if [[ -d "$project_root/.claude" ]]; then
+            openshell sandbox upload "$name" "$project_root/.claude" "$SANDBOX_MOUNT/$project/.claude"
+            echo "Uploaded .claude directory to $project"
+        fi
+        if [[ -f "$project_root/CLAUDE.md" ]]; then
+            openshell sandbox upload "$name" "$project_root/CLAUDE.md" "$SANDBOX_MOUNT/$project/CLAUDE.md"
+            echo "Uploaded CLAUDE.md to $project"
+        fi
+
+        upload_success=$((upload_success + 1))
+    done <<< "$selected"
+
+    if [[ "$upload_success" -eq 0 ]]; then
+        die "all project uploads failed"
+    fi
+
+    # Append new projects to metadata file
+    echo "$selected" >> "$projects_file"
+
+    echo ""
+    echo "Added $upload_success project(s) to sandbox '$name'."
+}
+
 # ─── cmd_pull ───────────────────────────────────────────────────────────────
 
 cmd_pull() {
@@ -667,6 +786,10 @@ case "${1:-}" in
     -h|--help)
         usage
         exit 0
+        ;;
+    add)
+        shift
+        cmd_add "$@"
         ;;
     pull)
         shift
