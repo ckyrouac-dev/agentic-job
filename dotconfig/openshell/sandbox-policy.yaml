@@ -61,6 +61,15 @@ network_policies:
     binaries:
       - path: /usr/local/bin/claude
       - path: /usr/bin/gh
+  crates_io:
+    name: crates-io
+    endpoints:
+      - host: index.crates.io
+        port: 443
+      - host: static.crates.io
+        port: 443
+    binaries:
+      - path: /usr/bin/cargo
   github_ssh_over_https:
     name: github-ssh-over-https
     endpoints:
