@@ -40,7 +40,10 @@ COPY --chown=sandbox:sandbox sandbox/gitconfig /sandbox/.gitconfig
 
 # Install Neovim configuration and pre-install plugins
 COPY --chown=sandbox:sandbox nvim /sandbox/.config/nvim
-RUN HOME=/sandbox su -s /bin/bash sandbox -c 'nvim --headless "+Lazy! sync" +qa' 2>/dev/null || true
+RUN mkdir -p /sandbox/.local/share/nvim /sandbox/.local/state/nvim /sandbox/.cache/nvim && \
+    chown -R sandbox:sandbox /sandbox/.local /sandbox/.cache
+RUN HOME=/sandbox su -s /bin/bash sandbox -c \
+    'nvim --headless "+Lazy! sync" +qa && nvim --headless "+TSUpdateSync" +qa'
 
 COPY --chmod=755 sandbox/entrypoint.sh /entrypoint.sh
 ENTRYPOINT ["/entrypoint.sh"]
