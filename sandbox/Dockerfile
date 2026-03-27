@@ -25,6 +25,11 @@ RUN dnf -y install \
 RUN groupadd -r supervisor && useradd -r -g supervisor -s /usr/sbin/nologin supervisor && \
     groupadd -r sandbox && useradd -r -g sandbox -d /sandbox -s /bin/zsh sandbox
 
+# Install cargo-vendor-filterer for RPM builds
+RUN cargo install cargo-vendor-filterer && \
+    cp /root/.cargo/bin/cargo-vendor-filterer /usr/local/bin/ && \
+    chmod 755 /usr/local/bin/cargo-vendor-filterer
+
 # Install Claude Code system-wide
 RUN curl -fsSL https://claude.ai/install.sh | bash && \
     cp /root/.local/bin/claude /usr/local/bin/claude && \

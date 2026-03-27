@@ -1,4 +1,6 @@
 bash-completion
+cargo
+cargo-rpm-macros
 diff-so-fancy
 fd-find
 fzf
@@ -15,11 +17,14 @@ make
 man-db
 man-pages
 neovim
+openssl-devel
 python3-neovim
 ripgrep
+rpm-build
 rust
 rust-analyzer
 shellcheck
 tig
 tldr
 zsh
+zstd
