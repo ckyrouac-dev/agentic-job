@@ -46,7 +46,7 @@ RUN HOME=/sandbox su -s /bin/bash sandbox -c \
     'nvim --headless "+Lazy! sync" +qa && nvim --headless "+TSUpdateSync" +qa'
 
 # Pre-install Mason language servers (avoids runtime downloads blocked by sandbox network policy)
-RUN HOME=/sandbox su -s /bin/bash sandbox -c \
+RUN su -s /bin/bash -l sandbox -c \
     'nvim --headless \
       -c "lua vim.defer_fn(function() vim.cmd([[quitall]]) end, 90000)" \
       -c "MasonInstall lua-language-server stylua gopls goimports delve jq"'
