@@ -4,49 +4,10 @@ return {
     "nvim-treesitter/nvim-treesitter",
     cond = true,
     dependencies = {
-      "nvim-treesitter/nvim-treesitter-textobjects",
-      "nushell/tree-sitter-nu",
-    },
-    build = ":TSUpdate",
-    config = function()
-      -- [[ Configure Treesitter ]]
-      -- See `:help nvim-treesitter`
-      -- Defer Treesitter setup after first render to improve startup time of 'nvim {filename}'
-      vim.defer_fn(function()
-        require("nvim-treesitter.configs").setup({
-          -- Add languages to be installed here that you want installed for treesitter
-          ensure_installed = {
-            "c",
-            "cpp",
-            "go",
-            "lua",
-            "python",
-            "rust",
-            "tsx",
-            "javascript",
-            "typescript",
-            "vimdoc",
-            "vim",
-            "bash",
-            "markdown",
-            "nu",
-          },
-
-          -- Autoinstall languages that are not installed. Defaults to false (but you can change for yourself!)
-          auto_install = false,
-
-          highlight = { enable = true },
-          indent = { enable = true },
-          incremental_selection = {
-            enable = true,
-            keymaps = {
-              init_selection = "<c-space>",
-              node_incremental = "<c-space>",
-              scope_incremental = "<c-s>",
-              node_decremental = "<M-space>",
-            },
-          },
-          textobjects = {
+      {
+        "nvim-treesitter/nvim-treesitter-textobjects",
+        config = function()
+          require("nvim-treesitter-textobjects").setup({
             select = {
               enable = true,
               lookahead = true, -- Automatically jump forward to textobj, similar to targets.vim
@@ -89,9 +50,32 @@ return {
                 ["<leader>A"] = "@parameter.inner",
               },
             },
-          },
-        })
-      end, 0)
+          })
+        end,
+      },
+      "nushell/tree-sitter-nu",
+    },
+    build = ":TSUpdate",
+    config = function()
+      require("nvim-treesitter").setup({
+        ensure_installed = {
+          "c",
+          "cpp",
+          "go",
+          "lua",
+          "python",
+          "rust",
+          "tsx",
+          "javascript",
+          "typescript",
+          "vimdoc",
+          "vim",
+          "bash",
+          "markdown",
+          "nu",
+        },
+        auto_install = false,
+      })
     end,
   },
 }

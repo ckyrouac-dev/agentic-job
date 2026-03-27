@@ -26,5 +26,6 @@ rust-analyzer
 shellcheck
 tig
 tldr
+unzip
 zsh
 zstd

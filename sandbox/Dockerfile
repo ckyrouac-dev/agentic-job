@@ -45,6 +45,12 @@ RUN mkdir -p /sandbox/.local/share/nvim /sandbox/.local/state/nvim /sandbox/.cac
 RUN HOME=/sandbox su -s /bin/bash sandbox -c \
     'nvim --headless "+Lazy! sync" +qa && nvim --headless "+TSUpdateSync" +qa'
 
+# Pre-install Mason language servers (avoids runtime downloads blocked by sandbox network policy)
+RUN HOME=/sandbox su -s /bin/bash sandbox -c \
+    'nvim --headless \
+      -c "lua vim.defer_fn(function() vim.cmd([[quitall]]) end, 90000)" \
+      -c "MasonInstall lua-language-server stylua gopls goimports delve jq"'
+
 COPY --chmod=755 sandbox/entrypoint.sh /entrypoint.sh
 ENTRYPOINT ["/entrypoint.sh"]
 CMD ["sleep", "infinity"]
