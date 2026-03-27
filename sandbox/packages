@@ -7,6 +7,7 @@ fzf
 gcc
 gcc-c++
 gh
+golang
 git-core-doc
 git-lfs
 gitui

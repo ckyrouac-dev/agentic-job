@@ -32,7 +32,7 @@ return {
 
       -- Debuggers
       require("mason-nvim-dap").setup({
-        ensure_installed = { 
+        ensure_installed = {
           "delve",
           -- "codelldb"
         },
