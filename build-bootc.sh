@@ -6,7 +6,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 build_base() {
     echo "Pulling base image..."
-    podman pull "${REGISTRY}/bootc-base:latest"
+    podman pull "${REGISTRY}/bootc-base:latest" || true
     echo "Building base image..."
     podman build -t "${REGISTRY}/bootc-base:latest" "${SCRIPT_DIR}"
     echo "Pushing base image..."
@@ -15,7 +15,7 @@ build_base() {
 
 build_desktop() {
     echo "Pulling desktop image..."
-    podman pull "${REGISTRY}/bootc-desktop:latest"
+    podman pull "${REGISTRY}/bootc-desktop:latest" || true
     echo "Building desktop image..."
     podman build -t "${REGISTRY}/bootc-desktop:latest" -f Desktop.containerfile "${SCRIPT_DIR}"
     echo "Pushing desktop image..."
@@ -24,7 +24,7 @@ build_desktop() {
 
 rechunk_desktop() {
     echo "Pulling chunked desktop image..."
-    podman pull "${REGISTRY}/bootc-desktop:chunked"
+    podman pull "${REGISTRY}/bootc-desktop:chunked" || true
     echo "Rechunking desktop image..."
     podman run --rm --privileged \
         -v /var/tmp:/var/tmp \
