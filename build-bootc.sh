@@ -6,12 +6,21 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 build_base() {
     echo "Building base image..."
-    sudo podman build -t "${REGISTRY}/bootc-base:latest" "${SCRIPT_DIR}"
+    podman build -t "${REGISTRY}/bootc-base:latest" "${SCRIPT_DIR}"
 }
 
 build_desktop() {
     echo "Building desktop image..."
-    sudo podman build -t "${REGISTRY}/bootc-desktop:latest" -f Desktop.containerfile "${SCRIPT_DIR}"
+    podman build -t "${REGISTRY}/bootc-desktop:latest" -f Desktop.containerfile "${SCRIPT_DIR}"
+}
+
+rechunk_desktop() {
+    echo "Rechunking desktop image..."
+    podman run --rm --privileged \
+        -v /var/tmp:/var/tmp \
+        -v /var/lib/containers/storage:/var/lib/containers/storage \
+        "${REGISTRY}/bootc-desktop:latest" \
+        sh -c "rpm-ostree compose build-chunked-oci --bootc --from=${REGISTRY}/bootc-desktop:latest --output=containers-storage:${REGISTRY}/bootc-desktop:chunked --format-version=2"
 }
 
 usage() {
@@ -30,10 +39,12 @@ case "${TARGET}" in
         ;;
     desktop)
         build_desktop
+        rechunk_desktop
         ;;
     all)
         build_base
         build_desktop
+        rechunk_desktop
         ;;
     *)
         usage
