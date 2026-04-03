@@ -7,11 +7,15 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 build_base() {
     echo "Building base image..."
     podman build -t "${REGISTRY}/bootc-base:latest" "${SCRIPT_DIR}"
+    echo "Pushing base image..."
+    podman push "${REGISTRY}/bootc-base:latest"
 }
 
 build_desktop() {
     echo "Building desktop image..."
     podman build -t "${REGISTRY}/bootc-desktop:latest" -f Desktop.containerfile "${SCRIPT_DIR}"
+    echo "Pushing desktop image..."
+    podman push "${REGISTRY}/bootc-desktop:latest"
 }
 
 rechunk_desktop() {
@@ -21,6 +25,10 @@ rechunk_desktop() {
         -v /var/lib/containers/storage:/var/lib/containers/storage \
         "${REGISTRY}/bootc-desktop:latest" \
         sh -c "rpm-ostree compose build-chunked-oci --bootc --from=${REGISTRY}/bootc-desktop:latest --output=containers-storage:${REGISTRY}/bootc-desktop:chunked --format-version=2"
+    echo "Pushing chunked desktop image..."
+    podman push "${REGISTRY}/bootc-desktop:chunked"
+    # push a second time to preserve layer annotations
+    podman push "${REGISTRY}/bootc-desktop:chunked"
 }
 
 usage() {
