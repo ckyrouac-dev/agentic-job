@@ -19,6 +19,8 @@ build_desktop() {
 }
 
 rechunk_desktop() {
+    echo "Pulling chunked desktop image..."
+    podman pull "${REGISTRY}/bootc-desktop:chunked"
     echo "Rechunking desktop image..."
     podman run --rm --privileged \
         -v /var/tmp:/var/tmp \
