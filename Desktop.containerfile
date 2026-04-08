@@ -3,15 +3,10 @@ FROM ${BASE_IMAGE}
 
 # Add NFC Web as a logically bound container image
 COPY ./bootc/usr/share/containers/systemd/nfc-web.container /usr/share/containers/systemd/nfc-web.container
-COPY ./brother/linux-brprinter-installer-2.2.6-0-headless /var
 RUN mkdir -p /usr/lib/bootc/bound-images.d && ln -s /usr/share/containers/systemd/nfc-web.container /usr/lib/bootc/bound-images.d/nfc-web.container
 
 RUN <<EOF
     set -euxo pipefail
-
-    # printer
-    /var/linux-brprinter-installer-2.2.6-0-headless --headless MFC7860DW 192.168.2.216
-    rm /var/linux-brprinter-installer-2.2.6-0-headless
 
     # nvidia
     dnf -y install kmod-nvidia kernel-devel xorg-x11-drv-nvidia-cuda nvidia-container-toolkit openscad
