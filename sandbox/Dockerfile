@@ -65,6 +65,16 @@ RUN HOME=/sandbox su -s /bin/bash sandbox -c '\
     ln -s /sandbox/dotfiles/zpreztorc /sandbox/.zpreztorc && \
     touch /sandbox/.local.rc'
 
+# Pre-install gitstatusd for powerlevel10k (avoids runtime download blocked by sandbox network)
+RUN mkdir -p /sandbox/.cache/gitstatus && \
+    curl -fsSL https://github.com/romkatv/gitstatus/releases/download/v1.5.4/gitstatusd-linux-x86_64.tar.gz | \
+    tar -xz -C /sandbox/.cache/gitstatus && \
+    chown -R sandbox:sandbox /sandbox/.cache/gitstatus
+
+# Exec zsh as default interactive shell (OpenShell overrides login shell to bash)
+RUN printf '[ -t 1 ] && exec zsh -l\n' > /sandbox/.bash_profile && \
+    chown sandbox:sandbox /sandbox/.bash_profile
+
 COPY --chmod=755 sandbox/entrypoint.sh /entrypoint.sh
 ENTRYPOINT ["/entrypoint.sh"]
 CMD ["sleep", "infinity"]
