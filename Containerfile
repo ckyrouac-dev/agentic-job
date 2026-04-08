@@ -50,12 +50,11 @@ RUN <<EOF
     fi
 
     curl -o insync.rpm https://cdn.insynchq.com/builds/linux/3.9.5.60024/insync-3.9.5.60024-fc42.x86_64.rpm
-    rpm -i insync.rpm
+    dnf install -y --nogpgcheck ./insync.rpm
     rm insync.rpm
     curl -o slack.rpm https://downloads.slack-edge.com/desktop-releases/linux/x64/4.43.51/slack-4.43.51-0.1.el8.x86_64.rpm
-    rpm -i slack.rpm
+    dnf install -y --nogpgcheck ./slack.rpm
     rm slack.rpm
-    rpm --rebuilddb
     curl -o keymapp.tar.gz https://oryx.nyc3.cdn.digitaloceanspaces.com/keymapp/keymapp-latest.tar.gz
     tar -xvf keymapp.tar.gz
     rm keymapp.tar.gz
