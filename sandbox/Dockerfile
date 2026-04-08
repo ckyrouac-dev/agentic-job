@@ -72,8 +72,11 @@ RUN mkdir -p /sandbox/.cache/gitstatus && \
     chown -R sandbox:sandbox /sandbox/.cache/gitstatus
 
 # Exec zsh as default interactive shell (OpenShell overrides login shell to bash)
-RUN printf '[ -t 1 ] && exec zsh -l\n' > /sandbox/.bash_profile && \
-    chown sandbox:sandbox /sandbox/.bash_profile
+# Added to both .bash_profile (login) and .bashrc (non-login) to cover all cases.
+# The ZSH_VERSION guard prevents re-exec when zshrc sources bashrc.
+RUN printf '[ -z "$ZSH_VERSION" ] && [ -t 1 ] && cd /sandbox && exec zsh -l\n' > /sandbox/.bash_profile && \
+    chown sandbox:sandbox /sandbox/.bash_profile && \
+    printf '\n[ -z "$ZSH_VERSION" ] && [ -t 1 ] && cd /sandbox && exec zsh -l\n' >> /sandbox/.bashrc
 
 COPY --chmod=755 sandbox/entrypoint.sh /entrypoint.sh
 ENTRYPOINT ["/entrypoint.sh"]
