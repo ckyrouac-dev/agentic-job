@@ -51,6 +51,11 @@ RUN su -s /bin/bash -l sandbox -c \
       -c "lua vim.defer_fn(function() vim.cmd([[quitall]]) end, 90000)" \
       -c "MasonInstall lua-language-server stylua gopls goimports delve jq"'
 
+# Setup zsh for sandbox user
+COPY --chown=sandbox:sandbox . /sandbox/dotfiles/
+RUN HOME=/sandbox su -s /bin/bash sandbox -c \
+    'cd /sandbox && /sandbox/dotfiles/setup.sh -z'
+
 COPY --chmod=755 sandbox/entrypoint.sh /entrypoint.sh
 ENTRYPOINT ["/entrypoint.sh"]
 CMD ["sleep", "infinity"]
