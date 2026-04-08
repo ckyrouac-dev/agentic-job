@@ -9,7 +9,7 @@ RUN <<EOF
     set -euxo pipefail
 
     # nvidia
-    dnf -y install kmod-nvidia kernel-devel xorg-x11-drv-nvidia-cuda nvidia-container-toolkit
+    dnf -y install --exclude=kernel-devel-matched kmod-nvidia xorg-x11-drv-nvidia-cuda nvidia-container-toolkit
     KERNEL_VERSION=$(rpm -q "kernel" --queryformat '%{VERSION}-%{RELEASE}.%{ARCH}')
     akmods --force --kernels "$KERNEL_VERSION" --kmod "nvidia"
     systemctl disable akmods.service
