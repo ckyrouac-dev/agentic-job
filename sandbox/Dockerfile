@@ -53,8 +53,13 @@ RUN su -s /bin/bash -l sandbox -c \
 
 # Setup zsh for sandbox user
 COPY --chown=sandbox:sandbox . /sandbox/dotfiles/
-RUN HOME=/sandbox su -s /bin/bash sandbox -c \
-    'cd /sandbox && /sandbox/dotfiles/setup.sh -z'
+RUN HOME=/sandbox su -s /bin/bash sandbox -c '\
+    git clone --recursive https://github.com/sorin-ionescu/prezto.git /sandbox/.zprezto && \
+    ln -s /sandbox/dotfiles/zshrc /sandbox/.zshrc && \
+    ln -s /sandbox/dotfiles/bashrc /sandbox/.bashrc && \
+    ln -s /sandbox/dotfiles/p10k.zsh /sandbox/.p10k.zsh && \
+    ln -s /sandbox/dotfiles/zpreztorc /sandbox/.zpreztorc && \
+    touch /sandbox/.local.rc'
 
 COPY --chmod=755 sandbox/entrypoint.sh /entrypoint.sh
 ENTRYPOINT ["/entrypoint.sh"]
