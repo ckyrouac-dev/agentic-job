@@ -27,6 +27,7 @@ RUN <<EOF
     dnf install -y https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-$(rpm -E %fedora).noarch.rpm
     dnf -y install fedora-workstation-repositories 'dnf5-command(config-manager)'
     dnf config-manager setopt google-chrome.enabled=1
+    dnf config-manager addrepo --from-repofile=https://download.docker.com/linux/fedora/docker-ce.repo
     dnf -y group install gnome-desktop
     dnf clean all
     dnf -y copr enable atim/lazygit
@@ -54,6 +55,7 @@ RUN <<EOF
     curl -o slack.rpm https://downloads.slack-edge.com/desktop-releases/linux/x64/4.43.51/slack-4.43.51-0.1.el8.x86_64.rpm
     rpm -i slack.rpm
     rm slack.rpm
+    rpm --rebuilddb
     curl -o keymapp.tar.gz https://oryx.nyc3.cdn.digitaloceanspaces.com/keymapp/keymapp-latest.tar.gz
     tar -xvf keymapp.tar.gz
     rm keymapp.tar.gz
@@ -66,4 +68,6 @@ RUN <<EOF
     rm /usr/lib/systemd/system/bootc-fetch-apply-updates.timer
     rm /usr/lib/systemd/system/default.target.wants/bootc-fetch-apply-updates.timer
     dnf clean all
+
+    sudo systemctl enable docker
 EOF
