@@ -1,9 +1,10 @@
-# Build stage for bootc from lbi-upgrade branch
+# Build stage for bootc
 FROM quay.io/fedora/fedora-bootc:43 AS bootc-builder
-RUN dnf install -y git rust cargo dnf5-command\(builddep\) && dnf clean all
-# RUN git clone --depth 1 --branch lbi-upgrade https://github.com/ckyrouac/bootc.git /bootc-src
-RUN git clone --depth 1 https://github.com/bootc-dev/bootc.git /bootc-src
-RUN cd bootc-src && /bootc-src/ci/installdeps.sh
+# Combine dnf steps into single layer to avoid RPM database corruption across overlay layers
+RUN dnf install -y git rust cargo dnf5-command\(builddep\) && \
+    git clone --depth 1 https://github.com/bootc-dev/bootc.git /bootc-src && \
+    cd /bootc-src && ./ci/installdeps.sh && \
+    dnf clean all
 WORKDIR /bootc-src
 ENV CARGO_HOME=/tmp/cargo
 RUN cargo build --release
