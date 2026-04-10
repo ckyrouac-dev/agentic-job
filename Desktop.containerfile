@@ -8,9 +8,9 @@ RUN mkdir -p /usr/lib/bootc/bound-images.d && ln -s /usr/share/containers/system
 RUN <<EOF
     set -euxo pipefail
 
-    # nvidia
-    dnf -y install --exclude=kernel-devel-matched kmod-nvidia xorg-x11-drv-nvidia-cuda nvidia-container-toolkit
+    # nvidia - ensure kernel-devel matches the installed kernel so kernel-devel-matched resolves
     KERNEL_VERSION=$(rpm -q "kernel" --queryformat '%{VERSION}-%{RELEASE}.%{ARCH}')
+    dnf -y install "kernel-devel-${KERNEL_VERSION}" kmod-nvidia xorg-x11-drv-nvidia-cuda nvidia-container-toolkit
     akmods --force --kernels "$KERNEL_VERSION" --kmod "nvidia"
     systemctl disable akmods.service
     systemctl disable akmods-shutdown.service

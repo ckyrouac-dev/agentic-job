@@ -32,22 +32,10 @@ RUN <<EOF
     dnf clean all
     dnf -y copr enable atim/lazygit
 
-    # Install extra-packages in batches of 5 to avoid RPM database corruption
-    packages=()
-    while IFS= read -r pkg; do
-        if [ -n "$pkg" ]; then
-            packages+=("$pkg")
-            if [ ${#packages[@]} -eq 5 ]; then
-                dnf install -y "${packages[@]}"
-                dnf clean all
-                packages=()
-            fi
-        fi
-    done < /usr/share/dotfiles/bootc/extra-packages
-    if [ ${#packages[@]} -gt 0 ]; then
-        dnf install -y "${packages[@]}"
-        dnf clean all
-    fi
+    # Install all extra packages in a single transaction to avoid RPM database corruption
+    mapfile -t packages < <(grep -v '^$' /usr/share/dotfiles/bootc/extra-packages)
+    dnf install -y "${packages[@]}"
+    dnf clean all
 
     curl -o insync.rpm https://cdn.insynchq.com/builds/linux/3.9.5.60024/insync-3.9.5.60024-fc42.x86_64.rpm
     dnf install -y --nogpgcheck ./insync.rpm
