@@ -50,6 +50,15 @@ RUN <<EOF
     mv keymapp /usr/bin/keymapp
     mv icon.png /usr/share/icons/keymapp.png
     fc-cache /usr/share/fonts
+    # nvidia
+    KERNEL_VERSION=$(rpm -q "kernel" --queryformat '%{VERSION}-%{RELEASE}.%{ARCH}')
+    dnf -y install "kernel-devel-${KERNEL_VERSION}" kmod-nvidia xorg-x11-drv-nvidia-cuda nvidia-container-toolkit
+    akmods --force --kernels "$KERNEL_VERSION" --kmod "nvidia"
+    systemctl disable akmods.service
+    systemctl disable akmods-shutdown.service
+    rm /usr/lib/systemd/system/akmods.service
+    rm /usr/lib/systemd/system/akmods-shutdown.service
+
     systemctl enable sshd lm_sensors libvirtd.socket libvirtd.service
     systemctl set-default graphical.target
     rm /usr/lib/systemd/system/bootc-fetch-apply-updates.service
