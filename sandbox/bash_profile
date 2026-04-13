@@ -1,0 +1,10 @@
+# Restructure credentials file for Claude Code compatibility.
+# OpenShell injects credentials as a flat file at /sandbox/.credentials after
+# container startup, but Claude Code expects /sandbox/.credentials/adc.json.
+if [ -f /sandbox/.credentials ]; then
+    mv /sandbox/.credentials /tmp/.credentials.tmp
+    mkdir -p /sandbox/.credentials
+    mv /tmp/.credentials.tmp /sandbox/.credentials/adc.json
+fi
+
+[ -z "$ZSH_VERSION" ] && [ -t 1 ] && cd /sandbox && exec zsh -l
