@@ -60,7 +60,6 @@ RUN HOME=/sandbox su -s /bin/bash sandbox -c '\
     ln -s /sandbox/.zprezto/runcoms/zlogin /sandbox/.zlogin && \
     ln -s /sandbox/.zprezto/runcoms/zlogout /sandbox/.zlogout && \
     ln -s /sandbox/dotfiles/zshrc /sandbox/.zshrc && \
-    ln -s /sandbox/dotfiles/bashrc /sandbox/.bashrc && \
     ln -s /sandbox/dotfiles/p10k.zsh /sandbox/.p10k.zsh && \
     ln -s /sandbox/dotfiles/zpreztorc /sandbox/.zpreztorc && \
     touch /sandbox/.local.rc'
@@ -71,11 +70,11 @@ RUN mkdir -p /sandbox/.cache/gitstatus && \
     tar -xz -C /sandbox/.cache/gitstatus && \
     chown -R sandbox:sandbox /sandbox/.cache/gitstatus
 
-# Exec zsh as default interactive shell (OpenShell overrides login shell to bash)
-# Added to both .bash_profile (login) and .bashrc (non-login) to cover all cases.
-# The ZSH_VERSION guard prevents re-exec when zshrc sources bashrc.
+# Exec zsh as default interactive shell (OpenShell overrides login shell to bash).
+# Use a wrapper bashrc (not a symlink) that sources the dotfiles bashrc and execs zsh.
+# This covers both login shells (.bash_profile sources .bashrc) and non-login shells.
 COPY --chown=sandbox:sandbox sandbox/bash_profile /sandbox/.bash_profile
-RUN printf '\n[ -z "$ZSH_VERSION" ] && [ -t 1 ] && cd /sandbox && exec zsh -l\n' >> /sandbox/.bashrc
+COPY --chown=sandbox:sandbox sandbox/bashrc /sandbox/.bashrc
 
 COPY --chmod=755 sandbox/entrypoint.sh /entrypoint.sh
 ENTRYPOINT ["/entrypoint.sh"]

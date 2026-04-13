@@ -7,4 +7,5 @@ if [ -f /sandbox/.credentials ]; then
     mv /tmp/.credentials.tmp /sandbox/.credentials/adc.json
 fi
 
-[ -z "$ZSH_VERSION" ] && [ -t 1 ] && cd /sandbox && exec zsh -l
+# Source .bashrc for env setup, then exec zsh
+[ -f ~/.bashrc ] && . ~/.bashrc
