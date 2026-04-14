@@ -17,6 +17,18 @@ function popup_width() {
     echo "$width"
 }
 
+# Return fzf popup args depending on whether we're inside a tmux-popup.
+# When inside a popup: use --border rounded (fzf draws its own border).
+# When standalone: use --tmux to let fzf create the popup.
+function fzf_popup_args() {
+    local min_width="${1:-50}"
+    if [[ -n "${TMUX_POPUP:-}" ]]; then
+        echo "--border rounded"
+    else
+        echo "--tmux $(popup_width "$min_width"),50%"
+    fi
+}
+
 function usage() {
   echo -e "Usage:\n"
   echo -e "tmux-sessionizer <switch>\n"
@@ -560,14 +572,14 @@ if [ "$ALL" = true ]; then
     fi
 
     # Show only display name (field 1), return full line
-    selection=$(echo -e "$entries" | fzf --tmux "$(popup_width),50%" --reverse --border-label=" Projects " --color=border:#bd5eff --delimiter='\t' --with-nth=1)
+    selection=$(echo -e "$entries" | fzf $(fzf_popup_args) --reverse --border-label=" Projects " --color=border:#bd5eff --delimiter='\t' --with-nth=1)
     # Extract full path (field 2)
     switch=$(echo "$selection" | cut -f2)
     switch-session "$switch"
     exit 0
 elif [ "$EXISTING" = true ]; then
     sessions_with_status=$(get_sessions_with_status)
-    selected_with_status=$(echo "$sessions_with_status" | fzf --tmux "$(popup_width),50%" --reverse --border-label=" Sessions " --color=border:#bd5eff)
+    selected_with_status=$(echo "$sessions_with_status" | fzf $(fzf_popup_args) --reverse --border-label=" Sessions " --color=border:#bd5eff)
     if [[ -z "$selected_with_status" ]]; then
         exit 0
     fi
@@ -577,7 +589,7 @@ elif [ "$EXISTING" = true ]; then
 elif [ "$RICH_SESSIONS" = true ]; then
     sessions_rich=$(get_sandbox_sessions)
     selected_line=$(echo "$sessions_rich" | fzf \
-        --tmux "$(popup_width 90),50%" \
+        $(fzf_popup_args 90) \
         --reverse \
         --border-label=" Sandboxes " \
         --color=border:#bd5eff \
@@ -592,7 +604,7 @@ elif [ "$RICH_SESSIONS" = true ]; then
     exit 0
 elif [ "$KILL" = true ]; then
     sessions_with_status=$(get_sessions_with_status)
-    selected_with_status=$(echo "$sessions_with_status" | fzf --tmux "$(popup_width),50%" --reverse --border-label=" Kill Session " --color=border:#bd5eff)
+    selected_with_status=$(echo "$sessions_with_status" | fzf $(fzf_popup_args) --reverse --border-label=" Kill Session " --color=border:#bd5eff)
     if [[ -z "$selected_with_status" ]]; then
         exit 0
     fi

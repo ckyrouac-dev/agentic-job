@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+#
+# Toggle wrapper for tmux display-popup.
+#
+# Usage: tmux-popup <name> [-m min_width] [-h height] [--] <command...>
+#
+# Tracks popup state via the @popup-name tmux user option.
+# If the requested name matches the current popup, close it (toggle off).
+# Otherwise, open a new popup (closing any existing one).
+
+set -euo pipefail
+
+# Calculate popup width: 20% of terminal, with configurable minimum
+popup_width() {
+    local min_width="${1:-50}"
+    local term_width width
+    term_width=$(tmux display-message -p '#{window_width}' 2>/dev/null || echo 200)
+    width=$((term_width * 20 / 100))
+    if [ "$width" -lt "$min_width" ]; then
+        width="$min_width"
+    fi
+    echo "$width"
+}
+
+# Parse arguments
+name="${1:?Usage: tmux-popup <name> [-m min_width] [-h height] [--] <command...>}"
+shift
+
+min_width=50
+height="50%"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -m) min_width="$2"; shift 2 ;;
+        -h) height="$2"; shift 2 ;;
+        --) shift; break ;;
+        *)  break ;;
+    esac
+done
+
+command=("$@")
+
+# Check current popup state
+current=$(tmux show-options -gqv @popup-name 2>/dev/null || true)
+
+if [[ "$current" == "$name" ]]; then
+    # Same popup is open — toggle it off
+    tmux set-option -gu @popup-name
+    tmux display-popup -C
+    exit 0
+fi
+
+# Different or no popup — open a new one
+width=$(popup_width "$min_width")
+
+# Set the popup name before opening
+tmux set-option -g @popup-name "$name"
+
+# Build the command string for the popup shell
+# The popup runs the command, then cleans up @popup-name on exit
+cmd_str=$(printf '%q ' "${command[@]}")
+wrapper="TMUX_POPUP=${name} ${cmd_str}; rc=\$?; current=\$(tmux show-options -gqv @popup-name 2>/dev/null); [ \"\$current\" = '${name}' ] && tmux set-option -gu @popup-name; exit \$rc"
+
+tmux display-popup -B -E -w "$width" -h "$height" "$wrapper"
