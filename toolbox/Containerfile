@@ -7,3 +7,7 @@ RUN dnf -y install 'dnf5-command(copr)' && \
     dnf -y copr enable gmaglione/podman-bootc && \
     xargs dnf -y install < /run/packages && \
     rm /run/packages
+
+# Remove container krb5 config so toolbox bind-mounts the host's /etc/krb5.conf
+# and remove the toolbox KCM ccache override (host config uses KEYRING)
+RUN rm -f /etc/krb5.conf /etc/krb5.conf.d/kcm_default_ccache
