@@ -173,15 +173,27 @@ upload_claude_config() {
     # ~/.claude/ files — settings, credentials, global CLAUDE.md
     # Upload as a directory to avoid OpenShell creating .claude as a flat file.
     local claude_dir="$HOME/.claude"
+    mkdir -p "$tmpdir/.claude"
     if [[ -d "$claude_dir" ]]; then
-        mkdir -p "$tmpdir/.claude"
         for f in settings.json .credentials.json CLAUDE.md; do
             if [[ -f "$claude_dir/$f" ]]; then
                 cp "$claude_dir/$f" "$tmpdir/.claude/$f"
             fi
         done
-        openshell sandbox upload "$name" "$tmpdir/.claude" "$SANDBOX_MOUNT" 2>/dev/null || true
     fi
+
+    # Ensure the sandbox auto-accepts --dangerously-skip-permissions so
+    # Claude starts without an interactive confirmation prompt.
+    local settings_file="$tmpdir/.claude/settings.json"
+    if [[ -f "$settings_file" ]]; then
+        local updated
+        updated=$(jq '. + {"skipDangerousModePermissionPrompt": true}' "$settings_file")
+        echo "$updated" > "$settings_file"
+    else
+        echo '{"skipDangerousModePermissionPrompt": true}' > "$settings_file"
+    fi
+
+    openshell sandbox upload "$name" "$tmpdir/.claude" "$SANDBOX_MOUNT" 2>/dev/null || true
 
     rm -rf "$tmpdir"
 }
@@ -389,7 +401,7 @@ cmd_create() {
     # Wait briefly for shell to start, then source env and launch claude
     sleep 0.5
     tmux send-keys -t "$session:1.2" \
-        "${shell_init} cd '$primary_dir' && claude --dangerously-skip-permissions --allow-dangerously-skip-permissions" Enter
+        "${shell_init} cd '$primary_dir' && claude --dangerously-skip-permissions" Enter
 
     # Focus Claude pane
     tmux select-pane -t "$session:1.2"
