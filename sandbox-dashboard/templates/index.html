@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Sandbox Dashboard</title>
+    <script src="https://unpkg.com/htmx.org@2.0.4"></script>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+
+        body {
+            font-family: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', monospace;
+            background: #1a1b26;
+            color: #c0caf5;
+            padding: 2rem;
+            min-height: 100vh;
+        }
+
+        .header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 1.5rem;
+        }
+
+        h1 {
+            color: #bb9af7;
+            font-size: 1.4rem;
+            font-weight: 600;
+        }
+
+        .refresh-indicator {
+            font-size: 0.75rem;
+            color: #565f89;
+        }
+
+        .sessions {
+            display: flex;
+            flex-direction: column;
+            gap: 0.5rem;
+            max-width: 900px;
+        }
+
+        .session-card {
+            background: #24283b;
+            border: 1px solid #414868;
+            border-radius: 8px;
+            padding: 1rem 1.25rem;
+            cursor: pointer;
+            transition: border-color 0.2s, background 0.2s;
+            display: grid;
+            grid-template-columns: 1fr auto;
+            align-items: start;
+            gap: 0.5rem;
+        }
+
+        .session-card:hover {
+            border-color: #7aa2f7;
+            background: #292e42;
+        }
+
+        .session-card.inactive {
+            opacity: 0.5;
+            cursor: default;
+        }
+
+        .session-card.inactive:hover {
+            border-color: #414868;
+            background: #24283b;
+        }
+
+        .session-name {
+            font-weight: 600;
+            font-size: 1.05rem;
+            color: #7aa2f7;
+        }
+
+        .session-projects {
+            font-size: 0.8rem;
+            color: #565f89;
+            margin-top: 0.2rem;
+        }
+
+        .session-prompt {
+            font-size: 0.8rem;
+            color: #9aa5ce;
+            margin-top: 0.5rem;
+            grid-column: 1 / -1;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            max-width: 100%;
+        }
+
+        .status-badge {
+            padding: 0.2rem 0.65rem;
+            border-radius: 10px;
+            font-size: 0.7rem;
+            font-weight: 600;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+            white-space: nowrap;
+        }
+
+        .status-action {
+            background: #ff9e64;
+            color: #1a1b26;
+        }
+
+        .status-idle {
+            background: #414868;
+            color: #a9b1d6;
+        }
+
+        .status-working {
+            background: #9ece6a;
+            color: #1a1b26;
+            animation: pulse 2s ease-in-out infinite;
+        }
+
+        .status-none {
+            background: #292e42;
+            color: #565f89;
+        }
+
+        @keyframes pulse {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.6; }
+        }
+
+        .empty-state {
+            text-align: center;
+            color: #565f89;
+            padding: 3rem;
+            font-size: 1rem;
+        }
+
+        .htmx-settling .session-card {
+            transition: opacity 0.15s ease-in;
+        }
+    </style>
+</head>
+<body>
+    <div class="header">
+        <h1>Sandbox Dashboard</h1>
+        <span class="refresh-indicator">auto-refresh 5s</span>
+    </div>
+    <div id="sessions" class="sessions"
+         hx-get="/sessions"
+         hx-trigger="every 5s"
+         hx-swap="innerHTML settle:100ms">
+        {% include "session_list.html" %}
+    </div>
+</body>
+</html>

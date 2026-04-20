@@ -1,0 +1,248 @@
+use axum::{
+    extract::Path,
+    http::StatusCode,
+    response::IntoResponse,
+    routing::{get, post},
+    Router,
+};
+use askama::Template;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use tokio::process::Command;
+
+// --- Data Model ---
+
+#[derive(Debug, Clone)]
+struct SandboxSession {
+    name: String,
+    projects: String,
+    status: String,
+    status_class: String,
+    prompt: String,
+    tmux_active: bool,
+}
+
+// --- Templates ---
+
+#[derive(Template)]
+#[template(path = "index.html")]
+struct IndexTemplate {
+    sessions: Vec<SandboxSession>,
+}
+
+#[derive(Template)]
+#[template(path = "session_list.html")]
+struct SessionListTemplate {
+    sessions: Vec<SandboxSession>,
+}
+
+// --- Session Discovery ---
+
+fn sandboxes_dir() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/root".into())).join("sandboxes")
+}
+
+async fn active_tmux_sessions() -> HashSet<String> {
+    let output = Command::new("tmux")
+        .args(["list-sessions", "-F", "#S"])
+        .output()
+        .await;
+
+    match output {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .map(|s| s.to_string())
+            .collect(),
+        _ => HashSet::new(),
+    }
+}
+
+async fn claude_status(session_name: &str) -> (String, String) {
+    let output = Command::new("claude-session-status")
+        .arg(session_name)
+        .output()
+        .await;
+
+    match output {
+        Ok(o) if o.status.success() => {
+            match String::from_utf8_lossy(&o.stdout).trim() {
+                "[!]" => ("Action Needed".into(), "status-action".into()),
+                "[I]" => ("Idle".into(), "status-idle".into()),
+                "[W]" => ("Working".into(), "status-working".into()),
+                _ => ("Offline".into(), "status-none".into()),
+            }
+        }
+        _ => ("Offline".into(), "status-none".into()),
+    }
+}
+
+async fn pane_prompt(session_name: &str) -> String {
+    let pane = format!("{}:1.2", session_name);
+    let output = Command::new("tmux")
+        .args(["capture-pane", "-t", &pane, "-p", "-S", "-100"])
+        .output()
+        .await;
+
+    let Ok(o) = output else {
+        return String::new();
+    };
+    if !o.status.success() {
+        return String::new();
+    }
+
+    let content = String::from_utf8_lossy(&o.stdout);
+    extract_prompt(&content)
+}
+
+fn extract_prompt(content: &str) -> String {
+    let mut last_prompt_lines: Vec<String> = Vec::new();
+    let mut in_prompt = false;
+
+    for line in content.lines() {
+        if let Some(text) = line.strip_prefix("> ") {
+            if !in_prompt {
+                last_prompt_lines.clear();
+                in_prompt = true;
+            }
+            last_prompt_lines.push(text.to_string());
+        } else if line == ">" {
+            // Empty prompt line
+            continue;
+        } else {
+            in_prompt = false;
+        }
+    }
+
+    let mut prompt = last_prompt_lines.join(" ");
+    if prompt.len() > 300 {
+        prompt.truncate(300);
+        prompt.push_str("...");
+    }
+    prompt
+}
+
+async fn discover_sessions() -> Vec<SandboxSession> {
+    let dir = sandboxes_dir();
+    let active = active_tmux_sessions().await;
+
+    let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
+        return Vec::new();
+    };
+
+    let mut sandbox_names = Vec::new();
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        if entry.path().is_dir() {
+            sandbox_names.push(entry.file_name().to_string_lossy().to_string());
+        }
+    }
+
+    let mut tasks = tokio::task::JoinSet::new();
+
+    for name in sandbox_names {
+        let active = active.clone();
+        let dir = dir.clone();
+        tasks.spawn(async move {
+            let path = dir.join(&name);
+
+            // Only show openshell sandboxes
+            let type_file = path.join("type");
+            if let Ok(t) = tokio::fs::read_to_string(&type_file).await {
+                if t.trim() != "openshell" {
+                    return None;
+                }
+            }
+
+            // Read projects
+            let projects = tokio::fs::read_to_string(path.join("projects"))
+                .await
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ");
+
+            let session_name = format!("sandbox/{}", name);
+            let tmux_active = active.contains(&session_name);
+
+            let (status, status_class) = if tmux_active {
+                claude_status(&session_name).await
+            } else {
+                ("Offline".into(), "status-none".into())
+            };
+
+            let prompt = if tmux_active {
+                pane_prompt(&session_name).await
+            } else {
+                String::new()
+            };
+
+            Some(SandboxSession {
+                name,
+                projects,
+                status,
+                status_class,
+                prompt,
+                tmux_active,
+            })
+        });
+    }
+
+    let mut sessions = Vec::new();
+    while let Some(Ok(result)) = tasks.join_next().await {
+        if let Some(session) = result {
+            sessions.push(session);
+        }
+    }
+
+    sessions.sort_by(|a, b| a.name.cmp(&b.name));
+    sessions
+}
+
+// --- Handlers ---
+
+async fn index_handler() -> impl IntoResponse {
+    let sessions = discover_sessions().await;
+    IndexTemplate { sessions }
+}
+
+async fn sessions_handler() -> impl IntoResponse {
+    let sessions = discover_sessions().await;
+    SessionListTemplate { sessions }
+}
+
+async fn switch_handler(Path(name): Path<String>) -> impl IntoResponse {
+    let session_name = format!("sandbox/{}", name);
+
+    let result = Command::new("tmux")
+        .args(["switch-client", "-t", &session_name])
+        .output()
+        .await;
+
+    match result {
+        Ok(o) if o.status.success() => (
+            StatusCode::OK,
+            [("HX-Trigger", "sessionSwitched")],
+            "Switched",
+        )
+            .into_response(),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "Failed to switch").into_response(),
+    }
+}
+
+// --- Main ---
+
+#[tokio::main]
+async fn main() {
+    let port = std::env::var("PORT").unwrap_or_else(|_| "3000".into());
+    let addr = format!("127.0.0.1:{}", port);
+
+    let app = Router::new()
+        .route("/", get(index_handler))
+        .route("/sessions", get(sessions_handler))
+        .route("/switch/:name", post(switch_handler));
+
+    println!("Sandbox Dashboard: http://{}", addr);
+
+    let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
+    axum::serve(listener, app).await.unwrap();
+}

@@ -1,0 +1,25 @@
+{% if sessions.is_empty() %}
+<div class="empty-state">No sandbox sessions found</div>
+{% else %}
+{% for session in sessions %}
+<div class="session-card{% if !session.tmux_active %} inactive{% endif %}"
+     {% if session.tmux_active %}
+     hx-post="/switch/{{ session.name }}"
+     hx-swap="none"
+     title="Click to switch tmux session"
+     {% else %}
+     title="Tmux session not active"
+     {% endif %}>
+    <div>
+        <div class="session-name">{{ session.name }}</div>
+        {% if !session.projects.is_empty() %}
+        <div class="session-projects">{{ session.projects }}</div>
+        {% endif %}
+    </div>
+    <span class="status-badge {{ session.status_class }}">{{ session.status }}</span>
+    {% if !session.prompt.is_empty() %}
+    <div class="session-prompt" title="{{ session.prompt }}">{{ session.prompt }}</div>
+    {% endif %}
+</div>
+{% endfor %}
+{% endif %}

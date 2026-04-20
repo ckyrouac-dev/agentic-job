@@ -13,3 +13,5 @@ dotconfig/hypr/machine-specific.conf
 
 applications/chrome-*-Default.desktop
 applications/mimeinfo.cache
+
+sandbox-dashboard/target/
