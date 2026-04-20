@@ -102,10 +102,11 @@ echo ""
 echo -ne "  ${CYAN}Prompt${RESET} ${DIM}(optional)${RESET}: "
 read -r prompt
 
-# ─── 4. Create sandbox ────────────────────────────────────────────────────
-echo ""
+# ─── 4. Create sandbox in background ──────────────────────────────────────
 export SANDBOX_SELECTED_PROJECTS="$selected"
+export SANDBOX_NO_SWITCH=1
 if [[ -n "$prompt" ]]; then
     export SANDBOX_INITIAL_PROMPT="$prompt"
 fi
-exec tmux-sandbox "$name"
+tmux-sandbox "$name" &>/dev/null &
+disown

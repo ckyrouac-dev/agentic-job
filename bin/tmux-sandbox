@@ -417,7 +417,7 @@ cmd_create() {
     echo "  Session:  $session"
 
     # Attach or switch to the tmux session (skip when running non-interactively)
-    if [[ ${#cli_projects[@]} -eq 0 ]]; then
+    if [[ ${#cli_projects[@]} -eq 0 && "${SANDBOX_NO_SWITCH:-}" != "1" ]]; then
         if [[ -n "${TMUX:-}" ]]; then
             tmux switch-client -t "$session"
         else
