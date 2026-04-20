@@ -102,11 +102,10 @@ echo ""
 echo -ne "  ${CYAN}Prompt${RESET} ${DIM}(optional)${RESET}: "
 read -r prompt
 
-# ─── 4. Create sandbox in background ──────────────────────────────────────
-export SANDBOX_SELECTED_PROJECTS="$selected"
-export SANDBOX_NO_SWITCH=1
+# ─── 4. Create sandbox in background via tmux run-shell ───────────────────
+# Launch from the tmux server so it survives the popup closing.
+local_env="SANDBOX_SELECTED_PROJECTS=$(printf '%q' "$selected") SANDBOX_NO_SWITCH=1"
 if [[ -n "$prompt" ]]; then
-    export SANDBOX_INITIAL_PROMPT="$prompt"
+    local_env="$local_env SANDBOX_INITIAL_PROMPT=$(printf '%q' "$prompt")"
 fi
-tmux-sandbox "$name" &>/dev/null &
-disown
+tmux run-shell -b "$local_env tmux-sandbox $(printf '%q' "$name")"
