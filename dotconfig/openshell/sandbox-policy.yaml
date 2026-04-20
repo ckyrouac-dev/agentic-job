@@ -13,6 +13,8 @@ filesystem_policy:
     - /sandbox
     - /tmp
     - /dev/null
+    - /dev/tty
+    - /dev/pts
 landlock:
   compatibility: best_effort
 process:
