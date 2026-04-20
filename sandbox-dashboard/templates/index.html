@@ -92,6 +92,12 @@
             max-width: 100%;
         }
 
+        .session-actions {
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+        }
+
         .status-badge {
             padding: 0.2rem 0.65rem;
             border-radius: 10px;
@@ -100,6 +106,24 @@
             text-transform: uppercase;
             letter-spacing: 0.04em;
             white-space: nowrap;
+        }
+
+        .delete-btn {
+            background: none;
+            border: 1px solid transparent;
+            border-radius: 6px;
+            color: #565f89;
+            cursor: pointer;
+            font-size: 0.85rem;
+            padding: 0.15rem 0.4rem;
+            line-height: 1;
+            transition: color 0.2s, border-color 0.2s, background 0.2s;
+        }
+
+        .delete-btn:hover {
+            color: #f7768e;
+            border-color: #f7768e;
+            background: rgba(247, 118, 142, 0.1);
         }
 
         .status-input {
@@ -152,7 +176,7 @@
     </div>
     <div id="sessions" class="sessions"
          hx-get="/sessions"
-         hx-trigger="every 5s"
+         hx-trigger="every 5s, refreshSessions from:body"
          hx-swap="innerHTML settle:100ms">
         {% include "session_list.html" %}
     </div>

@@ -16,7 +16,16 @@
         <div class="session-projects">{{ session.projects }}</div>
         {% endif %}
     </div>
-    <span class="status-badge {{ session.status_class }}">{{ session.status }}</span>
+    <div class="session-actions">
+        <span class="status-badge {{ session.status_class }}">{{ session.status }}</span>
+        <button class="delete-btn"
+                hx-delete="/delete/{{ session.name }}"
+                hx-confirm="Delete sandbox '{{ session.name }}'? This will tear down the sandbox and kill the tmux session."
+                hx-swap="none"
+                hx-on::after-request="if(event.detail.successful) setTimeout(() => htmx.trigger('#sessions', 'refreshSessions'), 500)"
+                onclick="event.stopPropagation()"
+                title="Delete sandbox">&#x2715;</button>
+    </div>
     {% if !session.prompt.is_empty() %}
     <div class="session-prompt" title="{{ session.prompt }}">{{ session.prompt }}</div>
     {% endif %}

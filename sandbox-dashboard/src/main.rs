@@ -480,6 +480,29 @@ async fn sessions_handler() -> impl IntoResponse {
     SessionListTemplate { sessions }
 }
 
+async fn delete_handler(Path(name): Path<String>) -> impl IntoResponse {
+    let output = Command::new("tmux-sandbox")
+        .args(["delete", &name])
+        .output()
+        .await;
+
+    match output {
+        Ok(o) if o.status.success() => (
+            StatusCode::OK,
+            [("HX-Trigger", "sessionDeleted")],
+            format!("Deleted sandbox '{}'", name),
+        )
+            .into_response(),
+        Ok(o) => {
+            let stderr = String::from_utf8_lossy(&o.stderr);
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed: {}", stderr)).into_response()
+        }
+        Err(e) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed: {}", e)).into_response()
+        }
+    }
+}
+
 async fn switch_handler(Path(name): Path<String>) -> impl IntoResponse {
     let session_name = format!("sandbox/{}", name);
 
@@ -509,7 +532,8 @@ async fn main() {
     let app = Router::new()
         .route("/", get(index_handler))
         .route("/sessions", get(sessions_handler))
-        .route("/switch/:name", post(switch_handler));
+        .route("/switch/:name", post(switch_handler))
+        .route("/delete/:name", axum::routing::delete(delete_handler));
 
     println!("Sandbox Dashboard: http://{}", addr);
 
