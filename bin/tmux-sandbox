@@ -389,7 +389,7 @@ cmd_create() {
     # Wait briefly for shell to start, then source env and launch claude
     sleep 0.5
     tmux send-keys -t "$session:1.2" \
-        "${shell_init} cd '$primary_dir' && claude --dangerously-skip-permissions" Enter
+        "${shell_init} cd '$primary_dir' && claude --yes --dangerously-skip-permissions" Enter
 
     # Focus Claude pane
     tmux select-pane -t "$session:1.2"
