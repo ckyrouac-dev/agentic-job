@@ -169,15 +169,16 @@ upload_claude_config() {
     fi
 
     # ~/.claude/ files — settings, credentials, global CLAUDE.md
-    # Upload each file individually to avoid directory nesting.
+    # Upload as a directory to avoid OpenShell creating .claude as a flat file.
     local claude_dir="$HOME/.claude"
     if [[ -d "$claude_dir" ]]; then
+        mkdir -p "$tmpdir/.claude"
         for f in settings.json .credentials.json CLAUDE.md; do
             if [[ -f "$claude_dir/$f" ]]; then
-                cp "$claude_dir/$f" "$tmpdir/$f"
-                openshell sandbox upload "$name" "$tmpdir/$f" "$SANDBOX_MOUNT/.claude" 2>/dev/null || true
+                cp "$claude_dir/$f" "$tmpdir/.claude/$f"
             fi
         done
+        openshell sandbox upload "$name" "$tmpdir/.claude" "$SANDBOX_MOUNT" 2>/dev/null || true
     fi
 
     rm -rf "$tmpdir"
