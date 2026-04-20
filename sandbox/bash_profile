@@ -7,5 +7,14 @@ if [ -f /sandbox/.credentials ]; then
     mv /tmp/.credentials.tmp /sandbox/.credentials/adc.json
 fi
 
+# Remove stale session-env file if it exists as a regular file.
+# Claude Code expects /sandbox/.claude/session-env/ to be a directory where it
+# creates per-session UUID subdirectories. If OpenShell or a previous upload
+# left it as a flat file, the Bash tool will fail with ENOTDIR.
+if [ -f /sandbox/.claude/session-env ]; then
+    rm -f /sandbox/.claude/session-env
+    mkdir -p /sandbox/.claude/session-env
+fi
+
 # Source .bashrc for env setup, then exec zsh
 [ -f ~/.bashrc ] && . ~/.bashrc
