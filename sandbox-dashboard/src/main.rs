@@ -6,6 +6,7 @@ use axum::{
     Router,
 };
 use askama::Template;
+use serde_json::Value;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use tokio::process::Command;
@@ -57,28 +58,179 @@ async fn active_tmux_sessions() -> HashSet<String> {
     }
 }
 
-async fn claude_status(session_name: &str) -> (String, String) {
-    let output = Command::new("claude-session-status")
-        .arg(session_name)
-        .output()
-        .await;
+// --- JSONL Log-Based Status Detection (primary, structured) ---
 
-    match output {
-        Ok(o) if o.status.success() => {
-            match String::from_utf8_lossy(&o.stdout).trim() {
-                "[!]" => ("Waiting for Input".into(), "status-input".into()),
-                "[I]" => ("Done".into(), "status-done".into()),
-                "[W]" => ("Thinking".into(), "status-thinking".into()),
-                _ => pane_status(session_name).await,
+/// Parse the last JSONL log entry to determine Claude's state.
+/// This is the most reliable detection method — structured data, no scraping.
+fn status_from_log_entry(entry: &str, file_age_secs: u64) -> Option<(String, String)> {
+    let json: Value = serde_json::from_str(entry).ok()?;
+
+    // File modified in last 5 seconds = actively streaming/working
+    if file_age_secs < 5 {
+        return Some(("Thinking".into(), "status-thinking".into()));
+    }
+
+    let entry_type = json.get("type")?.as_str()?;
+
+    match entry_type {
+        "user" => {
+            // User just sent a message — Claude should be processing it
+            Some(("Thinking".into(), "status-thinking".into()))
+        }
+        "assistant" => {
+            // Check if assistant response contains tool_use
+            if let Some(content) = json.pointer("/message/content").and_then(|c| c.as_array()) {
+                for item in content {
+                    if item.get("type").and_then(|t| t.as_str()) == Some("tool_use") {
+                        let tool = item.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                        if tool == "AskUserQuestion" {
+                            return Some((
+                                "Waiting for Input".into(),
+                                "status-input".into(),
+                            ));
+                        }
+                        // Any other tool_use = Claude is executing
+                        return Some(("Thinking".into(), "status-thinking".into()));
+                    }
+                }
+            }
+            // No tool_use — check stop_reason
+            let stop = json
+                .pointer("/message/stop_reason")
+                .and_then(|s| s.as_str())
+                .unwrap_or("");
+            if stop == "end_turn" {
+                Some(("Done".into(), "status-done".into()))
+            } else {
+                Some(("Done".into(), "status-done".into()))
             }
         }
-        _ => pane_status(session_name).await,
+        _ => None,
     }
 }
 
-/// Fallback: detect Claude state directly from tmux pane content when
-/// claude-session-status returns empty or fails. Mirrors the detection
-/// logic in bin/claude-session-status detect_state_from_terminal().
+/// Read Claude session status from JSONL logs inside the sandbox via SSH.
+/// Runs a single SSH command that finds the latest session file, outputs
+/// its age in seconds and the last JSON line.
+async fn sandbox_log_status(sandbox_name: &str) -> Option<(String, String)> {
+    let script = concat!(
+        "f=$(find ~/.claude/projects -name '*.jsonl' -type f -printf '%T@ %p\\n' 2>/dev/null ",
+        "| sort -rn | head -1 | cut -d' ' -f2-); ",
+        "[ -n \"$f\" ] || exit 1; ",
+        "echo $(( $(date +%s) - $(stat -c '%Y' \"$f\") )); ",
+        "tail -1 \"$f\""
+    );
+
+    let output = Command::new("ssh")
+        .args([
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "GlobalKnownHostsFile=/dev/null",
+            "-o", "LogLevel=ERROR",
+            "-o", "ConnectTimeout=5",
+            "-o",
+            &format!(
+                "ProxyCommand=openshell ssh-proxy --gateway-name openshell --name {}",
+                sandbox_name
+            ),
+            &format!("sandbox@openshell-{}", sandbox_name),
+            "bash", "-c", script,
+        ])
+        .output()
+        .await
+        .ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut lines = stdout.lines();
+    let age: u64 = lines.next()?.trim().parse().ok()?;
+    // Remaining lines are the JSON entry (may contain newlines in theory, but JSONL is single-line)
+    let entry = lines.next()?;
+
+    status_from_log_entry(entry, age)
+}
+
+/// Extract the initial user prompt from the JSONL session logs via SSH.
+async fn sandbox_log_prompt(sandbox_name: &str) -> String {
+    let script = concat!(
+        "f=$(find ~/.claude/projects -name '*.jsonl' -type f -printf '%T@ %p\\n' 2>/dev/null ",
+        "| sort -rn | head -1 | cut -d' ' -f2-); ",
+        "[ -n \"$f\" ] || exit 1; ",
+        // Find the first user message with actual text content
+        "grep '\"type\":\"user\"' \"$f\" | head -1"
+    );
+
+    let output = Command::new("ssh")
+        .args([
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "GlobalKnownHostsFile=/dev/null",
+            "-o", "LogLevel=ERROR",
+            "-o", "ConnectTimeout=5",
+            "-o",
+            &format!(
+                "ProxyCommand=openshell ssh-proxy --gateway-name openshell --name {}",
+                sandbox_name
+            ),
+            &format!("sandbox@openshell-{}", sandbox_name),
+            "bash", "-c", script,
+        ])
+        .output()
+        .await;
+
+    let Ok(o) = output else {
+        return String::new();
+    };
+    if !o.status.success() {
+        return String::new();
+    }
+
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    extract_prompt_from_jsonl(stdout.trim())
+}
+
+/// Extract the user's prompt text from a JSONL user entry.
+fn extract_prompt_from_jsonl(entry: &str) -> String {
+    let Ok(json) = serde_json::from_str::<Value>(entry) else {
+        return String::new();
+    };
+
+    // Try message.content as string first
+    if let Some(content) = json.pointer("/message/content").and_then(|c| c.as_str()) {
+        let mut prompt = content.to_string();
+        if prompt.len() > 300 {
+            prompt.truncate(300);
+            prompt.push_str("...");
+        }
+        return prompt;
+    }
+
+    // Try message.content as array (tool_result entries have structured content)
+    if let Some(content) = json.pointer("/message/content").and_then(|c| c.as_array()) {
+        for item in content {
+            if item.get("type").and_then(|t| t.as_str()) == Some("text") {
+                if let Some(text) = item.get("text").and_then(|t| t.as_str()) {
+                    let mut prompt = text.to_string();
+                    if prompt.len() > 300 {
+                        prompt.truncate(300);
+                        prompt.push_str("...");
+                    }
+                    return prompt;
+                }
+            }
+        }
+    }
+
+    String::new()
+}
+
+// --- Pane-Based Status Detection (fallback) ---
+
+/// Fallback: detect Claude state from tmux pane content.
+/// Used when JSONL log parsing is unavailable.
 async fn pane_status(session_name: &str) -> (String, String) {
     let pane = format!("{}:1.2", session_name);
     let output = Command::new("tmux")
@@ -95,16 +247,10 @@ async fn pane_status(session_name: &str) -> (String, String) {
 
     let content = String::from_utf8_lossy(&o.stdout);
     let lines: Vec<&str> = content.lines().collect();
-
-    // Last 20 lines for action/execution detection
     let tail_20: String = lines.iter().rev().take(20).cloned().collect::<Vec<_>>().join("\n");
-
-    // Last 5 lines for status indicator detection
     let tail_5: String = lines.iter().rev().take(5).cloned().collect::<Vec<_>>().join("\n");
 
-    // 1. Permission/action prompts (highest priority)
-    //    Matches: Allow?, Esc to cancel, Esc to interrupt (capital E),
-    //    (Y/n), [Y/n], Press Enter, numbered choices, Select:
+    // Permission/action prompts
     if tail_20.contains("Allow?")
         || tail_20.contains("Esc to cancel")
         || tail_20.contains("Esc to interrupt")
@@ -115,21 +261,13 @@ async fn pane_status(session_name: &str) -> (String, String) {
         return ("Waiting for Input".into(), "status-input".into());
     }
 
-    // 2. Thinking/processing indicators (last 5 lines only)
-    //    (esc to interrupt) with parens = thinking hint text
-    //    * or ✢ followed by … = thinking status line
-    //    Braille spinner characters: ⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏
+    // Thinking indicators
     if tail_5.contains("(esc to interrupt)")
-        || tail_5.contains("⠋")
-        || tail_5.contains("⠙")
-        || tail_5.contains("⠹")
-        || tail_5.contains("⠸")
-        || tail_5.contains("⠼")
-        || tail_5.contains("⠴")
-        || tail_5.contains("⠦")
-        || tail_5.contains("⠧")
-        || tail_5.contains("⠇")
-        || tail_5.contains("⠏")
+        || tail_5.contains("⠋") || tail_5.contains("⠙")
+        || tail_5.contains("⠹") || tail_5.contains("⠸")
+        || tail_5.contains("⠼") || tail_5.contains("⠴")
+        || tail_5.contains("⠦") || tail_5.contains("⠧")
+        || tail_5.contains("⠇") || tail_5.contains("⠏")
     {
         return ("Thinking".into(), "status-thinking".into());
     }
@@ -142,12 +280,12 @@ async fn pane_status(session_name: &str) -> (String, String) {
         }
     }
 
-    // 3. Tool execution indicators
+    // Tool execution
     if tail_20.contains("Running") || tail_20.contains("Executing") || tail_20.contains('█') {
         return ("Thinking".into(), "status-thinking".into());
     }
 
-    // 4. Idle prompt — ">" at start of line means Claude is waiting for input
+    // Idle prompt
     for line in lines.iter().rev().take(10) {
         if line.starts_with('>') {
             return ("Done".into(), "status-done".into());
@@ -155,6 +293,56 @@ async fn pane_status(session_name: &str) -> (String, String) {
     }
 
     ("Unknown".into(), "status-unknown".into())
+}
+
+// --- Combined Status Detection ---
+
+/// Determine Claude status for a sandbox session.
+/// Priority: claude-session-status script > JSONL logs via SSH > pane scraping.
+async fn claude_status(session_name: &str) -> (String, String) {
+    // 1. Try the claude-session-status script (works for host sessions,
+    //    uses both log files and terminal detection)
+    if let Ok(output) = Command::new("claude-session-status")
+        .arg(session_name)
+        .output()
+        .await
+    {
+        if output.status.success() {
+            match String::from_utf8_lossy(&output.stdout).trim() {
+                "[!]" => return ("Waiting for Input".into(), "status-input".into()),
+                "[I]" => return ("Done".into(), "status-done".into()),
+                "[W]" => return ("Thinking".into(), "status-thinking".into()),
+                _ => {} // empty — fall through to SSH log approach
+            }
+        }
+    }
+
+    // 2. For sandbox sessions, SSH in and read the JSONL session logs directly
+    if session_name.starts_with("sandbox/") {
+        let sandbox_name = &session_name["sandbox/".len()..];
+        if let Some(status) = sandbox_log_status(sandbox_name).await {
+            return status;
+        }
+    }
+
+    // 3. Fallback: pane content scraping
+    pane_status(session_name).await
+}
+
+// --- Prompt Extraction ---
+
+async fn session_prompt(session_name: &str) -> String {
+    // For sandbox sessions, get prompt from JSONL logs via SSH
+    if session_name.starts_with("sandbox/") {
+        let sandbox_name = &session_name["sandbox/".len()..];
+        let prompt = sandbox_log_prompt(sandbox_name).await;
+        if !prompt.is_empty() {
+            return prompt;
+        }
+    }
+
+    // Fallback: extract from pane content
+    pane_prompt(session_name).await
 }
 
 async fn pane_prompt(session_name: &str) -> String {
@@ -172,10 +360,10 @@ async fn pane_prompt(session_name: &str) -> String {
     }
 
     let content = String::from_utf8_lossy(&o.stdout);
-    extract_prompt(&content)
+    extract_prompt_from_pane(&content)
 }
 
-fn extract_prompt(content: &str) -> String {
+fn extract_prompt_from_pane(content: &str) -> String {
     let mut last_prompt_lines: Vec<String> = Vec::new();
     let mut in_prompt = false;
 
@@ -187,7 +375,6 @@ fn extract_prompt(content: &str) -> String {
             }
             last_prompt_lines.push(text.to_string());
         } else if line == ">" {
-            // Empty prompt line
             continue;
         } else {
             in_prompt = false;
@@ -201,6 +388,8 @@ fn extract_prompt(content: &str) -> String {
     }
     prompt
 }
+
+// --- Session Discovery ---
 
 async fn discover_sessions() -> Vec<SandboxSession> {
     let dir = sandboxes_dir();
@@ -252,7 +441,7 @@ async fn discover_sessions() -> Vec<SandboxSession> {
             };
 
             let prompt = if tmux_active {
-                pane_prompt(&session_name).await
+                session_prompt(&session_name).await
             } else {
                 String::new()
             };
