@@ -70,6 +70,7 @@ sandbox_ssh_cmd() {
         "-o UserKnownHostsFile=/dev/null" \
         "-o GlobalKnownHostsFile=/dev/null" \
         "-o LogLevel=ERROR" \
+        "-o ConnectTimeout=10" \
         "-o ServerAliveInterval=30" \
         "-o ServerAliveCountMax=3" \
         "-o 'ProxyCommand=openshell ssh-proxy --gateway-name openshell --name $name'" \
@@ -84,6 +85,7 @@ sandbox_ssh() {
         -o UserKnownHostsFile=/dev/null \
         -o GlobalKnownHostsFile=/dev/null \
         -o LogLevel=ERROR \
+        -o ConnectTimeout=10 \
         -o ServerAliveInterval=30 \
         -o ServerAliveCountMax=3 \
         -o "ProxyCommand=openshell ssh-proxy --gateway-name openshell --name $name" \
