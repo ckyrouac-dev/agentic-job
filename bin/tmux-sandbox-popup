@@ -103,15 +103,13 @@ echo -ne "  ${CYAN}Prompt${RESET} ${DIM}(optional)${RESET}: "
 read -r prompt
 
 # ─── 4. Create sandbox in background ──────────────────────────────────────
-# Write a self-deleting temp script with the collected parameters and
-# current environment, then launch it via nohup+setsid so it survives
-# the popup terminal closing.
+# Write params to a temp script and run it in a hidden tmux window.
+# The window has a real terminal with the user's full environment and
+# persists after the popup closes.
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 tmpscript=$(mktemp /tmp/tmux-sandbox-popup.XXXXXX)
 {
     echo '#!/usr/bin/env bash'
-    echo "export PATH=$(printf '%q' "$PATH")"
-    echo "export HOME=$(printf '%q' "$HOME")"
     echo "export SANDBOX_SELECTED_PROJECTS=$(printf '%q' "$selected")"
     echo "export SANDBOX_NO_SWITCH=1"
     if [[ -n "$prompt" ]]; then
@@ -121,4 +119,4 @@ tmpscript=$(mktemp /tmp/tmux-sandbox-popup.XXXXXX)
     echo "rm -f $(printf '%q' "$tmpscript")"
 } > "$tmpscript"
 chmod +x "$tmpscript"
-nohup setsid bash "$tmpscript" </dev/null &>/dev/null &
+tmux new-window -d -n "creating-$name" "bash '$tmpscript'"
