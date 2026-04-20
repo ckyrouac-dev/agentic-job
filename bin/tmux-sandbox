@@ -394,18 +394,29 @@ cmd_create() {
     # Focus Claude pane
     tmux select-pane -t "$session:1.2"
 
-    # Send initial prompt if provided (CLI --prompt takes priority over env var)
+    # Send initial prompt to Claude after it finishes starting up.
+    # Claude shows a permissions bypass confirmation on first launch, so a
+    # fixed sleep is unreliable. Instead, poll the pane until Claude's input
+    # prompt ("> ") appears, then send the text.
+    # CLI --prompt takes priority over SANDBOX_INITIAL_PROMPT env var.
     local prompt="${initial_prompt:-${SANDBOX_INITIAL_PROMPT:-}}"
     if [[ -n "$prompt" ]]; then
-        echo "Waiting for Claude to initialize..."
-        for _ in $(seq 1 60); do
-            if tmux capture-pane -t "$session:1.2" -p 2>/dev/null | grep -q '^>'; then
-                break
-            fi
-            sleep 1
-        done
-        tmux send-keys -t "$session:1.2" -l "$prompt"
-        tmux send-keys -t "$session:1.2" Enter
+        (
+            local_session="$session"
+            local_prompt="$prompt"
+            retries=0
+            while [ "$retries" -lt 120 ]; do
+                if tmux capture-pane -t "$local_session:1.2" -p 2>/dev/null | grep -q '> $'; then
+                    sleep 0.5
+                    tmux send-keys -t "$local_session:1.2" -l "$local_prompt"
+                    tmux send-keys -t "$local_session:1.2" Enter
+                    break
+                fi
+                sleep 1
+                retries=$((retries + 1))
+            done
+        ) &
+        disown
     fi
 
     echo ""
