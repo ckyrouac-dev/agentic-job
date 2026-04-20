@@ -228,10 +228,6 @@
             padding: 1rem 1.25rem;
             cursor: pointer;
             transition: border-color 0.2s, background 0.2s;
-            display: grid;
-            grid-template-columns: 1fr auto;
-            align-items: start;
-            gap: 0.5rem;
         }
 
         .session-card:hover {
@@ -249,23 +245,22 @@
             background: #24283b;
         }
 
+        .session-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+
         .session-name {
             font-weight: 600;
             font-size: 1.05rem;
             color: #7aa2f7;
         }
 
-        .session-projects {
-            font-size: 0.8rem;
-            color: #565f89;
-            margin-top: 0.2rem;
-        }
-
         .session-prompt {
             font-size: 0.8rem;
             color: #9aa5ce;
             margin-top: 0.5rem;
-            grid-column: 1 / -1;
             white-space: nowrap;
             overflow: hidden;
             text-overflow: ellipsis;
@@ -279,9 +274,9 @@
         }
 
         .status-badge {
-            padding: 0.2rem 0.65rem;
+            padding: 0.15rem 0.5rem;
             border-radius: 10px;
-            font-size: 0.7rem;
+            font-size: 0.65rem;
             font-weight: 600;
             text-transform: uppercase;
             letter-spacing: 0.04em;
@@ -335,6 +330,82 @@
         @keyframes pulse {
             0%, 100% { opacity: 1; }
             50% { opacity: 0.6; }
+        }
+
+        /* --- Project Status --- */
+
+        .project-statuses {
+            margin-top: 0.5rem;
+            display: flex;
+            flex-direction: column;
+            gap: 0.2rem;
+        }
+
+        .project-row {
+            display: flex;
+            align-items: center;
+            gap: 0.75rem;
+            padding: 0.3rem 0.5rem;
+            border-radius: 4px;
+            font-size: 0.8rem;
+            background: #1a1b26;
+            border-left: 3px solid transparent;
+        }
+
+        .project-row.proj-clean {
+            border-left-color: #9ece6a;
+        }
+
+        .project-row.proj-changed {
+            border-left-color: #ff9e64;
+        }
+
+        .project-row.proj-unknown {
+            border-left-color: #414868;
+        }
+
+        .project-name {
+            font-weight: 600;
+            color: #c0caf5;
+            min-width: 120px;
+        }
+
+        .project-commits {
+            display: flex;
+            align-items: center;
+            gap: 0.3rem;
+            font-family: inherit;
+        }
+
+        .sha {
+            color: #565f89;
+            font-size: 0.75rem;
+        }
+
+        .sha-arrow {
+            color: #ff9e64;
+            font-weight: 700;
+            font-size: 0.8rem;
+        }
+
+        .project-status-label {
+            margin-left: auto;
+            font-size: 0.7rem;
+            font-weight: 600;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+        }
+
+        .proj-clean .project-status-label {
+            color: #9ece6a;
+        }
+
+        .proj-changed .project-status-label {
+            color: #ff9e64;
+        }
+
+        .proj-unknown .project-status-label {
+            color: #565f89;
         }
 
         .empty-state {

@@ -15,9 +15,47 @@ use tokio::process::Command;
 // --- Data Model ---
 
 #[derive(Debug, Clone)]
+struct ProjectStatus {
+    name: String,
+    has_uncommitted_changes: bool,
+    sandbox_head: String,
+    host_head: String,
+    commits_differ: bool,
+}
+
+impl ProjectStatus {
+    fn status_label(&self) -> &'static str {
+        if self.sandbox_head == "?" {
+            return "unknown";
+        }
+        if self.has_uncommitted_changes && self.commits_differ {
+            return "dirty + diverged";
+        }
+        if self.has_uncommitted_changes {
+            return "dirty";
+        }
+        if self.commits_differ {
+            return "diverged";
+        }
+        "clean"
+    }
+
+    fn status_class(&self) -> &'static str {
+        if self.sandbox_head == "?" {
+            return "proj-unknown";
+        }
+        if self.has_uncommitted_changes || self.commits_differ {
+            return "proj-changed";
+        }
+        "proj-clean"
+    }
+}
+
+#[derive(Debug, Clone)]
 struct SandboxSession {
     name: String,
     projects: String,
+    project_statuses: Vec<ProjectStatus>,
     status: String,
     status_class: String,
     prompt: String,
@@ -399,6 +437,115 @@ fn extract_prompt_from_pane(content: &str) -> String {
     prompt
 }
 
+// --- Per-Project Git Status ---
+
+/// Get the HEAD commit SHA for a local host project.
+async fn host_project_head(project_name: &str) -> String {
+    let projects_dir =
+        PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/root".into())).join("projects");
+    let project_path = projects_dir.join(project_name);
+
+    let output = Command::new("git")
+        .args(["-C", &project_path.to_string_lossy(), "rev-parse", "--short", "HEAD"])
+        .output()
+        .await;
+
+    match output {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        _ => "?".into(),
+    }
+}
+
+/// SSH into a sandbox and get per-project git status.
+/// Returns (project_name, short_head_sha, dirty_file_count) for each project.
+async fn sandbox_project_statuses(sandbox_name: &str) -> Vec<(String, String, bool)> {
+    let script = concat!(
+        "for d in /sandbox/*/; do ",
+        "[ -d \"$d/.git\" ] || continue; ",
+        "name=$(basename \"$d\"); ",
+        "head=$(git -C \"$d\" rev-parse --short HEAD 2>/dev/null || echo '?'); ",
+        "dirty=$(git -C \"$d\" status --porcelain 2>/dev/null | head -1); ",
+        "if [ -n \"$dirty\" ]; then df=1; else df=0; fi; ",
+        "echo \"$name|$head|$df\"; ",
+        "done"
+    );
+
+    let output = Command::new("ssh")
+        .args([
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "GlobalKnownHostsFile=/dev/null",
+            "-o", "LogLevel=ERROR",
+            "-o", "ConnectTimeout=5",
+            "-o",
+            &format!(
+                "ProxyCommand=openshell ssh-proxy --gateway-name openshell --name {}",
+                sandbox_name
+            ),
+            &format!("sandbox@openshell-{}", sandbox_name),
+            "bash", "-c", script,
+        ])
+        .output()
+        .await;
+
+    let Ok(o) = output else {
+        return Vec::new();
+    };
+    if !o.status.success() {
+        return Vec::new();
+    }
+
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let parts: Vec<&str> = line.splitn(3, '|').collect();
+            if parts.len() == 3 {
+                let name = parts[0].to_string();
+                let head = parts[1].to_string();
+                let dirty = parts[2].trim() == "1";
+                Some((name, head, dirty))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Build full ProjectStatus list for a sandbox by comparing sandbox HEADs with host HEADs.
+async fn build_project_statuses(sandbox_name: &str, project_names: &[String]) -> Vec<ProjectStatus> {
+    let sandbox_statuses = sandbox_project_statuses(sandbox_name).await;
+
+    let mut result = Vec::new();
+
+    for (sb_name, sb_head, sb_dirty) in &sandbox_statuses {
+        let h_head = host_project_head(sb_name).await;
+        let differs = *sb_head != "?" && h_head != "?" && sb_head != &h_head;
+        result.push(ProjectStatus {
+            name: sb_name.clone(),
+            has_uncommitted_changes: *sb_dirty,
+            sandbox_head: sb_head.clone(),
+            host_head: h_head,
+            commits_differ: differs,
+        });
+    }
+
+    // Include any projects from the metadata file that weren't found via SSH
+    for pname in project_names {
+        if !result.iter().any(|p| &p.name == pname) {
+            result.push(ProjectStatus {
+                name: pname.clone(),
+                has_uncommitted_changes: false,
+                sandbox_head: "?".into(),
+                host_head: host_project_head(pname).await,
+                commits_differ: false,
+            });
+        }
+    }
+
+    result
+}
+
 // --- Session Discovery ---
 
 async fn discover_sessions() -> Vec<SandboxSession> {
@@ -433,13 +580,14 @@ async fn discover_sessions() -> Vec<SandboxSession> {
             }
 
             // Read projects
-            let projects = tokio::fs::read_to_string(path.join("projects"))
+            let project_names: Vec<String> = tokio::fs::read_to_string(path.join("projects"))
                 .await
                 .unwrap_or_default()
                 .lines()
                 .filter(|l| !l.is_empty())
-                .collect::<Vec<_>>()
-                .join(", ");
+                .map(|l| l.to_string())
+                .collect();
+            let projects = project_names.join(", ");
 
             let session_name = format!("sandbox/{}", name);
             let tmux_active = active.contains(&session_name);
@@ -456,9 +604,28 @@ async fn discover_sessions() -> Vec<SandboxSession> {
                 String::new()
             };
 
+            // Get per-project git status via SSH
+            let project_statuses = if tmux_active {
+                build_project_statuses(&name, &project_names).await
+            } else {
+                // For inactive sandboxes, just show project names without live status
+                let mut statuses = Vec::new();
+                for pname in &project_names {
+                    statuses.push(ProjectStatus {
+                        name: pname.clone(),
+                        has_uncommitted_changes: false,
+                        sandbox_head: "?".into(),
+                        host_head: host_project_head(pname).await,
+                        commits_differ: false,
+                    });
+                }
+                statuses
+            };
+
             Some(SandboxSession {
                 name,
                 projects,
+                project_statuses,
                 status,
                 status_class,
                 prompt,

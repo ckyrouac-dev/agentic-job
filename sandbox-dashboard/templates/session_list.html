@@ -10,22 +10,40 @@
      {% else %}
      title="Tmux session not active"
      {% endif %}>
-    <div>
+    <div class="session-header">
         <div class="session-name">{{ session.name }}</div>
-        {% if !session.projects.is_empty() %}
-        <div class="session-projects">{{ session.projects }}</div>
-        {% endif %}
+        <div class="session-actions">
+            <span class="status-badge {{ session.status_class }}">{{ session.status }}</span>
+            <button class="delete-btn"
+                    hx-delete="/delete/{{ session.name }}"
+                    hx-confirm="Delete sandbox '{{ session.name }}'? This will tear down the sandbox and kill the tmux session."
+                    hx-swap="none"
+                    hx-on::after-request="if(event.detail.successful) setTimeout(() => htmx.trigger('#sessions', 'refreshSessions'), 500)"
+                    onclick="event.stopPropagation()"
+                    title="Delete sandbox">&#x2715;</button>
+        </div>
     </div>
-    <div class="session-actions">
-        <span class="status-badge {{ session.status_class }}">{{ session.status }}</span>
-        <button class="delete-btn"
-                hx-delete="/delete/{{ session.name }}"
-                hx-confirm="Delete sandbox '{{ session.name }}'? This will tear down the sandbox and kill the tmux session."
-                hx-swap="none"
-                hx-on::after-request="if(event.detail.successful) setTimeout(() => htmx.trigger('#sessions', 'refreshSessions'), 500)"
-                onclick="event.stopPropagation()"
-                title="Delete sandbox">&#x2715;</button>
+    {% if !session.project_statuses.is_empty() %}
+    <div class="project-statuses">
+        {% for proj in session.project_statuses %}
+        <div class="project-row {{ proj.status_class() }}">
+            <span class="project-name">{{ proj.name }}</span>
+            <span class="project-commits">
+                {% if proj.sandbox_head == "?" %}
+                <span class="sha">--</span>
+                {% else %}
+                <span class="sha" title="sandbox HEAD">{{ proj.sandbox_head }}</span>
+                {% if proj.commits_differ %}
+                <span class="sha-arrow">&#x2260;</span>
+                <span class="sha" title="host HEAD">{{ proj.host_head }}</span>
+                {% endif %}
+                {% endif %}
+            </span>
+            <span class="project-status-label">{{ proj.status_label() }}</span>
+        </div>
+        {% endfor %}
     </div>
+    {% endif %}
     {% if !session.prompt.is_empty() %}
     <div class="session-prompt" title="{{ session.prompt }}">{{ session.prompt }}</div>
     {% endif %}
