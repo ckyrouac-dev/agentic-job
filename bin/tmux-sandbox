@@ -182,20 +182,16 @@ upload_claude_config() {
         done
     fi
 
-    # Ensure the sandbox auto-accepts --dangerously-skip-permissions so
-    # Claude starts without an interactive confirmation prompt.
-    local settings_file="$tmpdir/.claude/settings.json"
-    if [[ -f "$settings_file" ]]; then
-        local updated
-        updated=$(jq '. + {"skipDangerousModePermissionPrompt": true}' "$settings_file")
-        echo "$updated" > "$settings_file"
-    else
-        echo '{"skipDangerousModePermissionPrompt": true}' > "$settings_file"
-    fi
-
     openshell sandbox upload "$name" "$tmpdir/.claude" "$SANDBOX_MOUNT" 2>/dev/null || true
 
     rm -rf "$tmpdir"
+
+    # Ensure the sandbox auto-accepts --dangerously-skip-permissions so
+    # Claude starts without an interactive confirmation prompt.
+    # Write directly via SSH to guarantee it lands at the correct ~ path.
+    sandbox_ssh "$name" \
+        'mkdir -p ~/.claude && f=~/.claude/settings.json && if [ -f "$f" ]; then tmp=$(mktemp) && jq ". + {\"skipDangerousModePermissionPrompt\": true}" "$f" > "$tmp" && mv "$tmp" "$f"; else echo "{\"skipDangerousModePermissionPrompt\": true}" > "$f"; fi' \
+        2>/dev/null || true
 }
 
 # ─── cmd_create ─────────────────────────────────────────────────────────────
