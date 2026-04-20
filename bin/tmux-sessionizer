@@ -337,7 +337,7 @@ function init_claude_sandbox_session()
 
     # Pane 2 (bottom-left): claude (--continue to resume prior session after reboot)
     tmux send-keys -t "$session_name:1.2" \
-        "podman exec -it -e TERM=$TERM -w '$primary_dir' '$container' zsh -lc 'exec claude --yes --continue --dangerously-skip-permissions'" Enter
+        "podman exec -it -e TERM=$TERM -w '$primary_dir' '$container' zsh -lc 'exec claude --continue --dangerously-skip-permissions --allow-dangerously-skip-permissions'" Enter
 
     # Focus Claude pane
     tmux select-pane -t "$session_name:1.2"
@@ -375,7 +375,7 @@ function init_openshell_sandbox_session()
         "openshell sandbox connect '$sandbox_name'" Enter
     sleep 0.5
     tmux send-keys -t "$session_name:1.2" \
-        "${shell_init} cd '$primary_dir' && claude --yes --continue --dangerously-skip-permissions" Enter
+        "${shell_init} cd '$primary_dir' && claude --continue --dangerously-skip-permissions --allow-dangerously-skip-permissions" Enter
 
     # Focus Claude pane
     tmux select-pane -t "$session_name:1.2"
@@ -425,7 +425,7 @@ function reconnect_claude_sandbox_session()
     tmux send-keys -t "$session_name:1.1" \
         "podman exec -it -e TERM=$TERM -w '$primary_dir' '$container' zsh -l" Enter
     tmux send-keys -t "$session_name:1.2" \
-        "podman exec -it -e TERM=$TERM -w '$primary_dir' '$container' zsh -lc 'exec claude --yes --continue --dangerously-skip-permissions'" Enter
+        "podman exec -it -e TERM=$TERM -w '$primary_dir' '$container' zsh -lc 'exec claude --continue --dangerously-skip-permissions --allow-dangerously-skip-permissions'" Enter
     tmux send-keys -t "$session_name:1.3" \
         "podman exec -it -e TERM=$TERM -w '$primary_dir' '$container' zsh -l" Enter
 }
@@ -455,7 +455,7 @@ function reconnect_openshell_sandbox_session()
         "openshell sandbox connect '$sandbox_name'" Enter
     sleep 0.5
     tmux send-keys -t "$session_name:1.2" \
-        "${shell_init} cd '$primary_dir' && claude --yes --continue --dangerously-skip-permissions" Enter
+        "${shell_init} cd '$primary_dir' && claude --continue --dangerously-skip-permissions --allow-dangerously-skip-permissions" Enter
     tmux send-keys -t "$session_name:1.3" \
         "openshell sandbox connect '$sandbox_name'" Enter
 }
