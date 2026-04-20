@@ -228,13 +228,15 @@ cmd_create() {
         return
     fi
 
+    # Select projects: CLI args take priority, then env var, then interactive fzf
     local selected
 
     if [[ ${#cli_projects[@]} -gt 0 ]]; then
         # Non-interactive: use projects passed via arguments
         selected=$(printf '%s\n' "${cli_projects[@]}")
+    elif [[ -n "${SANDBOX_SELECTED_PROJECTS:-}" ]]; then
+        selected="$SANDBOX_SELECTED_PROJECTS"
     else
-        # Interactive: fzf selection
         # Enumerate git projects in ~/projects
         local git_projects=()
         for dir in "$PROJECTS_DIR"/*/; do
@@ -392,8 +394,9 @@ cmd_create() {
     # Focus Claude pane
     tmux select-pane -t "$session:1.2"
 
-    # Send initial prompt if provided (wait for Claude's > prompt first)
-    if [[ -n "$initial_prompt" ]]; then
+    # Send initial prompt if provided (CLI --prompt takes priority over env var)
+    local prompt="${initial_prompt:-${SANDBOX_INITIAL_PROMPT:-}}"
+    if [[ -n "$prompt" ]]; then
         echo "Waiting for Claude to initialize..."
         for _ in $(seq 1 60); do
             if tmux capture-pane -t "$session:1.2" -p 2>/dev/null | grep -q '^>'; then
@@ -401,7 +404,7 @@ cmd_create() {
             fi
             sleep 1
         done
-        tmux send-keys -t "$session:1.2" -l "$initial_prompt"
+        tmux send-keys -t "$session:1.2" -l "$prompt"
         tmux send-keys -t "$session:1.2" Enter
     fi
 
