@@ -66,14 +66,69 @@ async fn claude_status(session_name: &str) -> (String, String) {
     match output {
         Ok(o) if o.status.success() => {
             match String::from_utf8_lossy(&o.stdout).trim() {
-                "[!]" => ("Action Needed".into(), "status-action".into()),
-                "[I]" => ("Idle".into(), "status-idle".into()),
-                "[W]" => ("Working".into(), "status-working".into()),
-                _ => ("Offline".into(), "status-none".into()),
+                "[!]" => ("Waiting for Input".into(), "status-input".into()),
+                "[I]" => ("Done".into(), "status-done".into()),
+                "[W]" => ("Thinking".into(), "status-thinking".into()),
+                _ => pane_status(session_name).await,
             }
         }
-        _ => ("Offline".into(), "status-none".into()),
+        _ => pane_status(session_name).await,
     }
+}
+
+/// Fallback: detect Claude state directly from tmux pane content when
+/// claude-session-status returns empty or fails.
+async fn pane_status(session_name: &str) -> (String, String) {
+    let pane = format!("{}:1.2", session_name);
+    let output = Command::new("tmux")
+        .args(["capture-pane", "-t", &pane, "-p"])
+        .output()
+        .await;
+
+    let Ok(o) = output else {
+        return ("Unknown".into(), "status-unknown".into());
+    };
+    if !o.status.success() {
+        return ("Unknown".into(), "status-unknown".into());
+    }
+
+    let content = String::from_utf8_lossy(&o.stdout);
+    let lines: Vec<&str> = content.lines().collect();
+    let tail: Vec<&str> = lines.iter().rev().take(20).cloned().collect();
+
+    // Check for input/permission prompts (highest priority)
+    for line in &tail {
+        if line.contains("Allow?")
+            || line.contains("(Y/n)")
+            || line.contains("[Y/n]")
+            || line.contains("Esc to cancel")
+            || line.contains("Press Enter")
+        {
+            return ("Waiting for Input".into(), "status-input".into());
+        }
+    }
+
+    // Check for thinking/working indicators (last 5 lines)
+    let status_tail: Vec<&str> = lines.iter().rev().take(5).cloned().collect();
+    for line in &status_tail {
+        if line.contains("(esc to interrupt)")
+            || line.contains('\u{2801}') // braille spinner chars
+            || line.contains('\u{2819}')
+            || line.contains('\u{2839}')
+            || line.contains('\u{2838}')
+        {
+            return ("Thinking".into(), "status-thinking".into());
+        }
+    }
+
+    // Check for idle prompt (> at start of line)
+    for line in lines.iter().rev().take(10) {
+        if line.starts_with('>') {
+            return ("Done".into(), "status-done".into());
+        }
+    }
+
+    ("Unknown".into(), "status-unknown".into())
 }
 
 async fn pane_prompt(session_name: &str) -> String {
@@ -167,7 +222,7 @@ async fn discover_sessions() -> Vec<SandboxSession> {
             let (status, status_class) = if tmux_active {
                 claude_status(&session_name).await
             } else {
-                ("Offline".into(), "status-none".into())
+                ("No Session".into(), "status-none".into())
             };
 
             let prompt = if tmux_active {
