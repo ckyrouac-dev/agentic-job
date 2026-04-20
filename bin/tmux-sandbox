@@ -283,6 +283,7 @@ cmd_create() {
     echo "Creating OpenShell sandbox '$name' (image: $SANDBOX_IMAGE)..."
     echo "Pulling image and starting sandbox..."
     openshell sandbox create --name "$name" --from "$SANDBOX_IMAGE" --policy "$SANDBOX_POLICY" --no-tty -- sleep infinity &
+    echo $! > "$sandbox_dir/pid"
     disown
 
     # Wait for sandbox to become ready (accepts commands, not just exists).
@@ -765,6 +766,22 @@ cmd_delete() {
 
     # Kill tmux session
     tmux kill-session -t "$session" 2>/dev/null || true
+
+    # Kill the backgrounded host process that keeps the sandbox alive
+    local pid_file="$sandbox_dir/pid"
+    if [[ -f "$pid_file" ]]; then
+        local pid
+        pid="$(cat "$pid_file")"
+        if kill -0 "$pid" 2>/dev/null; then
+            kill "$pid" 2>/dev/null || true
+            # Wait briefly for it to exit
+            local i=0
+            while kill -0 "$pid" 2>/dev/null && [[ $i -lt 10 ]]; do
+                sleep 0.5
+                i=$((i + 1))
+            done
+        fi
+    fi
 
     # Delete OpenShell sandbox
     openshell sandbox delete "$name" 2>/dev/null || true
