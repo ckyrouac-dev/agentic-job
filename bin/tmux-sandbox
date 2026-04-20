@@ -396,36 +396,20 @@ cmd_create() {
         "$connect_cmd" Enter
     # Wait briefly for shell to start, then source env and launch claude
     sleep 0.5
+    # Pass initial prompt directly as CLI arg to claude (avoids tmux polling).
+    # CLI --prompt takes priority over SANDBOX_INITIAL_PROMPT env var.
+    local prompt="${initial_prompt:-${SANDBOX_INITIAL_PROMPT:-}}"
+    local claude_cmd="claude --dangerously-skip-permissions"
+    if [[ -n "$prompt" ]]; then
+        local escaped_prompt
+        escaped_prompt=$(printf '%q' "$prompt")
+        claude_cmd="claude --dangerously-skip-permissions $escaped_prompt"
+    fi
     tmux send-keys -t "$session:1.2" \
-        "${shell_init} cd '$primary_dir' && claude --dangerously-skip-permissions" Enter
+        "${shell_init} cd '$primary_dir' && $claude_cmd" Enter
 
     # Focus Claude pane
     tmux select-pane -t "$session:1.2"
-
-    # Send initial prompt to Claude after it finishes starting up.
-    # Claude shows a permissions bypass confirmation on first launch, so a
-    # fixed sleep is unreliable. Instead, poll the pane until Claude's input
-    # prompt ("> ") appears, then send the text.
-    # CLI --prompt takes priority over SANDBOX_INITIAL_PROMPT env var.
-    local prompt="${initial_prompt:-${SANDBOX_INITIAL_PROMPT:-}}"
-    if [[ -n "$prompt" ]]; then
-        (
-            local_session="$session"
-            local_prompt="$prompt"
-            retries=0
-            while [ "$retries" -lt 120 ]; do
-                if tmux capture-pane -t "$local_session:1.2" -p 2>/dev/null | grep -q '> $'; then
-                    sleep 0.5
-                    tmux send-keys -t "$local_session:1.2" -l "$local_prompt"
-                    tmux send-keys -t "$local_session:1.2" Enter
-                    break
-                fi
-                sleep 1
-                retries=$((retries + 1))
-            done
-        ) &
-        disown
-    fi
 
     echo ""
     echo "Sandbox '$name' created."
