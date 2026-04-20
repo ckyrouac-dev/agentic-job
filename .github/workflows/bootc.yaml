@@ -17,9 +17,8 @@ env:
   REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
 
 jobs:
-  rechunk-desktop:
+  build-base:
     runs-on: ubuntu-24.04
-
     steps:
       - name: Free Disk Space (Ubuntu)
         uses: jlumbroso/free-disk-space@v1.3.1
@@ -60,11 +59,38 @@ jobs:
           sudo podman build --layers=false -t "${IMAGE}" .
           sudo podman push "${IMAGE}"
 
-          # Remove build artifacts and intermediate images to free disk
-          sudo podman rmi "${IMAGE}" || true
-          sudo podman system prune -af --volumes
-          sudo rm -rf /mnt/vartmp/*
-          df -h /
+  build-desktop:
+    runs-on: ubuntu-24.04
+    needs: build-base
+    steps:
+      - name: Free Disk Space (Ubuntu)
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: master
+
+      - name: Update podman
+        run: |
+          set -euxo pipefail
+          IDV=$(. /usr/lib/os-release && echo ${ID}-${VERSION_ID})
+          test "${IDV}" = "ubuntu-24.04"
+          echo 'deb http://azure.archive.ubuntu.com/ubuntu plucky universe main' | sudo tee /etc/apt/sources.list.d/plucky.list
+          /bin/time -f '%E %C' sudo apt update
+          /bin/time -f '%E %C' sudo apt install -y --allow-downgrades crun/plucky podman/plucky skopeo/plucky
+
+      - name: Log in to ghcr.io
+        run: |
+          echo "${{ env.REGISTRY_PASSWORD }}" | sudo podman login -u "${{ env.REGISTRY_USER }}" --password-stdin ${{ env.IMAGE_REGISTRY }}
 
       - name: Build desktop
         run: |
@@ -73,11 +99,33 @@ jobs:
           sudo podman build --layers=false -t "${IMAGE}" -f Desktop.containerfile .
           sudo podman push "${IMAGE}"
 
-          # Remove the base image pulled during FROM, keep desktop:latest for rechunk
-          sudo podman rmi ghcr.io/${{ github.repository }}/bootc-base:latest || true
-          sudo podman image prune -f
-          sudo rm -rf /mnt/vartmp/*
-          df -h /
+  rechunk-desktop:
+    runs-on: ubuntu-24.04
+    needs: build-desktop
+    steps:
+      - name: Free Disk Space (Ubuntu)
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Update podman
+        run: |
+          set -euxo pipefail
+          IDV=$(. /usr/lib/os-release && echo ${ID}-${VERSION_ID})
+          test "${IDV}" = "ubuntu-24.04"
+          echo 'deb http://azure.archive.ubuntu.com/ubuntu plucky universe main' | sudo tee /etc/apt/sources.list.d/plucky.list
+          /bin/time -f '%E %C' sudo apt update
+          /bin/time -f '%E %C' sudo apt install -y --allow-downgrades crun/plucky podman/plucky skopeo/plucky
+
+      - name: Log in to ghcr.io
+        run: |
+          echo "${{ env.REGISTRY_PASSWORD }}" | sudo podman login -u "${{ env.REGISTRY_USER }}" --password-stdin ${{ env.IMAGE_REGISTRY }}
 
       - name: Rechunk desktop
         run: |
@@ -93,10 +141,38 @@ jobs:
           # push a second time to preserve layer annotations
           sudo podman push ghcr.io/${{ github.repository }}/bootc-desktop:chunked
 
-          # Aggressive cleanup before thinkpad build
-          sudo podman system prune -af --volumes
-          sudo rm -rf /mnt/vartmp/*
-          df -h /
+  build-thinkpad:
+    runs-on: ubuntu-24.04
+    needs: build-base
+    steps:
+      - name: Free Disk Space (Ubuntu)
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: master
+
+      - name: Update podman
+        run: |
+          set -euxo pipefail
+          IDV=$(. /usr/lib/os-release && echo ${ID}-${VERSION_ID})
+          test "${IDV}" = "ubuntu-24.04"
+          echo 'deb http://azure.archive.ubuntu.com/ubuntu plucky universe main' | sudo tee /etc/apt/sources.list.d/plucky.list
+          /bin/time -f '%E %C' sudo apt update
+          /bin/time -f '%E %C' sudo apt install -y --allow-downgrades crun/plucky podman/plucky skopeo/plucky
+
+      - name: Log in to ghcr.io
+        run: |
+          echo "${{ env.REGISTRY_PASSWORD }}" | sudo podman login -u "${{ env.REGISTRY_USER }}" --password-stdin ${{ env.IMAGE_REGISTRY }}
 
       - name: Build thinkpad
         run: |
@@ -105,11 +181,33 @@ jobs:
           sudo podman build --layers=false -t "${IMAGE}" -f Thinkpad.containerfile .
           sudo podman push "${IMAGE}"
 
-          # Remove the base image pulled during FROM, keep thinkpad:latest for rechunk
-          sudo podman rmi ghcr.io/${{ github.repository }}/bootc-base:latest || true
-          sudo podman image prune -f
-          sudo rm -rf /mnt/vartmp/*
-          df -h /
+  rechunk-thinkpad:
+    runs-on: ubuntu-24.04
+    needs: build-thinkpad
+    steps:
+      - name: Free Disk Space (Ubuntu)
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Update podman
+        run: |
+          set -euxo pipefail
+          IDV=$(. /usr/lib/os-release && echo ${ID}-${VERSION_ID})
+          test "${IDV}" = "ubuntu-24.04"
+          echo 'deb http://azure.archive.ubuntu.com/ubuntu plucky universe main' | sudo tee /etc/apt/sources.list.d/plucky.list
+          /bin/time -f '%E %C' sudo apt update
+          /bin/time -f '%E %C' sudo apt install -y --allow-downgrades crun/plucky podman/plucky skopeo/plucky
+
+      - name: Log in to ghcr.io
+        run: |
+          echo "${{ env.REGISTRY_PASSWORD }}" | sudo podman login -u "${{ env.REGISTRY_USER }}" --password-stdin ${{ env.IMAGE_REGISTRY }}
 
       - name: Rechunk thinkpad
         run: |
