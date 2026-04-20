@@ -1,0 +1,12 @@
+.git
+.github
+.claude
+.vim
+.nvim.lua
+containerfiles
+Claude.containerfile
+CLAUDE.md
+README.md
+LICENSE
+*.md
+toolbox

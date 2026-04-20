@@ -57,17 +57,27 @@ jobs:
         run: |
           set -euxo pipefail
           IMAGE=ghcr.io/${{ github.repository }}/bootc-base:latest
-          sudo podman build -t "${IMAGE}" .
+          sudo podman build --layers=false -t "${IMAGE}" .
           sudo podman push "${IMAGE}"
+
+          # Remove build artifacts and intermediate images to free disk
+          sudo podman rmi "${IMAGE}" || true
+          sudo podman system prune -af --volumes
           sudo rm -rf /mnt/vartmp/*
+          df -h /
 
       - name: Build desktop
         run: |
           set -euxo pipefail
           IMAGE=ghcr.io/${{ github.repository }}/bootc-desktop:latest
-          sudo podman build -t "${IMAGE}" -f Desktop.containerfile .
+          sudo podman build --layers=false -t "${IMAGE}" -f Desktop.containerfile .
           sudo podman push "${IMAGE}"
+
+          # Remove the base image pulled during FROM, keep desktop:latest for rechunk
+          sudo podman rmi ghcr.io/${{ github.repository }}/bootc-base:latest || true
+          sudo podman image prune -f
           sudo rm -rf /mnt/vartmp/*
+          df -h /
 
       - name: Rechunk desktop
         run: |
@@ -83,20 +93,23 @@ jobs:
           # push a second time to preserve layer annotations
           sudo podman push ghcr.io/${{ github.repository }}/bootc-desktop:chunked
 
-          # cleanup
-          sudo podman rmi ghcr.io/${{ github.repository }}/bootc-desktop:latest || true
-          sudo podman rmi ghcr.io/${{ github.repository }}/bootc-desktop:chunked || true
-          sudo podman image prune -f
-          sudo rm -rf /var/lib/containers/storage/overlay-layers/tmp/*
+          # Aggressive cleanup before thinkpad build
+          sudo podman system prune -af --volumes
           sudo rm -rf /mnt/vartmp/*
+          df -h /
 
       - name: Build thinkpad
         run: |
           set -euxo pipefail
           IMAGE=ghcr.io/${{ github.repository }}/bootc-thinkpad:latest
-          sudo podman build -t "${IMAGE}" -f Thinkpad.containerfile .
+          sudo podman build --layers=false -t "${IMAGE}" -f Thinkpad.containerfile .
           sudo podman push "${IMAGE}"
+
+          # Remove the base image pulled during FROM, keep thinkpad:latest for rechunk
+          sudo podman rmi ghcr.io/${{ github.repository }}/bootc-base:latest || true
+          sudo podman image prune -f
           sudo rm -rf /mnt/vartmp/*
+          df -h /
 
       - name: Rechunk thinkpad
         run: |
