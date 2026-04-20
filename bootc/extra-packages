@@ -5,6 +5,7 @@ beaker-client
 beaker-redhat
 bison
 cargo
+conserver-client
 containerd.io
 cups
 deja-dup
@@ -78,6 +79,7 @@ powerline
 printer-driver-brlaser
 python3-libselinux
 python3-neovim
+rhc
 ripgrep
 rofi-wayland
 rust
@@ -96,6 +98,7 @@ tmt+all
 tmux
 trash-cli
 util-linux-user
+v4l2-ctl
 vips
 vips-devel
 virt-install
