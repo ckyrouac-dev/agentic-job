@@ -2,7 +2,6 @@ alacritty
 automake
 bash-completion
 beaker-client
-beaker-redhat
 bison
 cargo
 conserver-client
