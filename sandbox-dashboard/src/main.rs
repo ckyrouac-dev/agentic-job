@@ -77,7 +77,8 @@ async fn claude_status(session_name: &str) -> (String, String) {
 }
 
 /// Fallback: detect Claude state directly from tmux pane content when
-/// claude-session-status returns empty or fails.
+/// claude-session-status returns empty or fails. Mirrors the detection
+/// logic in bin/claude-session-status detect_state_from_terminal().
 async fn pane_status(session_name: &str) -> (String, String) {
     let pane = format!("{}:1.2", session_name);
     let output = Command::new("tmux")
@@ -94,34 +95,59 @@ async fn pane_status(session_name: &str) -> (String, String) {
 
     let content = String::from_utf8_lossy(&o.stdout);
     let lines: Vec<&str> = content.lines().collect();
-    let tail: Vec<&str> = lines.iter().rev().take(20).cloned().collect();
 
-    // Check for input/permission prompts (highest priority)
-    for line in &tail {
-        if line.contains("Allow?")
-            || line.contains("(Y/n)")
-            || line.contains("[Y/n]")
-            || line.contains("Esc to cancel")
-            || line.contains("Press Enter")
-        {
-            return ("Waiting for Input".into(), "status-input".into());
-        }
+    // Last 20 lines for action/execution detection
+    let tail_20: String = lines.iter().rev().take(20).cloned().collect::<Vec<_>>().join("\n");
+
+    // Last 5 lines for status indicator detection
+    let tail_5: String = lines.iter().rev().take(5).cloned().collect::<Vec<_>>().join("\n");
+
+    // 1. Permission/action prompts (highest priority)
+    //    Matches: Allow?, Esc to cancel, Esc to interrupt (capital E),
+    //    (Y/n), [Y/n], Press Enter, numbered choices, Select:
+    if tail_20.contains("Allow?")
+        || tail_20.contains("Esc to cancel")
+        || tail_20.contains("Esc to interrupt")
+        || tail_20.contains("(Y/n)")
+        || tail_20.contains("[Y/n]")
+        || tail_20.contains("Press Enter")
+    {
+        return ("Waiting for Input".into(), "status-input".into());
     }
 
-    // Check for thinking/working indicators (last 5 lines)
-    let status_tail: Vec<&str> = lines.iter().rev().take(5).cloned().collect();
-    for line in &status_tail {
-        if line.contains("(esc to interrupt)")
-            || line.contains('\u{2801}') // braille spinner chars
-            || line.contains('\u{2819}')
-            || line.contains('\u{2839}')
-            || line.contains('\u{2838}')
+    // 2. Thinking/processing indicators (last 5 lines only)
+    //    (esc to interrupt) with parens = thinking hint text
+    //    * or ✢ followed by … = thinking status line
+    //    Braille spinner characters: ⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏
+    if tail_5.contains("(esc to interrupt)")
+        || tail_5.contains("⠋")
+        || tail_5.contains("⠙")
+        || tail_5.contains("⠹")
+        || tail_5.contains("⠸")
+        || tail_5.contains("⠼")
+        || tail_5.contains("⠴")
+        || tail_5.contains("⠦")
+        || tail_5.contains("⠧")
+        || tail_5.contains("⠇")
+        || tail_5.contains("⠏")
+    {
+        return ("Thinking".into(), "status-thinking".into());
+    }
+    for line in lines.iter().rev().take(5) {
+        let t = line.trim();
+        if (t.starts_with('*') || t.starts_with('✢') || t.starts_with("✻"))
+            && t.contains('…')
         {
             return ("Thinking".into(), "status-thinking".into());
         }
     }
 
-    // Check for idle prompt (> at start of line)
+    // 3. Tool execution indicators
+    if tail_20.contains("Running") || tail_20.contains("Executing") || tail_20.contains('█') {
+        return ("Thinking".into(), "status-thinking".into());
+    }
+
+    // 4. Idle prompt — ">" at start of line means Claude is waiting for input
     for line in lines.iter().rev().take(10) {
         if line.starts_with('>') {
             return ("Done".into(), "status-done".into());
