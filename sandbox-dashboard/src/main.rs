@@ -3,9 +3,10 @@ use axum::{
     http::StatusCode,
     response::IntoResponse,
     routing::{get, post},
-    Router,
+    Json, Router,
 };
 use askama::Template;
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -29,12 +30,21 @@ struct SandboxSession {
 #[template(path = "index.html")]
 struct IndexTemplate {
     sessions: Vec<SandboxSession>,
+    projects: Vec<String>,
 }
 
 #[derive(Template)]
 #[template(path = "session_list.html")]
 struct SessionListTemplate {
     sessions: Vec<SandboxSession>,
+}
+
+#[derive(Deserialize)]
+struct CreateRequest {
+    name: String,
+    projects: Vec<String>,
+    #[serde(default)]
+    prompt: String,
 }
 
 // --- Session Discovery ---
@@ -468,11 +478,34 @@ async fn discover_sessions() -> Vec<SandboxSession> {
     sessions
 }
 
+// --- Project Discovery ---
+
+async fn list_projects() -> Vec<String> {
+    let projects_dir =
+        PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/root".into())).join("projects");
+
+    let Ok(mut entries) = tokio::fs::read_dir(&projects_dir).await else {
+        return Vec::new();
+    };
+
+    let mut projects = Vec::new();
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        if path.is_dir() && path.join(".git").exists() {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                projects.push(name.to_string());
+            }
+        }
+    }
+    projects.sort();
+    projects
+}
+
 // --- Handlers ---
 
 async fn index_handler() -> impl IntoResponse {
-    let sessions = discover_sessions().await;
-    IndexTemplate { sessions }
+    let (sessions, projects) = tokio::join!(discover_sessions(), list_projects());
+    IndexTemplate { sessions, projects }
 }
 
 async fn sessions_handler() -> impl IntoResponse {
@@ -501,6 +534,61 @@ async fn delete_handler(Path(name): Path<String>) -> impl IntoResponse {
             (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed: {}", e)).into_response()
         }
     }
+}
+
+async fn create_handler(Json(req): Json<CreateRequest>) -> impl IntoResponse {
+    if req.name.is_empty() || req.name.contains('/') || req.name.contains(' ') {
+        return (StatusCode::BAD_REQUEST, "Invalid sandbox name").into_response();
+    }
+    if req.projects.is_empty() {
+        return (StatusCode::BAD_REQUEST, "At least one project is required").into_response();
+    }
+
+    let name = req.name.clone();
+    let projects = req.projects.clone();
+    let prompt = req.prompt.clone();
+
+    // Spawn creation in background — it can take minutes
+    tokio::spawn(async move {
+        let mut args = vec![
+            "--name".to_string(),
+            name.clone(),
+        ];
+        if !prompt.is_empty() {
+            args.push("--prompt".to_string());
+            args.push(prompt);
+        }
+        args.push("--".to_string());
+        args.extend(projects);
+
+        let result = Command::new("tmux-sandbox-create")
+            .args(&args)
+            .output()
+            .await;
+
+        match result {
+            Ok(o) if o.status.success() => {
+                eprintln!("Sandbox '{}' created successfully", name);
+            }
+            Ok(o) => {
+                eprintln!(
+                    "Sandbox '{}' creation failed: {}",
+                    name,
+                    String::from_utf8_lossy(&o.stderr)
+                );
+            }
+            Err(e) => {
+                eprintln!("Sandbox '{}' creation error: {}", name, e);
+            }
+        }
+    });
+
+    (
+        StatusCode::ACCEPTED,
+        [("HX-Trigger", "sandboxCreating")],
+        format!("Creating sandbox '{}'...", req.name),
+    )
+        .into_response()
 }
 
 async fn switch_handler(Path(name): Path<String>) -> impl IntoResponse {
@@ -533,7 +621,8 @@ async fn main() {
         .route("/", get(index_handler))
         .route("/sessions", get(sessions_handler))
         .route("/switch/:name", post(switch_handler))
-        .route("/delete/:name", axum::routing::delete(delete_handler));
+        .route("/delete/:name", axum::routing::delete(delete_handler))
+        .route("/create", post(create_handler));
 
     println!("Sandbox Dashboard: http://{}", addr);
 

@@ -1,0 +1,227 @@
+#!/usr/bin/env bash
+#
+# tmux-sandbox-create — Non-interactive sandbox creation for the web dashboard.
+#
+# Mirrors the creation logic in tmux-sandbox but accepts all inputs as
+# arguments instead of interactive fzf/read prompts.
+#
+# Usage:
+#   tmux-sandbox-create --name NAME [--prompt TEXT] -- PROJECT [PROJECT...]
+#
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+PROJECTS_DIR="$HOME/projects"
+SANDBOXES_DIR="$HOME/sandboxes"
+SANDBOX_MOUNT="/sandbox"
+SANDBOX_ENV_FILE="$SANDBOX_MOUNT/.sandbox-env"
+SANDBOX_CREDENTIALS_DIR="$SANDBOX_MOUNT/.credentials"
+SANDBOX_POLICY="$REPO_DIR/dotconfig/openshell/sandbox-policy.yaml"
+SANDBOX_IMAGE="quay.io/ckyrouac/sandbox:latest"
+
+die() { echo "Error: $*" >&2; exit 1; }
+
+# ─── Parse arguments ───────────────────────────────────────────────────────
+
+NAME=""
+PROMPT=""
+PROJECTS=()
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --name)  NAME="$2";   shift 2 ;;
+        --prompt) PROMPT="$2"; shift 2 ;;
+        --)      shift; PROJECTS+=("$@"); break ;;
+        *)       PROJECTS+=("$1"); shift ;;
+    esac
+done
+
+[[ -n "$NAME" ]]              || die "--name is required"
+[[ ! "$NAME" =~ [[:space:]/] ]] || die "name must not contain spaces or slashes"
+[[ ${#PROJECTS[@]} -gt 0 ]]   || die "at least one project is required"
+[[ ! -d "$SANDBOXES_DIR/$NAME" ]] || die "sandbox '$NAME' already exists"
+
+PRIMARY_PROJECT="${PROJECTS[0]}"
+
+# ─── SSH helpers ───────────────────────────────────────────────────────────
+
+sandbox_ssh() {
+    ssh -o StrictHostKeyChecking=no \
+        -o UserKnownHostsFile=/dev/null \
+        -o GlobalKnownHostsFile=/dev/null \
+        -o LogLevel=ERROR \
+        -o ConnectTimeout=10 \
+        -o ServerAliveInterval=30 \
+        -o ServerAliveCountMax=3 \
+        -o "ProxyCommand=openshell ssh-proxy --gateway-name openshell --name $NAME" \
+        "sandbox@openshell-$NAME" "$@"
+}
+
+sandbox_ssh_cmd() {
+    echo "ssh -t" \
+        "-o StrictHostKeyChecking=no" \
+        "-o UserKnownHostsFile=/dev/null" \
+        "-o GlobalKnownHostsFile=/dev/null" \
+        "-o LogLevel=ERROR" \
+        "-o ConnectTimeout=10" \
+        "-o ServerAliveInterval=30" \
+        "-o ServerAliveCountMax=3" \
+        "-o 'ProxyCommand=openshell ssh-proxy --gateway-name openshell --name $NAME'" \
+        "sandbox@openshell-$NAME"
+}
+
+# ─── Credential & config upload ────────────────────────────────────────────
+
+upload_credentials() {
+    local localrc="$HOME/.local.rc"
+    if [[ -f "$localrc" ]]; then
+        # shellcheck disable=SC1090
+        source "$localrc"
+    fi
+
+    local tmpdir
+    tmpdir=$(mktemp -d)
+
+    local env_file="$tmpdir/.sandbox-env"
+    echo 'export PATH="$HOME/.local/bin:$PATH"' > "$env_file"
+
+    if [[ -n "${GOOGLE_APPLICATION_CREDENTIALS:-}" && -f "$GOOGLE_APPLICATION_CREDENTIALS" ]]; then
+        local creds_staging="$tmpdir/adc.json"
+        cp "$GOOGLE_APPLICATION_CREDENTIALS" "$creds_staging"
+        openshell sandbox upload "$NAME" "$creds_staging" "$SANDBOX_CREDENTIALS_DIR" 2>/dev/null || true
+        echo "export GOOGLE_APPLICATION_CREDENTIALS='$SANDBOX_CREDENTIALS_DIR/adc.json'" >> "$env_file"
+    fi
+
+    for var in ANTHROPIC_API_KEY CLAUDE_CODE_USE_VERTEX CLOUD_ML_REGION \
+               ANTHROPIC_VERTEX_PROJECT_ID ANTHROPIC_MODEL \
+               GOOGLE_CLOUD_PROJECT VERTEX_LOCATION; do
+        if [[ -n "${!var:-}" ]]; then
+            echo "export $var='${!var}'" >> "$env_file"
+        fi
+    done
+
+    openshell sandbox upload "$NAME" "$env_file" "$SANDBOX_MOUNT" 2>/dev/null || true
+
+    sandbox_ssh \
+        "grep -q 'sandbox-env' ~/.bashrc 2>/dev/null || echo 'test -f $SANDBOX_ENV_FILE && . $SANDBOX_ENV_FILE' >> ~/.bashrc" \
+        2>/dev/null || true
+
+    rm -rf "$tmpdir"
+}
+
+upload_claude_config() {
+    local tmpdir
+    tmpdir=$(mktemp -d)
+
+    if [[ -f "$HOME/.claude.json" ]]; then
+        cp "$HOME/.claude.json" "$tmpdir/.claude.json"
+        openshell sandbox upload "$NAME" "$tmpdir/.claude.json" "$SANDBOX_MOUNT" 2>/dev/null || true
+    fi
+
+    local claude_dir="$HOME/.claude"
+    if [[ -d "$claude_dir" ]]; then
+        mkdir -p "$tmpdir/.claude"
+        for f in settings.json .credentials.json CLAUDE.md; do
+            if [[ -f "$claude_dir/$f" ]]; then
+                cp "$claude_dir/$f" "$tmpdir/.claude/$f"
+            fi
+        done
+        openshell sandbox upload "$NAME" "$tmpdir/.claude" "$SANDBOX_MOUNT" 2>/dev/null || true
+    fi
+
+    rm -rf "$tmpdir"
+}
+
+# ─── Create sandbox ───────────────────────────────────────────────────────
+
+# Metadata
+mkdir -p "$SANDBOXES_DIR/$NAME"
+echo "openshell" > "$SANDBOXES_DIR/$NAME/type"
+printf '%s\n' "${PROJECTS[@]}" > "$SANDBOXES_DIR/$NAME/projects"
+
+# Create OpenShell sandbox
+echo "Creating OpenShell sandbox '$NAME'..."
+openshell sandbox create --name "$NAME" --from "$SANDBOX_IMAGE" --policy "$SANDBOX_POLICY" --no-tty -- sleep infinity &
+echo $! > "$SANDBOXES_DIR/$NAME/pid"
+disown
+
+# Wait for sandbox to become ready
+echo "Waiting for sandbox to become ready..."
+retries=0
+max_retries="${OPENSHELL_CREATE_TIMEOUT:-300}"
+while ! sandbox_ssh true >/dev/null 2>&1; do
+    retries=$((retries + 1))
+    if [[ "$retries" -gt "$max_retries" ]]; then
+        rm -rf "$SANDBOXES_DIR/$NAME"
+        die "timed out waiting for sandbox '$NAME' to start"
+    fi
+    sleep 1
+done
+
+# Upload projects
+for project in "${PROJECTS[@]}"; do
+    project_root="$PROJECTS_DIR/$project"
+    echo "Uploading $project..."
+    openshell sandbox upload "$NAME" "$project_root" "$SANDBOX_MOUNT/$project" || continue
+
+    if [[ -d "$project_root/.git" ]]; then
+        openshell sandbox upload --no-git-ignore "$NAME" "$project_root/.git" "$SANDBOX_MOUNT/$project/.git"
+    fi
+    if [[ -d "$project_root/.claude" ]]; then
+        openshell sandbox upload "$NAME" "$project_root/.claude" "$SANDBOX_MOUNT/$project/.claude"
+    fi
+    if [[ -f "$project_root/CLAUDE.md" ]]; then
+        openshell sandbox upload "$NAME" "$project_root/CLAUDE.md" "$SANDBOX_MOUNT/$project/CLAUDE.md"
+    fi
+done
+
+# Upload credentials and config
+upload_credentials
+upload_claude_config
+
+# ─── Create tmux session ──────────────────────────────────────────────────
+
+session="sandbox/$NAME"
+primary_dir="$SANDBOX_MOUNT/$PRIMARY_PROJECT"
+connect_cmd="$(sandbox_ssh_cmd)"
+shell_init="test -f '$SANDBOX_ENV_FILE' && . '$SANDBOX_ENV_FILE';"
+
+tmux new-session -ds "$session" -c "$HOME"
+tmux rename-window -t "$session:1" sandbox
+
+# Pane 1 (top): shell
+tmux send-keys -t "$session:1.1" "$connect_cmd" Enter
+
+# Bottom 50% split
+tmux split-window -v -l 50% -t "$session:1"
+
+# Pane 3 (bottom-right): shell
+tmux split-window -h -l 50% -t "$session:1.2"
+tmux send-keys -t "$session:1.3" "$connect_cmd" Enter
+
+# Pane 2 (bottom-left): claude
+tmux send-keys -t "$session:1.2" "$connect_cmd" Enter
+sleep 0.5
+tmux send-keys -t "$session:1.2" \
+    "${shell_init} cd '$primary_dir' && claude --dangerously-skip-permissions" Enter
+
+# Focus Claude pane
+tmux select-pane -t "$session:1.2"
+
+# Send initial prompt if provided
+if [[ -n "$PROMPT" ]]; then
+    # Wait for Claude to be ready (> prompt visible)
+    echo "Waiting for Claude to initialize..."
+    for _ in $(seq 1 60); do
+        if tmux capture-pane -t "$session:1.2" -p 2>/dev/null | grep -q '^>'; then
+            break
+        fi
+        sleep 1
+    done
+    tmux send-keys -t "$session:1.2" -l "$PROMPT"
+    tmux send-keys -t "$session:1.2" Enter
+fi
+
+echo "Sandbox '$NAME' created."
