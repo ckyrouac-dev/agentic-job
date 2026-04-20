@@ -548,20 +548,18 @@ async fn create_handler(Json(req): Json<CreateRequest>) -> impl IntoResponse {
     let projects = req.projects.clone();
     let prompt = req.prompt.clone();
 
-    // Spawn creation in background — it can take minutes
+    // Spawn creation in background — it can take minutes.
+    // Calls tmux-sandbox directly with non-interactive arguments.
     tokio::spawn(async move {
-        let mut args = vec![
-            "--name".to_string(),
-            name.clone(),
-        ];
+        let mut args = vec![name.clone()];
         if !prompt.is_empty() {
-            args.push("--prompt".to_string());
+            args.push("--prompt".into());
             args.push(prompt);
         }
-        args.push("--".to_string());
+        args.push("--".into());
         args.extend(projects);
 
-        let result = Command::new("tmux-sandbox-create")
+        let result = Command::new("tmux-sandbox")
             .args(&args)
             .output()
             .await;

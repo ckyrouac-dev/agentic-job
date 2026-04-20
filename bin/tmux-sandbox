@@ -189,7 +189,18 @@ upload_claude_config() {
 # ─── cmd_create ─────────────────────────────────────────────────────────────
 
 cmd_create() {
-    local name="${1:-}"
+    local name=""
+    local initial_prompt=""
+    local -a cli_projects=()
+
+    # Parse arguments: [name] [--prompt TEXT] [-- PROJECT ...]
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --prompt) initial_prompt="$2"; shift 2 ;;
+            --)       shift; cli_projects=("$@"); break ;;
+            *)        [[ -z "$name" ]] && name="$1"; shift ;;
+        esac
+    done
 
     # Auto-detect sandbox name from PWD
     local default_name=""
@@ -217,42 +228,49 @@ cmd_create() {
         return
     fi
 
-    # Enumerate git projects in ~/projects
-    local git_projects=()
-    for dir in "$PROJECTS_DIR"/*/; do
-        [[ -d "$dir" ]] || continue
-        if git -C "$dir" rev-parse --git-dir >/dev/null 2>&1; then
-            git_projects+=("$(basename "$dir")")
-        fi
-    done
-    if [[ ${#git_projects[@]} -eq 0 ]]; then
-        die "no git projects found in $PROJECTS_DIR"
-    fi
+    local selected
 
-    # Sort current project to top and pre-select it
-    local current_project=""
-    if [[ "$PWD" =~ $PROJECTS_DIR/([^/]+) ]]; then
-        current_project="${BASH_REMATCH[1]}"
-    fi
-
-    local fzf_args=(--multi --reverse --header="Select projects (TAB to toggle, ENTER to confirm)")
-    if [[ -n "$current_project" ]]; then
-        local sorted=("$current_project")
-        for p in "${git_projects[@]}"; do
-            if [[ "$p" != "$current_project" ]]; then
-                sorted+=("$p")
+    if [[ ${#cli_projects[@]} -gt 0 ]]; then
+        # Non-interactive: use projects passed via arguments
+        selected=$(printf '%s\n' "${cli_projects[@]}")
+    else
+        # Interactive: fzf selection
+        # Enumerate git projects in ~/projects
+        local git_projects=()
+        for dir in "$PROJECTS_DIR"/*/; do
+            [[ -d "$dir" ]] || continue
+            if git -C "$dir" rev-parse --git-dir >/dev/null 2>&1; then
+                git_projects+=("$(basename "$dir")")
             fi
         done
-        git_projects=("${sorted[@]}")
-        fzf_args+=(--bind 'start:toggle')
-    fi
+        if [[ ${#git_projects[@]} -eq 0 ]]; then
+            die "no git projects found in $PROJECTS_DIR"
+        fi
 
-    local selected
-    selected=$(printf '%s\n' "${git_projects[@]}" | fzf "${fzf_args[@]}") || true
+        # Sort current project to top and pre-select it
+        local current_project=""
+        if [[ "$PWD" =~ $PROJECTS_DIR/([^/]+) ]]; then
+            current_project="${BASH_REMATCH[1]}"
+        fi
 
-    # Ensure current project is always included
-    if [[ -n "$current_project" ]] && ! grep -qxF "$current_project" <<< "$selected"; then
-        selected="$current_project"${selected:+$'\n'"$selected"}
+        local fzf_args=(--multi --reverse --header="Select projects (TAB to toggle, ENTER to confirm)")
+        if [[ -n "$current_project" ]]; then
+            local sorted=("$current_project")
+            for p in "${git_projects[@]}"; do
+                if [[ "$p" != "$current_project" ]]; then
+                    sorted+=("$p")
+                fi
+            done
+            git_projects=("${sorted[@]}")
+            fzf_args+=(--bind 'start:toggle')
+        fi
+
+        selected=$(printf '%s\n' "${git_projects[@]}" | fzf "${fzf_args[@]}") || true
+
+        # Ensure current project is always included
+        if [[ -n "$current_project" ]] && ! grep -qxF "$current_project" <<< "$selected"; then
+            selected="$current_project"${selected:+$'\n'"$selected"}
+        fi
     fi
 
     if [[ -z "$selected" ]]; then
@@ -374,16 +392,31 @@ cmd_create() {
     # Focus Claude pane
     tmux select-pane -t "$session:1.2"
 
+    # Send initial prompt if provided (wait for Claude's > prompt first)
+    if [[ -n "$initial_prompt" ]]; then
+        echo "Waiting for Claude to initialize..."
+        for _ in $(seq 1 60); do
+            if tmux capture-pane -t "$session:1.2" -p 2>/dev/null | grep -q '^>'; then
+                break
+            fi
+            sleep 1
+        done
+        tmux send-keys -t "$session:1.2" -l "$initial_prompt"
+        tmux send-keys -t "$session:1.2" Enter
+    fi
+
     echo ""
     echo "Sandbox '$name' created."
     echo "  Type:     openshell"
     echo "  Session:  $session"
 
-    # Attach or switch to the tmux session
-    if [[ -n "${TMUX:-}" ]]; then
-        tmux switch-client -t "$session"
-    else
-        tmux attach-session -t "$session"
+    # Attach or switch to the tmux session (skip when running non-interactively)
+    if [[ ${#cli_projects[@]} -eq 0 ]]; then
+        if [[ -n "${TMUX:-}" ]]; then
+            tmux switch-client -t "$session"
+        else
+            tmux attach-session -t "$session"
+        fi
     fi
 }
 
