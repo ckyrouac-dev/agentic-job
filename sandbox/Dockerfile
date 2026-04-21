@@ -4,7 +4,8 @@ FROM quay.io/fedora/fedora:43
 COPY sandbox/packages /run/packages
 
 # Core system dependencies required by OpenShell runtime
-RUN dnf -y install \
+RUN dnf config-manager addrepo --from-repofile=https://acli.atlassian.com/linux/rpm/acli.repo \
+    && dnf -y install \
         ca-certificates \
         curl \
         iproute \
