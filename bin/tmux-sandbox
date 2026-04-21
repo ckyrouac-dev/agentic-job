@@ -52,8 +52,8 @@ validate_name() {
     if [[ -z "$name" ]]; then
         die "sandbox name must be non-empty"
     fi
-    if [[ "$name" =~ [[:space:]/] ]]; then
-        die "sandbox name must not contain spaces or slashes"
+    if ! [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9-]*$ ]]; then
+        die "sandbox name must start with a letter/digit and contain only letters, digits, or hyphens"
     fi
 }
 

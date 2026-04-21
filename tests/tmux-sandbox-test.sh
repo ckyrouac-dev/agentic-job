@@ -549,13 +549,27 @@ test_validate_name_empty() {
 test_validate_name_with_space() {
     local output
     output=$(run_cmd delete "bad name" 2>&1) || true
-    assert_contains "$output" "sandbox name must not contain spaces or slashes"
+    assert_contains "$output" "sandbox name must start with a letter/digit and contain only letters, digits, or hyphens"
 }
 
 test_validate_name_with_slash() {
     local output
     output=$(run_cmd delete "bad/name" 2>&1) || true
-    assert_contains "$output" "sandbox name must not contain spaces or slashes"
+    assert_contains "$output" "sandbox name must start with a letter/digit and contain only letters, digits, or hyphens"
+}
+
+test_validate_name_with_leading_hyphen() {
+    local output exit_code
+    output=$(run_cmd delete "-badname" 2>&1) && exit_code=$? || exit_code=$?
+    assert_contains "$output" "sandbox name must start with a letter/digit" "leading hyphen rejected" &&
+    assert_exit_code 1 $exit_code "exit code"
+}
+
+test_validate_name_with_special_chars() {
+    local output exit_code
+    output=$(run_cmd delete "bad@name!" 2>&1) && exit_code=$? || exit_code=$?
+    assert_contains "$output" "sandbox name must start with a letter/digit" "special chars rejected" &&
+    assert_exit_code 1 $exit_code "exit code"
 }
 
 # ─── Tests: List ─────────────────────────────────────────────────────────────
@@ -1494,20 +1508,30 @@ test_name_with_hyphens() {
     assert_contains "$output" "Sandbox 'my-hyphenated-name' created."
 }
 
-test_name_with_underscores() {
+test_name_with_underscores_rejected() {
     create_git_project "myproject"
 
-    local output
-    output=$(run_cmd "my_underscored_name")
-    assert_contains "$output" "Sandbox 'my_underscored_name' created."
+    local output exit_code
+    output=$(run_cmd "my_underscored_name" 2>&1) && exit_code=$? || exit_code=$?
+    assert_contains "$output" "sandbox name must start with a letter/digit" "underscores rejected" &&
+    assert_exit_code 1 $exit_code "exit code"
 }
 
-test_name_with_dots() {
+test_name_with_dots_rejected() {
+    create_git_project "myproject"
+
+    local output exit_code
+    output=$(run_cmd "v1.2.3" 2>&1) && exit_code=$? || exit_code=$?
+    assert_contains "$output" "sandbox name must start with a letter/digit" "dots rejected" &&
+    assert_exit_code 1 $exit_code "exit code"
+}
+
+test_name_with_only_digits() {
     create_git_project "myproject"
 
     local output
-    output=$(run_cmd "v1.2.3")
-    assert_contains "$output" "Sandbox 'v1.2.3' created."
+    output=$(run_cmd "12345")
+    assert_contains "$output" "Sandbox '12345' created." "numeric names allowed"
 }
 
 # ─── Main ────────────────────────────────────────────────────────────────────
@@ -1530,6 +1554,8 @@ main() {
     run_test "validate: empty name rejected" test_validate_name_empty
     run_test "validate: name with space rejected" test_validate_name_with_space
     run_test "validate: name with slash rejected" test_validate_name_with_slash
+    run_test "validate: name with leading hyphen rejected" test_validate_name_with_leading_hyphen
+    run_test "validate: name with special chars rejected" test_validate_name_with_special_chars
 
     echo ""
     echo "--- List ---"
@@ -1654,8 +1680,9 @@ main() {
     echo ""
     echo "--- Edge Cases ---"
     run_test "edge: name with hyphens" test_name_with_hyphens
-    run_test "edge: name with underscores" test_name_with_underscores
-    run_test "edge: name with dots" test_name_with_dots
+    run_test "edge: name with underscores rejected" test_name_with_underscores_rejected
+    run_test "edge: name with dots rejected" test_name_with_dots_rejected
+    run_test "edge: name with only digits" test_name_with_only_digits
 
     echo ""
     echo "========================================"

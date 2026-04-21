@@ -29,23 +29,27 @@ if [[ "$PWD" =~ $PROJECTS_DIR/([^/]+) ]]; then
     default_name="${BASH_REMATCH[1]}"
 fi
 
-echo -ne "  ${CYAN}Name${RESET}"
-if [[ -n "$default_name" ]]; then
-    echo -ne " ${DIM}($default_name)${RESET}"
-fi
-echo -ne ": "
-read -r name
-name="${name:-$default_name}"
+while true; do
+    echo -ne "  ${CYAN}Name${RESET}"
+    if [[ -n "$default_name" ]]; then
+        echo -ne " ${DIM}($default_name)${RESET}"
+    fi
+    echo -ne ": "
+    read -r name
+    name="${name:-$default_name}"
 
-if [[ -z "$name" ]]; then
-    exit 0
-fi
+    if [[ -z "$name" ]]; then
+        exit 0
+    fi
 
-if [[ "$name" =~ [[:space:]/] ]]; then
-    echo -e "\n  ${BOLD}Error:${RESET} name must not contain spaces or slashes"
-    sleep 2
-    exit 1
-fi
+    if ! [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9-]*$ ]]; then
+        echo -e "  ${BOLD}Error:${RESET} name must start with a letter/digit and contain only letters, digits, or hyphens"
+        echo ""
+        continue
+    fi
+
+    break
+done
 
 # Resume if sandbox already exists
 if [[ -d "$HOME/sandboxes/$name" ]]; then
@@ -115,7 +119,11 @@ tmpscript=$(mktemp /tmp/tmux-sandbox-popup.XXXXXX)
     if [[ -n "$prompt" ]]; then
         echo "export SANDBOX_INITIAL_PROMPT=$(printf '%q' "$prompt")"
     fi
-    echo "$(printf '%q' "$SCRIPT_DIR/tmux-sandbox") $(printf '%q' "$name")"
+    echo "if ! $(printf '%q' "$SCRIPT_DIR/tmux-sandbox") $(printf '%q' "$name"); then"
+    echo '  echo ""'
+    echo '  echo "Sandbox creation failed. Press any key to close this window."'
+    echo '  read -r -n 1'
+    echo 'fi'
     echo "rm -f $(printf '%q' "$tmpscript")"
 } > "$tmpscript"
 chmod +x "$tmpscript"
