@@ -1,3 +1,4 @@
+acli
 bash-completion
 cargo
 cargo-rpm-macros
@@ -7,10 +8,10 @@ fzf
 gcc
 gcc-c++
 gh
-golang
 git-core-doc
 git-lfs
 gitui
+golang
 htop
 just
 lazygit
