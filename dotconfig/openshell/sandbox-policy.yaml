@@ -89,3 +89,14 @@ network_policies:
               path: /**/git-upload-pack
     binaries:
       - path: /usr/bin/git
+  service_gator:
+    name: service-gator
+    endpoints:
+      - host: host.openshell.internal
+        port: 8081
+        protocol: rest
+        enforcement: enforce
+        access: full
+    binaries:
+      - path: /usr/local/bin/claude
+      - path: /usr/bin/node

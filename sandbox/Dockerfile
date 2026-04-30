@@ -39,6 +39,9 @@ RUN curl -fsSL https://claude.ai/install.sh | bash && \
 # Configure git for sandbox user
 COPY --chown=sandbox:sandbox sandbox/gitconfig /sandbox/.gitconfig
 
+# MCP server configuration for Claude Code (service-gator on host)
+COPY --chown=sandbox:sandbox sandbox/mcp.json /sandbox/.mcp.json
+
 # Install Neovim configuration and pre-install plugins
 COPY --chown=sandbox:sandbox nvim /sandbox/.config/nvim
 RUN mkdir -p /sandbox/.local/share/nvim /sandbox/.local/state/nvim /sandbox/.cache/nvim && \
