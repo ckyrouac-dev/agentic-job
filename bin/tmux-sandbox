@@ -92,6 +92,33 @@ sandbox_ssh() {
         "sandbox@openshell-$name" "$@"
 }
 
+# Ensure OpenShell provider credentials exist for secrets that should flow
+# through the sandbox proxy rather than being exposed as raw env vars.
+#
+# Currently manages:
+#   - atlassian: ATLASSIAN_MCP_TOKEN (JIRA/Confluence MCP access)
+ensure_providers() {
+    # Source local.rc for credential environment variables
+    local localrc="$HOME/.local.rc"
+    if [[ -f "$localrc" ]]; then
+        # shellcheck disable=SC1090
+        source "$localrc"
+    fi
+
+    # Atlassian MCP token — register as provider so the proxy resolves it
+    if [[ -n "${ATLASSIAN_MCP_TOKEN:-}" ]]; then
+        if openshell provider get atlassian >/dev/null 2>&1; then
+            openshell provider update atlassian \
+                --credential ATLASSIAN_MCP_TOKEN="${ATLASSIAN_MCP_TOKEN}" 2>/dev/null || true
+        else
+            openshell provider create \
+                --name atlassian \
+                --type generic \
+                --credential ATLASSIAN_MCP_TOKEN="${ATLASSIAN_MCP_TOKEN}" 2>/dev/null || true
+        fi
+    fi
+}
+
 # Upload API credentials and env vars into the sandbox.
 #
 # openshell sandbox upload places the source *inside* the destination as a
@@ -127,11 +154,13 @@ upload_credentials() {
         echo "export GOOGLE_APPLICATION_CREDENTIALS='$credentials_path'" >> "$env_file"
     fi
 
-    # Write env vars (only if set)
+    # Write env vars (only if set).
+    # Note: ATLASSIAN_MCP_TOKEN is intentionally excluded — it is registered
+    # as an OpenShell provider credential so the sandbox proxy can resolve it
+    # without exposing the real token to the sandboxed process.
     for var in ANTHROPIC_API_KEY CLAUDE_CODE_USE_VERTEX CLOUD_ML_REGION \
                ANTHROPIC_VERTEX_PROJECT_ID ANTHROPIC_MODEL \
-               GOOGLE_CLOUD_PROJECT VERTEX_LOCATION \
-               ATLASSIAN_MCP_TOKEN; do
+               GOOGLE_CLOUD_PROJECT VERTEX_LOCATION; do
         if [[ -n "${!var:-}" ]]; then
             echo "export $var='${!var}'" >> "$env_file"
         fi
@@ -307,11 +336,20 @@ cmd_create() {
     done <<< "$selected"
     echo "$selected" > "$sandbox_dir/projects"
 
+    # Register provider credentials so the sandbox proxy resolves them
+    ensure_providers
+
+    # Build provider flags for sandbox create
+    local -a provider_flags=()
+    if openshell provider get atlassian >/dev/null 2>&1; then
+        provider_flags+=(--provider atlassian)
+    fi
+
     # Create OpenShell sandbox (non-interactive, keep alive)
     # Run in background because `sleep infinity` blocks the create command.
     echo "Creating OpenShell sandbox '$name' (image: $SANDBOX_IMAGE)..."
     echo "Pulling image and starting sandbox..."
-    openshell sandbox create --name "$name" --from "$SANDBOX_IMAGE" --policy "$SANDBOX_POLICY" --no-tty -- sleep infinity &
+    openshell sandbox create --name "$name" --from "$SANDBOX_IMAGE" --policy "$SANDBOX_POLICY" "${provider_flags[@]}" --no-tty -- sleep infinity &
     echo $! > "$sandbox_dir/pid"
     disown
 
