@@ -95,6 +95,7 @@ sandbox_ssh() {
 # through the sandbox proxy rather than being exposed as raw env vars.
 #
 # Currently manages:
+#   - claude:    ANTHROPIC_API_KEY (direct Anthropic API access)
 #   - vertex:    Vertex AI ADC credentials (OAuth refresh token + project config)
 #   - atlassian: ATLASSIAN_MCP_TOKEN (JIRA/Confluence MCP access)
 ensure_providers() {
@@ -103,6 +104,20 @@ ensure_providers() {
     if [[ -f "$localrc" ]]; then
         # shellcheck disable=SC1090
         source "$localrc"
+    fi
+
+    # Anthropic API key — register as a claude-type provider so the proxy
+    # resolves the placeholder in the x-api-key header.
+    if [[ -n "${ANTHROPIC_API_KEY:-}" ]]; then
+        if openshell provider get claude >/dev/null 2>&1; then
+            openshell provider update claude \
+                --credential ANTHROPIC_API_KEY="${ANTHROPIC_API_KEY}" 2>/dev/null || true
+        else
+            openshell provider create \
+                --name claude \
+                --type claude \
+                --credential ANTHROPIC_API_KEY="${ANTHROPIC_API_KEY}" 2>/dev/null || true
+        fi
     fi
 
     # Vertex AI — register as a vertex-type provider so the proxy handles
@@ -155,16 +170,12 @@ upload_credentials() {
     # Ensure $HOME/.local/bin is on PATH (claude symlink lives there)
     echo 'export PATH="$HOME/.local/bin:$PATH"' > "$env_file"
 
-    # Write env vars (only if set).
+    # Write non-secret env vars (only if set).
     #
-    # Credentials that flow through the sandbox proxy are intentionally
-    # excluded here — they are registered as OpenShell providers in
-    # ensure_providers() so the proxy resolves them without exposing
-    # real secrets to the sandboxed process:
-    #   - ATLASSIAN_MCP_TOKEN  → atlassian provider (generic)
-    #   - Vertex AI ADC/OAuth  → vertex provider (handles ADC, OAuth,
-    #     CLAUDE_CODE_USE_VERTEX, ANTHROPIC_VERTEX_PROJECT_ID, etc.)
-    for var in ANTHROPIC_API_KEY ANTHROPIC_MODEL; do
+    # All secrets are registered as OpenShell providers in ensure_providers()
+    # so the proxy resolves them without exposing real credentials to the
+    # sandboxed process. Only non-secret configuration remains here.
+    for var in ANTHROPIC_MODEL; do
         if [[ -n "${!var:-}" ]]; then
             echo "export $var='${!var}'" >> "$env_file"
         fi
@@ -345,6 +356,9 @@ cmd_create() {
 
     # Build provider flags for sandbox create
     local -a provider_flags=()
+    if openshell provider get claude >/dev/null 2>&1; then
+        provider_flags+=(--provider claude)
+    fi
     if openshell provider get vertex >/dev/null 2>&1; then
         provider_flags+=(--provider vertex)
     fi
