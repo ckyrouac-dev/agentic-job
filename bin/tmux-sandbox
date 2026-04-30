@@ -23,7 +23,6 @@ PROJECTS_DIR="$HOME/projects"
 SANDBOXES_DIR="$HOME/sandboxes"
 SANDBOX_MOUNT="/sandbox"
 SANDBOX_ENV_FILE="$SANDBOX_MOUNT/.sandbox-env"
-SANDBOX_CREDENTIALS_DIR="$SANDBOX_MOUNT/.credentials"
 SANDBOX_POLICY="$REPO_DIR/dotconfig/openshell/sandbox-policy.yaml"
 SANDBOX_IMAGE="quay.io/ckyrouac/sandbox:latest"
 
@@ -96,6 +95,7 @@ sandbox_ssh() {
 # through the sandbox proxy rather than being exposed as raw env vars.
 #
 # Currently manages:
+#   - vertex:    Vertex AI ADC credentials (OAuth refresh token + project config)
 #   - atlassian: ATLASSIAN_MCP_TOKEN (JIRA/Confluence MCP access)
 ensure_providers() {
     # Source local.rc for credential environment variables
@@ -103,6 +103,19 @@ ensure_providers() {
     if [[ -f "$localrc" ]]; then
         # shellcheck disable=SC1090
         source "$localrc"
+    fi
+
+    # Vertex AI — register as a vertex-type provider so the proxy handles
+    # OAuth token exchange and injects credentials without exposing the ADC
+    # refresh token to the sandboxed process.
+    if [[ -n "${ANTHROPIC_VERTEX_PROJECT_ID:-}" ]]; then
+        if openshell provider get vertex >/dev/null 2>&1; then
+            openshell provider delete vertex 2>/dev/null || true
+        fi
+        openshell provider create \
+            --name vertex \
+            --type vertex \
+            --from-existing 2>/dev/null || true
     fi
 
     # Atlassian MCP token — register as provider so the proxy resolves it
@@ -142,25 +155,16 @@ upload_credentials() {
     # Ensure $HOME/.local/bin is on PATH (claude symlink lives there)
     echo 'export PATH="$HOME/.local/bin:$PATH"' > "$env_file"
 
-    local credentials_path=""
-
-    # Upload Google credentials file if set
-    if [[ -n "${GOOGLE_APPLICATION_CREDENTIALS:-}" && -f "$GOOGLE_APPLICATION_CREDENTIALS" ]]; then
-        credentials_path="$SANDBOX_CREDENTIALS_DIR/adc.json"
-        # Copy to a staging file with the target filename
-        local creds_staging="$tmpdir/adc.json"
-        cp "$GOOGLE_APPLICATION_CREDENTIALS" "$creds_staging"
-        openshell sandbox upload "$name" "$creds_staging" "$SANDBOX_CREDENTIALS_DIR" 2>/dev/null || true
-        echo "export GOOGLE_APPLICATION_CREDENTIALS='$credentials_path'" >> "$env_file"
-    fi
-
     # Write env vars (only if set).
-    # Note: ATLASSIAN_MCP_TOKEN is intentionally excluded — it is registered
-    # as an OpenShell provider credential so the sandbox proxy can resolve it
-    # without exposing the real token to the sandboxed process.
-    for var in ANTHROPIC_API_KEY CLAUDE_CODE_USE_VERTEX CLOUD_ML_REGION \
-               ANTHROPIC_VERTEX_PROJECT_ID ANTHROPIC_MODEL \
-               GOOGLE_CLOUD_PROJECT VERTEX_LOCATION; do
+    #
+    # Credentials that flow through the sandbox proxy are intentionally
+    # excluded here — they are registered as OpenShell providers in
+    # ensure_providers() so the proxy resolves them without exposing
+    # real secrets to the sandboxed process:
+    #   - ATLASSIAN_MCP_TOKEN  → atlassian provider (generic)
+    #   - Vertex AI ADC/OAuth  → vertex provider (handles ADC, OAuth,
+    #     CLAUDE_CODE_USE_VERTEX, ANTHROPIC_VERTEX_PROJECT_ID, etc.)
+    for var in ANTHROPIC_API_KEY ANTHROPIC_MODEL; do
         if [[ -n "${!var:-}" ]]; then
             echo "export $var='${!var}'" >> "$env_file"
         fi
@@ -341,6 +345,9 @@ cmd_create() {
 
     # Build provider flags for sandbox create
     local -a provider_flags=()
+    if openshell provider get vertex >/dev/null 2>&1; then
+        provider_flags+=(--provider vertex)
+    fi
     if openshell provider get atlassian >/dev/null 2>&1; then
         provider_flags+=(--provider atlassian)
     fi
