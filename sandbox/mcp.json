@@ -3,6 +3,13 @@
     "service-gator": {
       "type": "http",
       "url": "http://host.openshell.internal:8081/mcp"
+    },
+    "mcp-atlassian-prod": {
+      "type": "http",
+      "url": "https://mcp.atlassian.com/v1/mcp",
+      "headers": {
+        "Authorization": "Basic ${ATLASSIAN_MCP_TOKEN}"
+      }
     }
   }
 }

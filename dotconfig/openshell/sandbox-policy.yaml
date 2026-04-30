@@ -100,3 +100,15 @@ network_policies:
     binaries:
       - path: /usr/local/bin/claude
       - path: /usr/bin/node
+  atlassian_rovo_mcp:
+    name: atlassian-rovo-mcp
+    endpoints:
+      - host: mcp.atlassian.com
+        port: 443
+        protocol: rest
+        tls: terminate
+        enforcement: enforce
+        access: full
+    binaries:
+      - path: /usr/local/bin/claude
+      - path: /usr/bin/node

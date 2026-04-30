@@ -130,7 +130,8 @@ upload_credentials() {
     # Write env vars (only if set)
     for var in ANTHROPIC_API_KEY CLAUDE_CODE_USE_VERTEX CLOUD_ML_REGION \
                ANTHROPIC_VERTEX_PROJECT_ID ANTHROPIC_MODEL \
-               GOOGLE_CLOUD_PROJECT VERTEX_LOCATION; do
+               GOOGLE_CLOUD_PROJECT VERTEX_LOCATION \
+               ATLASSIAN_MCP_TOKEN; do
         if [[ -n "${!var:-}" ]]; then
             echo "export $var='${!var}'" >> "$env_file"
         fi
