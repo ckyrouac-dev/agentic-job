@@ -37,7 +37,7 @@ network_policies:
         port: 443
       - host: platform.claude.com
         port: 443
-      - host: global-aiplatform.googleapis.com
+      - host: aiplatform.googleapis.com
         port: 443
         protocol: rest
         enforcement: enforce
