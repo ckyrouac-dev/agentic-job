@@ -136,7 +136,7 @@ jobs:
             -v /mnt/vartmp:/var/tmp \
             -v /var/lib/containers/storage:/var/lib/containers/storage \
             ghcr.io/${{ github.repository }}/bootc-desktop:chunked \
-            sh -c "rpm-ostree compose build-chunked-oci --bootc --from=ghcr.io/${{ github.repository }}/bootc-desktop:latest --output=containers-storage:ghcr.io/${{ github.repository }}/bootc-desktop:chunked --format-version=2"
+            sh -c "ostree --repo=/ostree/repo config set core.min-free-space-percent 0; rpm-ostree compose build-chunked-oci --bootc --from=ghcr.io/${{ github.repository }}/bootc-desktop:latest --output=containers-storage:ghcr.io/${{ github.repository }}/bootc-desktop:chunked --format-version=2"
           sudo podman push ghcr.io/${{ github.repository }}/bootc-desktop:chunked
           # push a second time to preserve layer annotations
           sudo podman push ghcr.io/${{ github.repository }}/bootc-desktop:chunked
@@ -218,7 +218,7 @@ jobs:
             -v /mnt/vartmp:/var/tmp \
             -v /var/lib/containers/storage:/var/lib/containers/storage \
             ghcr.io/${{ github.repository }}/bootc-thinkpad:chunked \
-            sh -c "rpm-ostree compose build-chunked-oci --bootc --from=ghcr.io/${{ github.repository }}/bootc-thinkpad:latest --output=containers-storage:ghcr.io/${{ github.repository }}/bootc-thinkpad:chunked --format-version=2"
+            sh -c "ostree --repo=/ostree/repo config set core.min-free-space-percent 0; rpm-ostree compose build-chunked-oci --bootc --from=ghcr.io/${{ github.repository }}/bootc-thinkpad:latest --output=containers-storage:ghcr.io/${{ github.repository }}/bootc-thinkpad:chunked --format-version=2"
           sudo podman push ghcr.io/${{ github.repository }}/bootc-thinkpad:chunked
           # push a second time to preserve layer annotations
           sudo podman push ghcr.io/${{ github.repository }}/bootc-thinkpad:chunked
