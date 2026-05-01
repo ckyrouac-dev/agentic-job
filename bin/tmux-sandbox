@@ -121,7 +121,12 @@ upload_credentials() {
     # so the proxy resolves them without exposing real secrets to the
     # sandboxed process. Only non-secret config and credentials that can't
     # use provider auto-discovery (generic type) are uploaded here.
-    for var in ANTHROPIC_MODEL ATLASSIAN_MCP_TOKEN; do
+    #
+    # CLOUD_ML_REGION: Vertex AI region — the auto-provider discovers
+    #   ANTHROPIC_VERTEX_REGION but Claude Code reads CLOUD_ML_REGION.
+    #   Without it, Claude defaults to us-east5 which may not match the
+    #   sandbox network policy.
+    for var in ANTHROPIC_MODEL ATLASSIAN_MCP_TOKEN CLOUD_ML_REGION; do
         if [[ -n "${!var:-}" ]]; then
             echo "export $var='${!var}'" >> "$env_file"
         fi

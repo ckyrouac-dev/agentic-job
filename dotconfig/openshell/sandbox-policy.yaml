@@ -27,7 +27,6 @@ network_policies:
       - host: api.anthropic.com
         port: 443
         protocol: rest
-        tls: terminate
         enforcement: enforce
         access: full
       - host: statsig.anthropic.com
@@ -38,8 +37,14 @@ network_policies:
         port: 443
       - host: platform.claude.com
         port: 443
-      - host: us-east5-aiplatform.googleapis.com
+      - host: global-aiplatform.googleapis.com
         port: 443
+        protocol: rest
+        enforcement: enforce
+        access: full
+        oauth:
+          token_env_var: VERTEX_ACCESS_TOKEN
+          header_format: "Bearer {token}"
       - host: oauth2.googleapis.com
         port: 443
       - host: registry.npmjs.org
@@ -51,13 +56,13 @@ network_policies:
     binaries:
       - path: /usr/local/bin/claude
       - path: /usr/bin/node
+      - path: /usr/bin/node-22
   github_rest_api:
     name: github-rest-api
     endpoints:
       - host: api.github.com
         port: 443
         protocol: rest
-        tls: terminate
         enforcement: enforce
         access: read-only
     binaries:
@@ -78,7 +83,6 @@ network_policies:
       - host: github.com
         port: 443
         protocol: rest
-        tls: terminate
         enforcement: enforce
         rules:
           - allow:
@@ -100,15 +104,16 @@ network_policies:
     binaries:
       - path: /usr/local/bin/claude
       - path: /usr/bin/node
+      - path: /usr/bin/node-22
   atlassian_rovo_mcp:
     name: atlassian-rovo-mcp
     endpoints:
       - host: mcp.atlassian.com
         port: 443
         protocol: rest
-        tls: terminate
         enforcement: enforce
         access: full
     binaries:
       - path: /usr/local/bin/claude
       - path: /usr/bin/node
+      - path: /usr/bin/node-22
