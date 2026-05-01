@@ -11,6 +11,7 @@
 #   tmux-sandbox add <name>        Add project(s) to an existing sandbox
 #   tmux-sandbox pull <name>       Download, review + pull changes
 #   tmux-sandbox delete <name>     Tear down sandbox and tmux session
+#   tmux-sandbox recreate <name>   Delete + recreate, preserving Claude session
 #   tmux-sandbox list              List existing sandboxes
 #   tmux-sandbox --help            Usage
 #
@@ -25,17 +26,20 @@ SANDBOX_MOUNT="/sandbox"
 SANDBOX_ENV_FILE="$SANDBOX_MOUNT/.sandbox-env"
 SANDBOX_POLICY="$REPO_DIR/dotconfig/openshell/sandbox-policy.yaml"
 SANDBOX_IMAGE="quay.io/ckyrouac/sandbox:latest"
+SESSION_STATE_DIR="$SANDBOXES_DIR/.claude-sessions"
 
 # ─── Usage ──────────────────────────────────────────────────────────────────
 
 usage() {
     cat <<'EOF'
 Usage:
-  tmux-sandbox [<name>]          Create or resume a sandbox
-  tmux-sandbox add <name>        Add project(s) to an existing sandbox
-  tmux-sandbox pull <name>       Download, review + pull changes
-  tmux-sandbox delete <name>     Tear down sandbox and tmux session
-  tmux-sandbox list              List existing sandboxes
+  tmux-sandbox [<name>]              Create or resume a sandbox
+  tmux-sandbox add <name>            Add project(s) to an existing sandbox
+  tmux-sandbox pull <name>           Download, review + pull changes
+  tmux-sandbox delete <name>         Tear down sandbox and tmux session
+  tmux-sandbox delete <name> --purge Delete sandbox and purge saved session state
+  tmux-sandbox recreate <name>       Delete + recreate, preserving Claude session
+  tmux-sandbox list                  List existing sandboxes
 
 Options:
   -h, --help                          Show this help message
@@ -193,6 +197,90 @@ upload_claude_config() {
         2>/dev/null || true
 }
 
+# ─── Session state persistence ──────────────────────────────────────────────
+
+# Save Claude Code session state from a running sandbox.
+#
+# Downloads session JSONLs, file history, todos, and .claude.json so that
+# a subsequent cmd_create can restore the conversation via --continue.
+# All downloads are best-effort — failures warn but don't abort.
+save_session_state() {
+    local name="$1"
+    local state_dir="$SESSION_STATE_DIR/$name"
+
+    # Check sandbox is reachable
+    if ! sandbox_ssh "$name" true >/dev/null 2>&1; then
+        echo "Warning: sandbox '$name' not reachable, skipping session save" >&2
+        return
+    fi
+
+    # Check that ~/.claude/projects exists (indicates Claude was used)
+    if ! sandbox_ssh "$name" "test -d ~/.claude/projects" 2>/dev/null; then
+        echo "No Claude session state found in sandbox '$name'."
+        return
+    fi
+
+    echo "Saving Claude session state..."
+
+    # Start fresh
+    rm -rf "$state_dir"
+    mkdir -p "$state_dir"
+
+    # Download session-critical directories and files
+    for subdir in projects file-history todos; do
+        if sandbox_ssh "$name" "test -d ~/.claude/$subdir" 2>/dev/null; then
+            openshell sandbox download "$name" "/sandbox/.claude/$subdir" "$state_dir/$subdir" 2>/dev/null \
+                || echo "Warning: failed to download $subdir" >&2
+        fi
+    done
+
+    # Download .claude.json (has session references)
+    openshell sandbox download "$name" "/sandbox/.claude.json" "$state_dir/.claude.json" 2>/dev/null \
+        || echo "Warning: failed to download .claude.json" >&2
+
+    # Save project list for non-interactive recreate
+    local sandbox_dir="$SANDBOXES_DIR/$name"
+    if [[ -f "$sandbox_dir/projects" ]]; then
+        cp "$sandbox_dir/projects" "$state_dir/saved-projects"
+    fi
+
+    echo "Session state saved to $state_dir"
+}
+
+# Restore previously saved Claude Code session state into a sandbox.
+#
+# Uploads session JSONLs, file history, todos, and .claude.json so that
+# Claude can --continue from where it left off. All uploads are best-effort.
+restore_session_state() {
+    local name="$1"
+    local state_dir="$SESSION_STATE_DIR/$name"
+
+    if [[ ! -d "$state_dir" ]]; then
+        return
+    fi
+
+    echo "Restoring Claude session state..."
+
+    # Ensure ~/.claude exists in sandbox
+    sandbox_ssh "$name" "mkdir -p ~/.claude" 2>/dev/null || true
+
+    # Upload session directories
+    for subdir in projects file-history todos; do
+        if [[ -d "$state_dir/$subdir" ]]; then
+            openshell sandbox upload "$name" "$state_dir/$subdir" "/sandbox/.claude/$subdir" 2>/dev/null \
+                || echo "Warning: failed to upload $subdir" >&2
+        fi
+    done
+
+    # Upload .claude.json (overwrite the host config with sandbox's saved config)
+    if [[ -f "$state_dir/.claude.json" ]]; then
+        openshell sandbox upload "$name" "$state_dir/.claude.json" "/sandbox/.claude.json" 2>/dev/null \
+            || echo "Warning: failed to upload .claude.json" >&2
+    fi
+
+    echo "Session state restored."
+}
+
 # ─── cmd_create ─────────────────────────────────────────────────────────────
 
 cmd_create() {
@@ -235,7 +323,7 @@ cmd_create() {
         return
     fi
 
-    # Select projects: CLI args take priority, then env var, then interactive fzf
+    # Select projects: CLI args > env var > saved session > interactive fzf
     local selected
 
     if [[ ${#cli_projects[@]} -gt 0 ]]; then
@@ -243,6 +331,10 @@ cmd_create() {
         selected=$(printf '%s\n' "${cli_projects[@]}")
     elif [[ -n "${SANDBOX_SELECTED_PROJECTS:-}" ]]; then
         selected="$SANDBOX_SELECTED_PROJECTS"
+    elif [[ -f "$SESSION_STATE_DIR/$name/saved-projects" ]]; then
+        # Restore project list from previous session (e.g., during recreate)
+        echo "Restoring project list from previous session..."
+        selected="$(cat "$SESSION_STATE_DIR/$name/saved-projects")"
     else
         # Enumerate git projects in ~/projects
         local git_projects=()
@@ -370,6 +462,9 @@ cmd_create() {
     upload_credentials "$name"
     upload_claude_config "$name" --include-main-config
 
+    # Restore saved session state (overwrites .claude.json with sandbox's version)
+    restore_session_state "$name"
+
     # Shell init: source env file if present
     local shell_init="test -f '$SANDBOX_ENV_FILE' && . '$SANDBOX_ENV_FILE';"
 
@@ -402,12 +497,15 @@ cmd_create() {
     sleep 0.5
     # Pass initial prompt directly as CLI arg to claude (avoids tmux polling).
     # CLI --prompt takes priority over SANDBOX_INITIAL_PROMPT env var.
+    # When restoring a previous session (no prompt given), use --continue.
     local prompt="${initial_prompt:-${SANDBOX_INITIAL_PROMPT:-}}"
     local claude_cmd="claude --dangerously-skip-permissions"
     if [[ -n "$prompt" ]]; then
         local escaped_prompt
         escaped_prompt=$(printf '%q' "$prompt")
         claude_cmd="claude --dangerously-skip-permissions $escaped_prompt"
+    elif [[ -d "$SESSION_STATE_DIR/$name/projects" ]]; then
+        claude_cmd="claude --continue --dangerously-skip-permissions"
     fi
     tmux send-keys -t "$session:1.2" \
         "${shell_init} cd '$primary_dir' && $claude_cmd" Enter
@@ -793,9 +891,19 @@ cmd_pull() {
 # ─── cmd_delete ─────────────────────────────────────────────────────────────
 
 cmd_delete() {
-    local name="${1:-}"
+    local name=""
+    local purge=false
+
+    # Parse arguments: <name> [--purge]
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --purge) purge=true; shift ;;
+            *)       [[ -z "$name" ]] && name="$1"; shift ;;
+        esac
+    done
+
     if [[ -z "$name" ]]; then
-        die "usage: tmux-sandbox delete <name>"
+        die "usage: tmux-sandbox delete <name> [--purge]"
     fi
     validate_name "$name"
 
@@ -809,6 +917,9 @@ cmd_delete() {
 
     # Kill tmux session
     tmux kill-session -t "$session" 2>/dev/null || true
+
+    # Save session state while sandbox is still running
+    save_session_state "$name"
 
     # Kill the backgrounded host process that keeps the sandbox alive
     local pid_file="$sandbox_dir/pid"
@@ -845,7 +956,44 @@ cmd_delete() {
     # Remove metadata directory
     rm -rf "$sandbox_dir"
 
-    echo "Sandbox '$name' deleted."
+    # Purge saved session state if requested
+    if [[ "$purge" == "true" ]]; then
+        rm -rf "$SESSION_STATE_DIR/$name"
+        echo "Sandbox '$name' deleted (session state purged)."
+    else
+        echo "Sandbox '$name' deleted."
+        if [[ -d "$SESSION_STATE_DIR/$name" ]]; then
+            echo "  Session state preserved in $SESSION_STATE_DIR/$name"
+            echo "  Use --purge to remove, or 'tmux-sandbox recreate $name' to continue."
+        fi
+    fi
+}
+
+# ─── cmd_recreate ────────────────────────────────────────────────────────────
+
+# Convenience command for the token-expiry workflow:
+#   tmux-sandbox recreate <name>
+# Deletes the sandbox (saving session state) then creates a fresh one
+# with the same projects, automatically continuing the Claude conversation.
+cmd_recreate() {
+    local name="${1:-}"
+    if [[ -z "$name" ]]; then
+        die "usage: tmux-sandbox recreate <name>"
+    fi
+    validate_name "$name"
+
+    local sandbox_dir="$SANDBOXES_DIR/$name"
+    if [[ ! -d "$sandbox_dir" ]]; then
+        die "sandbox '$name' does not exist"
+    fi
+
+    echo "Recreating sandbox '$name'..."
+
+    # Delete (saves session state automatically)
+    cmd_delete "$name"
+
+    # Create with saved projects (restore_session_state runs inside cmd_create)
+    cmd_create "$name"
 }
 
 # ─── cmd_list ───────────────────────────────────────────────────────────────
@@ -929,6 +1077,10 @@ case "${1:-}" in
     delete)
         shift
         cmd_delete "$@"
+        ;;
+    recreate)
+        shift
+        cmd_recreate "$@"
         ;;
     list)
         cmd_list
