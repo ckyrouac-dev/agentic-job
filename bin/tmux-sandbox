@@ -114,6 +114,9 @@ upload_credentials() {
     # Ensure $HOME/.local/bin is on PATH (claude symlink lives there)
     echo 'export PATH="$HOME/.local/bin:$PATH"' > "$env_file"
 
+    # No browser in the sandbox — print OAuth URLs for manual copy-paste
+    echo 'export BROWSER=echo' >> "$env_file"
+
     # Write env vars (only if set).
     #
     # API credentials (ANTHROPIC_API_KEY, Vertex ADC/OAuth) are handled by
