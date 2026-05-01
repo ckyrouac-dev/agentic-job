@@ -126,7 +126,7 @@ upload_credentials() {
     #   ANTHROPIC_VERTEX_REGION but Claude Code reads CLOUD_ML_REGION.
     #   Without it, Claude defaults to us-east5 which may not match the
     #   sandbox network policy.
-    for var in ANTHROPIC_MODEL ATLASSIAN_MCP_TOKEN CLOUD_ML_REGION; do
+    for var in ANTHROPIC_MODEL CLOUD_ML_REGION; do
         if [[ -n "${!var:-}" ]]; then
             echo "export $var='${!var}'" >> "$env_file"
         fi
