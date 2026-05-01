@@ -113,6 +113,11 @@ network_policies:
         protocol: rest
         enforcement: enforce
         access: full
+      - host: cf.mcp.atlassian.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: full
     binaries:
       - path: /usr/local/bin/claude
       - path: /usr/bin/node
