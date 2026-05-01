@@ -28,13 +28,18 @@ RUN <<EOF
     dnf config-manager addrepo --from-repofile=https://download.docker.com/linux/fedora/docker-ce.repo
     dnf -y group install gnome-desktop
     dnf clean all
-    dnf -y copr enable atim/lazygit
+EOF
 
-    # Install all extra packages in a single transaction to avoid RPM database corruption
+RUN <<EOF
+    set -euxo pipefail
+    dnf -y copr enable atim/lazygit
     mapfile -t packages < <(grep -v '^$' /usr/share/dotfiles/bootc/extra-packages)
     dnf install -y "${packages[@]}"
     dnf clean all
+EOF
 
+RUN <<EOF
+    set -euxo pipefail
     curl -o insync.rpm https://cdn.insynchq.com/builds/linux/3.9.5.60024/insync-3.9.5.60024-fc42.x86_64.rpm
     dnf install -y --nogpgcheck ./insync.rpm
     rm insync.rpm
@@ -47,7 +52,10 @@ RUN <<EOF
     mv keymapp /usr/bin/keymapp
     mv icon.png /usr/share/icons/keymapp.png
     fc-cache /usr/share/fonts
-    # nvidia
+EOF
+
+RUN <<EOF
+    set -euxo pipefail
     KERNEL_VERSION=$(rpm -q "kernel" --queryformat '%{VERSION}-%{RELEASE}.%{ARCH}')
     dnf -y install "kernel-devel-${KERNEL_VERSION}" kmod-nvidia xorg-x11-drv-nvidia-cuda nvidia-container-toolkit
     akmods --force --kernels "$KERNEL_VERSION" --kmod "nvidia"
@@ -55,13 +63,14 @@ RUN <<EOF
     systemctl disable akmods-shutdown.service
     rm /usr/lib/systemd/system/akmods.service
     rm /usr/lib/systemd/system/akmods-shutdown.service
+    dnf clean all
+EOF
 
-    systemctl enable sshd lm_sensors libvirtd.socket libvirtd.service
+RUN <<EOF
+    set -euxo pipefail
+    systemctl enable sshd lm_sensors libvirtd.socket libvirtd.service docker
     systemctl set-default graphical.target
     rm /usr/lib/systemd/system/bootc-fetch-apply-updates.service
     rm /usr/lib/systemd/system/bootc-fetch-apply-updates.timer
     rm /usr/lib/systemd/system/default.target.wants/bootc-fetch-apply-updates.timer
-    dnf clean all
-
-    sudo systemctl enable docker
 EOF
