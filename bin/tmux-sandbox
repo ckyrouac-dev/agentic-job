@@ -11,6 +11,7 @@
 #   tmux-sandbox add <name>        Add project(s) to an existing sandbox
 #   tmux-sandbox pull <name>       Download, review + pull changes
 #   tmux-sandbox delete <name>     Tear down sandbox and tmux session
+#   tmux-sandbox save <name>       Save Claude session state from a running sandbox
 #   tmux-sandbox recreate <name>   Delete + recreate, preserving Claude session
 #   tmux-sandbox list              List existing sandboxes
 #   tmux-sandbox --help            Usage
@@ -38,6 +39,7 @@ Usage:
   tmux-sandbox pull <name>           Download, review + pull changes
   tmux-sandbox delete <name>         Tear down sandbox and tmux session
   tmux-sandbox delete <name> --purge Delete sandbox and purge saved session state
+  tmux-sandbox save <name>           Save Claude session state from a running sandbox
   tmux-sandbox recreate <name>       Delete + recreate, preserving Claude session
   tmux-sandbox list                  List existing sandboxes
 
@@ -969,6 +971,23 @@ cmd_delete() {
     fi
 }
 
+# ─── cmd_save ────────────────────────────────────────────────────────────────
+
+cmd_save() {
+    local name="${1:-}"
+    if [[ -z "$name" ]]; then
+        die "usage: tmux-sandbox save <name>"
+    fi
+    validate_name "$name"
+
+    local sandbox_dir="$SANDBOXES_DIR/$name"
+    if [[ ! -d "$sandbox_dir" ]]; then
+        die "sandbox '$name' does not exist"
+    fi
+
+    save_session_state "$name"
+}
+
 # ─── cmd_recreate ────────────────────────────────────────────────────────────
 
 # Convenience command for the token-expiry workflow:
@@ -1077,6 +1096,10 @@ case "${1:-}" in
     delete)
         shift
         cmd_delete "$@"
+        ;;
+    save)
+        shift
+        cmd_save "$@"
         ;;
     recreate)
         shift
