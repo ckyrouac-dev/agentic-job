@@ -56,7 +56,7 @@ jobs:
         run: |
           set -euxo pipefail
           IMAGE=ghcr.io/${{ github.repository }}/bootc-base:latest
-          sudo podman build --layers=false -t "${IMAGE}" .
+          sudo podman build -t "${IMAGE}" .
           sudo podman push "${IMAGE}"
 
   build-desktop:
@@ -96,7 +96,7 @@ jobs:
         run: |
           set -euxo pipefail
           IMAGE=ghcr.io/${{ github.repository }}/bootc-desktop:latest
-          sudo podman build --layers=false -t "${IMAGE}" -f Desktop.containerfile .
+          sudo podman build -t "${IMAGE}" -f Desktop.containerfile .
           sudo podman push "${IMAGE}"
 
   rechunk-desktop:
@@ -178,7 +178,7 @@ jobs:
         run: |
           set -euxo pipefail
           IMAGE=ghcr.io/${{ github.repository }}/bootc-thinkpad:latest
-          sudo podman build --layers=false -t "${IMAGE}" -f Thinkpad.containerfile .
+          sudo podman build -t "${IMAGE}" -f Thinkpad.containerfile .
           sudo podman push "${IMAGE}"
 
   rechunk-thinkpad:

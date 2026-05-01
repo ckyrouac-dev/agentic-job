@@ -1,19 +1,16 @@
-# Build stage for bootc
-FROM quay.io/fedora/fedora-bootc:43 AS bootc-builder
-# Combine dnf steps into single layer to avoid RPM database corruption across overlay layers
-RUN dnf install -y git rust cargo dnf5-command\(builddep\) && \
-    git clone --depth 1 https://github.com/bootc-dev/bootc.git /bootc-src && \
-    cd /bootc-src && ./ci/installdeps.sh && \
-    dnf clean all
-WORKDIR /bootc-src
-ENV CARGO_HOME=/tmp/cargo
-RUN cargo build --release
+# Build stage for bootc (disabled to save CI disk space)
+# FROM quay.io/fedora/fedora-bootc:43 AS bootc-builder
+# RUN dnf install -y git rust cargo dnf5-command\(builddep\) && \
+#     git clone --depth 1 https://github.com/bootc-dev/bootc.git /bootc-src && \
+#     cd /bootc-src && ./ci/installdeps.sh && \
+#     dnf clean all
+# WORKDIR /bootc-src
+# ENV CARGO_HOME=/tmp/cargo
+# RUN cargo build --release
 
-# Main stage
 FROM quay.io/fedora/fedora-bootc:43
 
-# # Copy bootc binary built from main branch
-COPY --from=bootc-builder /bootc-src/target/release/bootc /usr/bin/bootc
+# COPY --from=bootc-builder /bootc-src/target/release/bootc /usr/bin/bootc
 
 COPY ./fonts/UbuntuMono /usr/share/fonts
 COPY ./fonts/JetBrainsMonoNerdFont /usr/share/fonts
