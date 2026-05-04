@@ -131,7 +131,9 @@ jobs:
         run: |
           set -euxo pipefail
           sudo mkdir -p /mnt/vartmp
-          sudo mount -t tmpfs -o size=8G tmpfs /mnt/vartmp
+          sudo truncate -s 20G /mnt/vartmp.img
+          sudo mkfs.ext4 -F /mnt/vartmp.img
+          sudo mount -o loop /mnt/vartmp.img /mnt/vartmp
           sudo podman pull ghcr.io/${{ github.repository }}/bootc-desktop:chunked
           sudo podman run --rm --privileged \
             -v /mnt/vartmp:/var/tmp \
@@ -214,7 +216,9 @@ jobs:
         run: |
           set -euxo pipefail
           sudo mkdir -p /mnt/vartmp
-          sudo mount -t tmpfs -o size=8G tmpfs /mnt/vartmp
+          sudo truncate -s 20G /mnt/vartmp.img
+          sudo mkfs.ext4 -F /mnt/vartmp.img
+          sudo mount -o loop /mnt/vartmp.img /mnt/vartmp
           sudo podman pull ghcr.io/${{ github.repository }}/bootc-thinkpad:chunked
           sudo podman run --rm --privileged \
             -v /mnt/vartmp:/var/tmp \
