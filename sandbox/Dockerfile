@@ -24,7 +24,9 @@ RUN dnf config-manager addrepo --from-repofile=https://acli.atlassian.com/linux/
 
 # Create supervisor and sandbox users (required by OpenShell)
 RUN groupadd -r supervisor && useradd -r -g supervisor -s /usr/sbin/nologin supervisor && \
-    groupadd -r sandbox && useradd -r -g sandbox -d /sandbox -s /bin/zsh sandbox
+    groupadd -r sandbox && useradd -r -g sandbox -d /sandbox -s /bin/zsh sandbox && \
+    echo "sandbox:100000:65536" >> /etc/subuid && \
+    echo "sandbox:100000:65536" >> /etc/subgid
 
 # Install cargo-vendor-filterer for RPM builds
 RUN cargo install cargo-vendor-filterer && \
