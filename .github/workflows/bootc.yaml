@@ -130,7 +130,8 @@ jobs:
       - name: Rechunk desktop
         run: |
           set -euxo pipefail
-          sudo rm -rf /mnt/vartmp && sudo mkdir -p /mnt/vartmp
+          sudo mkdir -p /mnt/vartmp
+          sudo mount -t tmpfs -o size=8G tmpfs /mnt/vartmp
           sudo podman pull ghcr.io/${{ github.repository }}/bootc-desktop:chunked
           sudo podman run --rm --privileged \
             -v /mnt/vartmp:/var/tmp \
@@ -212,7 +213,8 @@ jobs:
       - name: Rechunk thinkpad
         run: |
           set -euxo pipefail
-          sudo rm -rf /mnt/vartmp && sudo mkdir -p /mnt/vartmp
+          sudo mkdir -p /mnt/vartmp
+          sudo mount -t tmpfs -o size=8G tmpfs /mnt/vartmp
           sudo podman pull ghcr.io/${{ github.repository }}/bootc-thinkpad:chunked
           sudo podman run --rm --privileged \
             -v /mnt/vartmp:/var/tmp \
