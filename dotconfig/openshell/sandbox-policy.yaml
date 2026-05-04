@@ -1,4 +1,6 @@
 version: 1
+seccomp:
+  mode: allow_containers
 filesystem_policy:
   include_workdir: true
   read_only:
@@ -15,6 +17,8 @@ filesystem_policy:
     - /dev/null
     - /dev/tty
     - /dev/pts
+    - /var/tmp
+    - /run
 landlock:
   compatibility: best_effort
 process:

@@ -74,6 +74,16 @@ RUN mkdir -p /sandbox/.cache/gitstatus && \
     tar -xz -C /sandbox/.cache/gitstatus && \
     chown -R sandbox:sandbox /sandbox/.cache/gitstatus
 
+RUN dnf -y install podman
+
+# Configure podman for rootless operation inside sandbox
+RUN mkdir -p /sandbox/.config/containers && \
+    echo '[storage]' > /sandbox/.config/containers/storage.conf && \
+    echo 'driver = "overlay"' >> /sandbox/.config/containers/storage.conf && \
+    echo 'graphroot = "/sandbox/.local/share/containers/storage"' >> /sandbox/.config/containers/storage.conf && \
+    echo 'runroot = "/tmp/containers-user"' >> /sandbox/.config/containers/storage.conf && \
+    chown -R sandbox:sandbox /sandbox/.config/containers
+
 # Exec zsh as default interactive shell (OpenShell overrides login shell to bash).
 # Use a wrapper bashrc (not a symlink) that sources the dotfiles bashrc and execs zsh.
 # This covers both login shells (.bash_profile sources .bashrc) and non-login shells.
