@@ -441,15 +441,12 @@ cmd_create() {
             openshell sandbox upload --no-git-ignore "$name" "$project_root/.git" "$SANDBOX_MOUNT/$project/.git"
         fi
 
-        # Upload .claude directory and CLAUDE.md if present
+        # Upload .claude directory if present (gitignored, so excluded from main upload)
         if [[ -d "$project_root/.claude" ]]; then
             openshell sandbox upload "$name" "$project_root/.claude" "$SANDBOX_MOUNT/$project/.claude"
             echo "Uploaded .claude directory to $project"
         fi
-        if [[ -f "$project_root/CLAUDE.md" ]]; then
-            openshell sandbox upload "$name" "$project_root/CLAUDE.md" "$SANDBOX_MOUNT/$project/CLAUDE.md"
-            echo "Uploaded CLAUDE.md to $project"
-        fi
+        # CLAUDE.md is tracked (not gitignored), so it's already included in the main upload
 
         upload_success=$((upload_success + 1))
     done <<< "$selected"
@@ -714,15 +711,12 @@ cmd_add() {
             openshell sandbox upload --no-git-ignore "$name" "$project_root/.git" "$SANDBOX_MOUNT/$project/.git"
         fi
 
-        # Upload .claude directory and CLAUDE.md if present
+        # Upload .claude directory if present (gitignored, so excluded from main upload)
         if [[ -d "$project_root/.claude" ]]; then
             openshell sandbox upload "$name" "$project_root/.claude" "$SANDBOX_MOUNT/$project/.claude"
             echo "Uploaded .claude directory to $project"
         fi
-        if [[ -f "$project_root/CLAUDE.md" ]]; then
-            openshell sandbox upload "$name" "$project_root/CLAUDE.md" "$SANDBOX_MOUNT/$project/CLAUDE.md"
-            echo "Uploaded CLAUDE.md to $project"
-        fi
+        # CLAUDE.md is tracked (not gitignored), so it's already included in the main upload
 
         upload_success=$((upload_success + 1))
     done <<< "$selected"
