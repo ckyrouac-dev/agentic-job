@@ -6,6 +6,7 @@ filesystem_policy:
   read_only:
     - /usr
     - /lib
+    - /proc
     - /dev/urandom
     - /app
     - /etc
@@ -18,7 +19,6 @@ filesystem_policy:
     - /dev/pts
     - /var/tmp
     - /run
-    - /proc
 landlock:
   compatibility: best_effort
 process:
