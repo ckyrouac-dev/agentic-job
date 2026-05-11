@@ -99,50 +99,50 @@ jobs:
           sudo podman build -t "${IMAGE}" -f Desktop.containerfile .
           sudo podman push "${IMAGE}"
 
-  rechunk-desktop:
-    runs-on: ubuntu-24.04
-    needs: build-desktop
-    steps:
-      - name: Free Disk Space (Ubuntu)
-        uses: jlumbroso/free-disk-space@v1.3.1
-        with:
-          tool-cache: true
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: true
-          docker-images: true
-          swap-storage: true
-
-      - name: Update podman
-        run: |
-          set -euxo pipefail
-          IDV=$(. /usr/lib/os-release && echo ${ID}-${VERSION_ID})
-          test "${IDV}" = "ubuntu-24.04"
-          echo 'deb http://azure.archive.ubuntu.com/ubuntu plucky universe main' | sudo tee /etc/apt/sources.list.d/plucky.list
-          /bin/time -f '%E %C' sudo apt update
-          /bin/time -f '%E %C' sudo apt install -y --allow-downgrades crun/plucky podman/plucky skopeo/plucky
-
-      - name: Log in to ghcr.io
-        run: |
-          echo "${{ env.REGISTRY_PASSWORD }}" | sudo podman login -u "${{ env.REGISTRY_USER }}" --password-stdin ${{ env.IMAGE_REGISTRY }}
-
-      - name: Rechunk desktop
-        run: |
-          set -euxo pipefail
-          sudo mkdir -p /mnt/vartmp
-          sudo truncate -s 20G /mnt/vartmp.img
-          sudo mkfs.ext4 -F /mnt/vartmp.img
-          sudo mount -o loop /mnt/vartmp.img /mnt/vartmp
-          sudo podman pull ghcr.io/${{ github.repository }}/bootc-desktop:chunked
-          sudo podman run --rm --privileged \
-            -v /mnt/vartmp:/var/tmp \
-            -v /var/lib/containers/storage:/var/lib/containers/storage \
-            ghcr.io/${{ github.repository }}/bootc-desktop:chunked \
-            sh -c "rpm-ostree compose build-chunked-oci --bootc --from=ghcr.io/${{ github.repository }}/bootc-desktop:latest --output=containers-storage:ghcr.io/${{ github.repository }}/bootc-desktop:chunked --format-version=2"
-          sudo podman push ghcr.io/${{ github.repository }}/bootc-desktop:chunked
-          # push a second time to preserve layer annotations
-          sudo podman push ghcr.io/${{ github.repository }}/bootc-desktop:chunked
+  # rechunk-desktop:
+  #   runs-on: ubuntu-24.04
+  #   needs: build-desktop
+  #   steps:
+  #     - name: Free Disk Space (Ubuntu)
+  #       uses: jlumbroso/free-disk-space@v1.3.1
+  #       with:
+  #         tool-cache: true
+  #         android: true
+  #         dotnet: true
+  #         haskell: true
+  #         large-packages: true
+  #         docker-images: true
+  #         swap-storage: true
+  #
+  #     - name: Update podman
+  #       run: |
+  #         set -euxo pipefail
+  #         IDV=$(. /usr/lib/os-release && echo ${ID}-${VERSION_ID})
+  #         test "${IDV}" = "ubuntu-24.04"
+  #         echo 'deb http://azure.archive.ubuntu.com/ubuntu plucky universe main' | sudo tee /etc/apt/sources.list.d/plucky.list
+  #         /bin/time -f '%E %C' sudo apt update
+  #         /bin/time -f '%E %C' sudo apt install -y --allow-downgrades crun/plucky podman/plucky skopeo/plucky
+  #
+  #     - name: Log in to ghcr.io
+  #       run: |
+  #         echo "${{ env.REGISTRY_PASSWORD }}" | sudo podman login -u "${{ env.REGISTRY_USER }}" --password-stdin ${{ env.IMAGE_REGISTRY }}
+  #
+  #     - name: Rechunk desktop
+  #       run: |
+  #         set -euxo pipefail
+  #         sudo mkdir -p /mnt/vartmp
+  #         sudo truncate -s 20G /mnt/vartmp.img
+  #         sudo mkfs.ext4 -F /mnt/vartmp.img
+  #         sudo mount -o loop /mnt/vartmp.img /mnt/vartmp
+  #         sudo podman pull ghcr.io/${{ github.repository }}/bootc-desktop:chunked
+  #         sudo podman run --rm --privileged \
+  #           -v /mnt/vartmp:/var/tmp \
+  #           -v /var/lib/containers/storage:/var/lib/containers/storage \
+  #           ghcr.io/${{ github.repository }}/bootc-desktop:chunked \
+  #           sh -c "rpm-ostree compose build-chunked-oci --bootc --from=ghcr.io/${{ github.repository }}/bootc-desktop:latest --output=containers-storage:ghcr.io/${{ github.repository }}/bootc-desktop:chunked --format-version=2"
+  #         sudo podman push ghcr.io/${{ github.repository }}/bootc-desktop:chunked
+  #         # push a second time to preserve layer annotations
+  #         sudo podman push ghcr.io/${{ github.repository }}/bootc-desktop:chunked
 
   build-thinkpad:
     runs-on: ubuntu-24.04
@@ -183,48 +183,48 @@ jobs:
           IMAGE=ghcr.io/${{ github.repository }}/bootc-thinkpad:latest
           sudo podman build -t "${IMAGE}" -f Thinkpad.containerfile .
           sudo podman push "${IMAGE}"
-
-  rechunk-thinkpad:
-    runs-on: ubuntu-24.04
-    needs: build-thinkpad
-    steps:
-      - name: Free Disk Space (Ubuntu)
-        uses: jlumbroso/free-disk-space@v1.3.1
-        with:
-          tool-cache: true
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: true
-          docker-images: true
-          swap-storage: true
-
-      - name: Update podman
-        run: |
-          set -euxo pipefail
-          IDV=$(. /usr/lib/os-release && echo ${ID}-${VERSION_ID})
-          test "${IDV}" = "ubuntu-24.04"
-          echo 'deb http://azure.archive.ubuntu.com/ubuntu plucky universe main' | sudo tee /etc/apt/sources.list.d/plucky.list
-          /bin/time -f '%E %C' sudo apt update
-          /bin/time -f '%E %C' sudo apt install -y --allow-downgrades crun/plucky podman/plucky skopeo/plucky
-
-      - name: Log in to ghcr.io
-        run: |
-          echo "${{ env.REGISTRY_PASSWORD }}" | sudo podman login -u "${{ env.REGISTRY_USER }}" --password-stdin ${{ env.IMAGE_REGISTRY }}
-
-      - name: Rechunk thinkpad
-        run: |
-          set -euxo pipefail
-          sudo mkdir -p /mnt/vartmp
-          sudo truncate -s 20G /mnt/vartmp.img
-          sudo mkfs.ext4 -F /mnt/vartmp.img
-          sudo mount -o loop /mnt/vartmp.img /mnt/vartmp
-          sudo podman pull ghcr.io/${{ github.repository }}/bootc-thinkpad:chunked
-          sudo podman run --rm --privileged \
-            -v /mnt/vartmp:/var/tmp \
-            -v /var/lib/containers/storage:/var/lib/containers/storage \
-            ghcr.io/${{ github.repository }}/bootc-thinkpad:chunked \
-            sh -c "rpm-ostree compose build-chunked-oci --bootc --from=ghcr.io/${{ github.repository }}/bootc-thinkpad:latest --output=containers-storage:ghcr.io/${{ github.repository }}/bootc-thinkpad:chunked --format-version=2"
-          sudo podman push ghcr.io/${{ github.repository }}/bootc-thinkpad:chunked
-          # push a second time to preserve layer annotations
-          sudo podman push ghcr.io/${{ github.repository }}/bootc-thinkpad:chunked
+  #
+  # rechunk-thinkpad:
+  #   runs-on: ubuntu-24.04
+  #   needs: build-thinkpad
+  #   steps:
+  #     - name: Free Disk Space (Ubuntu)
+  #       uses: jlumbroso/free-disk-space@v1.3.1
+  #       with:
+  #         tool-cache: true
+  #         android: true
+  #         dotnet: true
+  #         haskell: true
+  #         large-packages: true
+  #         docker-images: true
+  #         swap-storage: true
+  #
+  #     - name: Update podman
+  #       run: |
+  #         set -euxo pipefail
+  #         IDV=$(. /usr/lib/os-release && echo ${ID}-${VERSION_ID})
+  #         test "${IDV}" = "ubuntu-24.04"
+  #         echo 'deb http://azure.archive.ubuntu.com/ubuntu plucky universe main' | sudo tee /etc/apt/sources.list.d/plucky.list
+  #         /bin/time -f '%E %C' sudo apt update
+  #         /bin/time -f '%E %C' sudo apt install -y --allow-downgrades crun/plucky podman/plucky skopeo/plucky
+  #
+  #     - name: Log in to ghcr.io
+  #       run: |
+  #         echo "${{ env.REGISTRY_PASSWORD }}" | sudo podman login -u "${{ env.REGISTRY_USER }}" --password-stdin ${{ env.IMAGE_REGISTRY }}
+  #
+  #     - name: Rechunk thinkpad
+  #       run: |
+  #         set -euxo pipefail
+  #         sudo mkdir -p /mnt/vartmp
+  #         sudo truncate -s 20G /mnt/vartmp.img
+  #         sudo mkfs.ext4 -F /mnt/vartmp.img
+  #         sudo mount -o loop /mnt/vartmp.img /mnt/vartmp
+  #         sudo podman pull ghcr.io/${{ github.repository }}/bootc-thinkpad:chunked
+  #         sudo podman run --rm --privileged \
+  #           -v /mnt/vartmp:/var/tmp \
+  #           -v /var/lib/containers/storage:/var/lib/containers/storage \
+  #           ghcr.io/${{ github.repository }}/bootc-thinkpad:chunked \
+  #           sh -c "rpm-ostree compose build-chunked-oci --bootc --from=ghcr.io/${{ github.repository }}/bootc-thinkpad:latest --output=containers-storage:ghcr.io/${{ github.repository }}/bootc-thinkpad:chunked --format-version=2"
+  #         sudo podman push ghcr.io/${{ github.repository }}/bootc-thinkpad:chunked
+  #         # push a second time to preserve layer annotations
+  #         sudo podman push ghcr.io/${{ github.repository }}/bootc-thinkpad:chunked
