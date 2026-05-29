@@ -63,8 +63,8 @@ RUN <<EOF
     dnf install -y cups ghostscript glibc.i686
     curl -o mfc7860dwlpr.rpm https://download.brother.com/pub/com/linux/linux/dlf/mfc7860dwlpr-2.1.0-1.i386.rpm
     curl -o cupswrapperMFC7860DW.rpm https://download.brother.com/pub/com/linux/linux/dlf/cupswrapperMFC7860DW-2.0.4-2.i386.rpm
-    rpm -ihv --nodeps ./mfc7860dwlpr.rpm
-    rpm -ihv --nodeps ./cupswrapperMFC7860DW.rpm
+    rpm -ihv --nodeps --nodigest ./mfc7860dwlpr.rpm
+    rpm -ihv --nodeps --nodigest ./cupswrapperMFC7860DW.rpm
     rm mfc7860dwlpr.rpm cupswrapperMFC7860DW.rpm
     dnf clean all
 EOF
