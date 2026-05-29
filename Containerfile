@@ -65,6 +65,10 @@ RUN <<EOF
     curl -o cupswrapperMFC7860DW.rpm https://download.brother.com/pub/com/linux/linux/dlf/cupswrapperMFC7860DW-2.0.4-2.i386.rpm
     rpm -ihv --nodeps --nodigest ./mfc7860dwlpr.rpm
     rpm -ihv --nodeps --nodigest ./cupswrapperMFC7860DW.rpm
+    # Run cupswrapper setup to generate PPD and CUPS filter files.
+    # The script's post-install runs backgrounded and gets killed before finishing.
+    # Run it directly here, ignoring errors from lpadmin/service restart (no CUPS in build).
+    bash /usr/local/Brother/Printer/MFC7860DW/cupswrapper/cupswrapperMFC7860DW-2.0.4 || true
     rm mfc7860dwlpr.rpm cupswrapperMFC7860DW.rpm
     dnf clean all
 EOF
