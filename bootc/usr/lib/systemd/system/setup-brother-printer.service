@@ -1,0 +1,12 @@
+[Unit]
+Description=Add Brother MFC-7860DW printer to CUPS
+Requires=cups.service
+After=cups.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/lpadmin -p MFC-7860DW -E -v "dnssd://Brother%%20MFC-7860DW._pdl-datastream._tcp.local/" -m "drv:///brlaser.drv/br7860d.ppd" -o PageSize=Letter
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

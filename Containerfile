@@ -85,20 +85,9 @@ RUN <<EOF
     dnf clean all
 EOF
 
-# Add Brother MFC-7860DW printer to CUPS
 RUN <<EOF
     set -euxo pipefail
-    cupsd
-    lpadmin -p MFC-7860DW -E \
-        -v "dnssd://Brother%20MFC-7860DW._pdl-datastream._tcp.local/" \
-        -m "drv:///brlaser.drv/br7860d.ppd" \
-        -o PageSize=Letter
-    kill $(cat /var/run/cups/cupsd.pid)
-EOF
-
-RUN <<EOF
-    set -euxo pipefail
-    systemctl enable sshd lm_sensors libvirtd.socket libvirtd.service docker
+    systemctl enable sshd lm_sensors libvirtd.socket libvirtd.service docker setup-brother-printer
     systemctl set-default graphical.target
     rm /usr/lib/systemd/system/bootc-fetch-apply-updates.service
     rm /usr/lib/systemd/system/bootc-fetch-apply-updates.timer
