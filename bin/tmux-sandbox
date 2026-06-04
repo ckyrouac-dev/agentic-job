@@ -408,7 +408,7 @@ cmd_create() {
     #   (required because --no-tty disables the terminal).
     echo "Creating OpenShell sandbox '$name' (image: $SANDBOX_IMAGE)..."
     echo "Pulling image and starting sandbox..."
-    openshell sandbox create --name "$name" --from "$SANDBOX_IMAGE" --policy "$SANDBOX_POLICY" --provider vertex --auto-providers --no-tty -- sleep infinity &
+    openshell sandbox create --name "$name" --from "$SANDBOX_IMAGE" --policy "$SANDBOX_POLICY" --provider vertex-local --no-tty -- sleep infinity &
     echo $! > "$sandbox_dir/pid"
     disown
 
@@ -498,13 +498,14 @@ cmd_create() {
     # CLI --prompt takes priority over SANDBOX_INITIAL_PROMPT env var.
     # When restoring a previous session (no prompt given), use --continue.
     local prompt="${initial_prompt:-${SANDBOX_INITIAL_PROMPT:-}}"
-    local claude_cmd="claude --dangerously-skip-permissions"
+    local claude_env="ANTHROPIC_BASE_URL='https://inference.local' ANTHROPIC_API_KEY=unused CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1"
+    local claude_cmd="$claude_env claude --bare --dangerously-skip-permissions"
     if [[ -n "$prompt" ]]; then
         local escaped_prompt
         escaped_prompt=$(printf '%q' "$prompt")
-        claude_cmd="claude --dangerously-skip-permissions $escaped_prompt"
+        claude_cmd="$claude_env claude --dangerously-skip-permissions $escaped_prompt"
     elif [[ -d "$SESSION_STATE_DIR/$name/projects" ]]; then
-        claude_cmd="claude --continue --dangerously-skip-permissions"
+        claude_cmd="$claude_env claude --continue --dangerously-skip-permissions"
     fi
     tmux send-keys -t "$session:1.2" \
         "${shell_init} cd '$primary_dir' && $claude_cmd" Enter
@@ -600,7 +601,7 @@ cmd_resume() {
         "$connect_cmd" Enter
     sleep 0.5
     tmux send-keys -t "$session:1.2" \
-        "${shell_init} cd '$primary_dir' && claude --continue --dangerously-skip-permissions" Enter
+        "${shell_init} cd '$primary_dir' && ANTHROPIC_BASE_URL='https://inference.local' ANTHROPIC_API_KEY=unused CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1 claude --continue --dangerously-skip-permissions" Enter
 
     # Focus Claude pane
     tmux select-pane -t "$session:1.2"
