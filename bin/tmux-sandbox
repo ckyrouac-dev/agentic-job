@@ -399,16 +399,19 @@ cmd_create() {
     done <<< "$selected"
     echo "$selected" > "$sandbox_dir/projects"
 
+    # Ensure a GitHub provider exists so the sandbox can access GitHub.
+    # Uses --from-existing to discover the token from gh CLI auth state.
+    # Runs before sandbox create; harmless if it already exists.
+    openshell provider create --name github --type github --from-existing 2>/dev/null || true
+
     # Create OpenShell sandbox (non-interactive, keep alive).
     #
-    # --provider vertex: attach Vertex AI credentials (ADC, OAuth, project config).
-    #   The CLI auto-discovers credentials from the local environment and
-    #   registers the provider after the gateway is running.
-    # --auto-providers: skip interactive confirmation for provider creation
-    #   (required because --no-tty disables the terminal).
+    # --provider vertex-local: attach Vertex AI credentials for the inference proxy.
+    # --provider github: inject GitHub token (created above) so gh/git work inside the sandbox.
+    # --no-tty: skip interactive prompts.
     echo "Creating OpenShell sandbox '$name' (image: $SANDBOX_IMAGE)..."
     echo "Pulling image and starting sandbox..."
-    openshell sandbox create --name "$name" --from "$SANDBOX_IMAGE" --policy "$SANDBOX_POLICY" --provider vertex-local --no-tty -- sleep infinity &
+    openshell sandbox create --name "$name" --from "$SANDBOX_IMAGE" --policy "$SANDBOX_POLICY" --provider vertex-local --provider github --no-tty -- sleep infinity &
     echo $! > "$sandbox_dir/pid"
     disown
 
