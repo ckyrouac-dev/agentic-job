@@ -460,7 +460,7 @@ cmd_create() {
 
         # Upload .git directory (excluded by default gitignore filtering)
         if [[ -d "$project_root/.git" ]]; then
-            openshell sandbox upload --no-git-ignore "$name" "$project_root/.git" "$SANDBOX_MOUNT/$project/.git"
+            openshell sandbox upload --no-git-ignore "$name" "$project_root/.git" "$SANDBOX_MOUNT/$project"
         fi
 
         # Upload .claude directory if present (gitignored, so excluded from main upload)
@@ -731,7 +731,7 @@ cmd_add() {
 
         # Upload .git directory (excluded by default gitignore filtering)
         if [[ -d "$project_root/.git" ]]; then
-            openshell sandbox upload --no-git-ignore "$name" "$project_root/.git" "$SANDBOX_MOUNT/$project/.git"
+            openshell sandbox upload --no-git-ignore "$name" "$project_root/.git" "$SANDBOX_MOUNT/$project"
         fi
 
         # Upload .claude directory if present (gitignored, so excluded from main upload)
