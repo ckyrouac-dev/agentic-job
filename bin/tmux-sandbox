@@ -400,9 +400,20 @@ cmd_create() {
     echo "$selected" > "$sandbox_dir/projects"
 
     # Ensure a GitHub provider exists so the sandbox can access GitHub.
-    # Uses --from-existing to discover the token from gh CLI auth state.
-    # Runs before sandbox create; harmless if it already exists.
-    openshell provider create --name github --type github --from-existing 2>/dev/null || true
+    # Reads the token from `gh auth token` and registers it as the api_token
+    # credential. Creates or updates the provider each time to pick up token
+    # rotations. Silently skipped if gh is not authenticated.
+    if command -v gh >/dev/null 2>&1; then
+        local gh_token
+        gh_token="$(gh auth token 2>/dev/null)" || true
+        if [[ -n "$gh_token" ]]; then
+            if openshell provider get github >/dev/null 2>&1; then
+                openshell provider update github --credential "api_token=$gh_token" 2>/dev/null || true
+            else
+                openshell provider create --name github --type github --credential "api_token=$gh_token" 2>/dev/null || true
+            fi
+        fi
+    fi
 
     # Create OpenShell sandbox (non-interactive, keep alive).
     #
