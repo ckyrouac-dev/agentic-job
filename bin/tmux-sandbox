@@ -141,6 +141,14 @@ upload_credentials() {
         fi
     done
 
+    # Map the GitHub provider's api_token to the env var gh/git expect.
+    # The provider injects api_token as an opaque proxy reference
+    # (openshell:resolve:env:...) — not the real token. The proxy resolves
+    # it to the actual credential when intercepting outbound HTTP requests.
+    # gh won't attempt requests without GITHUB_TOKEN set, so we alias it.
+    # See NVIDIA/OpenShell#1423 for upstream work to automate this mapping.
+    echo 'export GITHUB_TOKEN="${api_token:-}"' >> "$env_file"
+
     # Upload env file
     openshell sandbox upload "$name" "$env_file" "$SANDBOX_MOUNT" 2>/dev/null || true
 
