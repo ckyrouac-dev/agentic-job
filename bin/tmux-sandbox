@@ -428,10 +428,11 @@ cmd_create() {
     #
     # --provider vertex-local: attach Vertex AI credentials for the inference proxy.
     # --provider github: inject GitHub token (created above) so gh/git work inside the sandbox.
+    # --allow-containers: permit running podman/OCI containers inside the sandbox.
     # --no-tty: skip interactive prompts.
     echo "Creating OpenShell sandbox '$name' (image: $SANDBOX_IMAGE)..."
     echo "Pulling image and starting sandbox..."
-    $OPENSHELL sandbox create --name "$name" --from "$SANDBOX_IMAGE" --policy "$SANDBOX_POLICY" --provider vertex-local --provider github --no-tty -- sleep infinity &
+    $OPENSHELL sandbox create --name "$name" --from "$SANDBOX_IMAGE" --policy "$SANDBOX_POLICY" --provider vertex-local --provider github --allow-containers --no-tty -- sleep infinity &
     echo $! > "$sandbox_dir/pid"
     disown
 
