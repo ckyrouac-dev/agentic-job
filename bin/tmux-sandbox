@@ -27,6 +27,7 @@ SANDBOX_MOUNT="/sandbox"
 SANDBOX_ENV_FILE="$SANDBOX_MOUNT/.sandbox-env"
 SANDBOX_POLICY="$REPO_DIR/dotconfig/openshell/sandbox-policy.yaml"
 SANDBOX_IMAGE="quay.io/ckyrouac/sandbox:latest"
+OPENSHELL="$HOME/.local/bin/openshell"
 SESSION_STATE_DIR="$SANDBOXES_DIR/.claude-sessions"
 
 # ─── Usage ──────────────────────────────────────────────────────────────────
@@ -78,7 +79,7 @@ sandbox_ssh_cmd() {
         "-o ConnectTimeout=10" \
         "-o ServerAliveInterval=30" \
         "-o ServerAliveCountMax=3" \
-        "-o 'ProxyCommand=openshell ssh-proxy --gateway-name openshell --name $name'" \
+        "-o 'ProxyCommand=$OPENSHELL ssh-proxy --gateway-name openshell --name $name'" \
         "sandbox@openshell-$name"
 }
 
@@ -93,7 +94,7 @@ sandbox_ssh() {
         -o ConnectTimeout=10 \
         -o ServerAliveInterval=30 \
         -o ServerAliveCountMax=3 \
-        -o "ProxyCommand=openshell ssh-proxy --gateway-name openshell --name $name" \
+        -o "ProxyCommand=$OPENSHELL ssh-proxy --gateway-name openshell --name $name" \
         "sandbox@openshell-$name" "$@"
 }
 
@@ -150,7 +151,7 @@ upload_credentials() {
     echo 'export GITHUB_TOKEN="${api_token:-}"' >> "$env_file"
 
     # Upload env file
-    openshell sandbox upload "$name" "$env_file" "$SANDBOX_MOUNT" 2>/dev/null || true
+    $OPENSHELL sandbox upload "$name" "$env_file" "$SANDBOX_MOUNT" 2>/dev/null || true
 
     # Ensure every new shell inside the sandbox sources the env file
     # automatically (survives SSH reconnects).
@@ -180,7 +181,7 @@ upload_claude_config() {
     # overwriting it destroys the sandbox's own session state.
     if [[ "${2:-}" == "--include-main-config" ]] && [[ -f "$HOME/.claude.json" ]]; then
         cp "$HOME/.claude.json" "$tmpdir/.claude.json"
-        openshell sandbox upload "$name" "$tmpdir/.claude.json" "$SANDBOX_MOUNT" 2>/dev/null || true
+        $OPENSHELL sandbox upload "$name" "$tmpdir/.claude.json" "$SANDBOX_MOUNT" 2>/dev/null || true
     fi
 
     # ~/.claude/ files — settings, credentials, global CLAUDE.md
@@ -195,7 +196,7 @@ upload_claude_config() {
         done
     fi
 
-    openshell sandbox upload "$name" "$tmpdir/.claude" "$SANDBOX_MOUNT" 2>/dev/null || true
+    $OPENSHELL sandbox upload "$name" "$tmpdir/.claude" "$SANDBOX_MOUNT" 2>/dev/null || true
 
     rm -rf "$tmpdir"
 
@@ -239,13 +240,13 @@ save_session_state() {
     # Download session-critical directories and files
     for subdir in projects file-history todos; do
         if sandbox_ssh "$name" "test -d ~/.claude/$subdir" 2>/dev/null; then
-            openshell sandbox download "$name" "/sandbox/.claude/$subdir" "$state_dir/$subdir" 2>/dev/null \
+            $OPENSHELL sandbox download "$name" "/sandbox/.claude/$subdir" "$state_dir/$subdir" 2>/dev/null \
                 || echo "Warning: failed to download $subdir" >&2
         fi
     done
 
     # Download .claude.json (has session references)
-    openshell sandbox download "$name" "/sandbox/.claude.json" "$state_dir/.claude.json" 2>/dev/null \
+    $OPENSHELL sandbox download "$name" "/sandbox/.claude.json" "$state_dir/.claude.json" 2>/dev/null \
         || echo "Warning: failed to download .claude.json" >&2
 
     # Save project list for non-interactive recreate
@@ -277,14 +278,14 @@ restore_session_state() {
     # Upload session directories
     for subdir in projects file-history todos; do
         if [[ -d "$state_dir/$subdir" ]]; then
-            openshell sandbox upload "$name" "$state_dir/$subdir" "/sandbox/.claude/$subdir" 2>/dev/null \
+            $OPENSHELL sandbox upload "$name" "$state_dir/$subdir" "/sandbox/.claude/$subdir" 2>/dev/null \
                 || echo "Warning: failed to upload $subdir" >&2
         fi
     done
 
     # Upload .claude.json (overwrite the host config with sandbox's saved config)
     if [[ -f "$state_dir/.claude.json" ]]; then
-        openshell sandbox upload "$name" "$state_dir/.claude.json" "/sandbox/.claude.json" 2>/dev/null \
+        $OPENSHELL sandbox upload "$name" "$state_dir/.claude.json" "/sandbox/.claude.json" 2>/dev/null \
             || echo "Warning: failed to upload .claude.json" >&2
     fi
 
@@ -415,10 +416,10 @@ cmd_create() {
         local gh_token
         gh_token="$(gh auth token 2>/dev/null)" || true
         if [[ -n "$gh_token" ]]; then
-            if openshell provider get github >/dev/null 2>&1; then
-                openshell provider update github --credential "api_token=$gh_token" 2>/dev/null || true
+            if $OPENSHELL provider get github >/dev/null 2>&1; then
+                $OPENSHELL provider update github --credential "api_token=$gh_token" 2>/dev/null || true
             else
-                openshell provider create --name github --type github --credential "api_token=$gh_token" 2>/dev/null || true
+                $OPENSHELL provider create --name github --type github --credential "api_token=$gh_token" 2>/dev/null || true
             fi
         fi
     fi
@@ -430,7 +431,7 @@ cmd_create() {
     # --no-tty: skip interactive prompts.
     echo "Creating OpenShell sandbox '$name' (image: $SANDBOX_IMAGE)..."
     echo "Pulling image and starting sandbox..."
-    openshell sandbox create --name "$name" --from "$SANDBOX_IMAGE" --policy "$SANDBOX_POLICY" --provider vertex-local --provider github --no-tty -- sleep infinity &
+    $OPENSHELL sandbox create --name "$name" --from "$SANDBOX_IMAGE" --policy "$SANDBOX_POLICY" --provider vertex-local --provider github --no-tty -- sleep infinity &
     echo $! > "$sandbox_dir/pid"
     disown
 
@@ -453,19 +454,19 @@ cmd_create() {
         local project_root="$PROJECTS_DIR/$project"
 
         echo "Uploading $project..."
-        if ! openshell sandbox upload "$name" "$project_root" "$SANDBOX_MOUNT/$project"; then
+        if ! $OPENSHELL sandbox upload "$name" "$project_root" "$SANDBOX_MOUNT/$project"; then
             echo "Warning: failed to upload $project, skipping" >&2
             continue
         fi
 
         # Upload .git directory (excluded by default gitignore filtering)
         if [[ -d "$project_root/.git" ]]; then
-            openshell sandbox upload --no-git-ignore "$name" "$project_root/.git" "$SANDBOX_MOUNT/$project"
+            $OPENSHELL sandbox upload --no-git-ignore "$name" "$project_root/.git" "$SANDBOX_MOUNT/$project"
         fi
 
         # Upload .claude directory if present (gitignored, so excluded from main upload)
         if [[ -d "$project_root/.claude" ]]; then
-            openshell sandbox upload "$name" "$project_root/.claude" "$SANDBOX_MOUNT/$project/.claude"
+            $OPENSHELL sandbox upload "$name" "$project_root/.claude" "$SANDBOX_MOUNT/$project/.claude"
             echo "Uploaded .claude directory to $project"
         fi
         # CLAUDE.md is tracked (not gitignored), so it's already included in the main upload
@@ -474,7 +475,7 @@ cmd_create() {
     done <<< "$selected"
 
     if [[ "$upload_success" -eq 0 ]]; then
-        openshell sandbox delete "$name" 2>/dev/null || true
+        $OPENSHELL sandbox delete "$name" 2>/dev/null || true
         rm -rf "$sandbox_dir"
         die "all project uploads failed"
     fi
@@ -565,7 +566,7 @@ cmd_resume() {
     session="$(tmux_session "$name")"
 
     # Verify sandbox still exists in OpenShell
-    if ! openshell sandbox get "$name" >/dev/null 2>&1; then
+    if ! $OPENSHELL sandbox get "$name" >/dev/null 2>&1; then
         die "OpenShell sandbox '$name' not found — use 'tmux-sandbox delete $name' and recreate"
     fi
 
@@ -665,7 +666,7 @@ cmd_add() {
     fi
 
     # Verify sandbox is running
-    if ! openshell sandbox get "$name" >/dev/null 2>&1; then
+    if ! $OPENSHELL sandbox get "$name" >/dev/null 2>&1; then
         die "OpenShell sandbox '$name' not found — recreate it first"
     fi
 
@@ -724,19 +725,19 @@ cmd_add() {
         local project_root="$PROJECTS_DIR/$project"
 
         echo "Uploading $project..."
-        if ! openshell sandbox upload "$name" "$project_root" "$SANDBOX_MOUNT/$project"; then
+        if ! $OPENSHELL sandbox upload "$name" "$project_root" "$SANDBOX_MOUNT/$project"; then
             echo "Warning: failed to upload $project, skipping" >&2
             continue
         fi
 
         # Upload .git directory (excluded by default gitignore filtering)
         if [[ -d "$project_root/.git" ]]; then
-            openshell sandbox upload --no-git-ignore "$name" "$project_root/.git" "$SANDBOX_MOUNT/$project"
+            $OPENSHELL sandbox upload --no-git-ignore "$name" "$project_root/.git" "$SANDBOX_MOUNT/$project"
         fi
 
         # Upload .claude directory if present (gitignored, so excluded from main upload)
         if [[ -d "$project_root/.claude" ]]; then
-            openshell sandbox upload "$name" "$project_root/.claude" "$SANDBOX_MOUNT/$project/.claude"
+            $OPENSHELL sandbox upload "$name" "$project_root/.claude" "$SANDBOX_MOUNT/$project/.claude"
             echo "Uploaded .claude directory to $project"
         fi
         # CLAUDE.md is tracked (not gitignored), so it's already included in the main upload
@@ -776,7 +777,7 @@ cmd_pull() {
     fi
 
     # Verify sandbox exists
-    if ! openshell sandbox get "$name" >/dev/null 2>&1; then
+    if ! $OPENSHELL sandbox get "$name" >/dev/null 2>&1; then
         die "OpenShell sandbox '$name' not found"
     fi
 
@@ -797,7 +798,7 @@ cmd_pull() {
 
         # Download project from sandbox
         echo "Downloading $project from sandbox..."
-        if ! openshell sandbox download "$name" "$SANDBOX_MOUNT/$project" "$tmpdir/$project"; then
+        if ! $OPENSHELL sandbox download "$name" "$SANDBOX_MOUNT/$project" "$tmpdir/$project"; then
             echo "Warning: failed to download $project, skipping" >&2
             continue
         fi
@@ -957,7 +958,7 @@ cmd_delete() {
     fi
 
     # Delete OpenShell sandbox
-    openshell sandbox delete "$name" 2>/dev/null || true
+    $OPENSHELL sandbox delete "$name" 2>/dev/null || true
 
     # Remove git remotes from host projects
     local projects_file="$sandbox_dir/projects"
@@ -1042,7 +1043,7 @@ cmd_list() {
 
     # Get OpenShell sandbox statuses
     local openshell_status_output=""
-    openshell_status_output="$(openshell sandbox list 2>/dev/null)" || true
+    openshell_status_output="$($OPENSHELL sandbox list 2>/dev/null)" || true
 
     printf "%-20s %-15s %-12s %s\n" "NAME" "OPENSHELL" "TMUX" "PROJECTS"
     printf "%-20s %-15s %-12s %s\n" "----" "---------" "----" "--------"
@@ -1070,7 +1071,7 @@ cmd_list() {
             os_status="running"
         else
             # Try direct check
-            if openshell sandbox get "$name" >/dev/null 2>&1; then
+            if $OPENSHELL sandbox get "$name" >/dev/null 2>&1; then
                 os_status="exists"
             else
                 os_status="absent"
