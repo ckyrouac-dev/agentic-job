@@ -1,6 +1,6 @@
 version: 1
-seccomp:
-  mode: allow_containers
+# seccomp:
+#   mode: allow_containers
 filesystem_policy:
   include_workdir: true
   read_only:
@@ -46,9 +46,6 @@ network_policies:
         protocol: rest
         enforcement: enforce
         access: full
-        oauth:
-          token_env_var: VERTEX_ACCESS_TOKEN
-          header_format: "Bearer {token}"
       - host: oauth2.googleapis.com
         port: 443
       - host: registry.npmjs.org
@@ -109,6 +106,28 @@ network_policies:
       - path: /usr/local/bin/claude
       - path: /usr/bin/node
       - path: /usr/bin/node-22
+  container_registries:
+    name: container-registries
+    endpoints:
+      - host: quay.io
+        port: 443
+      - host: "*.quay.io"
+        port: 443
+      - host: docker.io
+        port: 443
+      - host: "*.docker.io"
+        port: 443
+      - host: registry-1.docker.io
+        port: 443
+      - host: ghcr.io
+        port: 443
+      - host: "*.ghcr.io"
+        port: 443
+    binaries:
+      - path: /usr/bin/podman
+      - path: /usr/bin/crun
+      - path: /usr/bin/conmon
+      - path: /usr/bin/curl
   atlassian_rovo_mcp:
     name: atlassian-rovo-mcp
     endpoints:
