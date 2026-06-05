@@ -1,0 +1,49 @@
+id: atlassian-mcp
+display_name: Atlassian MCP
+description: Atlassian MCP server with OAuth2 refresh token support
+category: knowledge
+credentials:
+  - name: access_token
+    description: Atlassian OAuth2 access token
+    env_vars:
+      - ATLASSIAN_MCP_ACCESS_TOKEN
+    required: true
+    auth_style: bearer
+    header_name: authorization
+    refresh:
+      strategy: oauth2_refresh_token
+      token_url: https://cf.mcp.atlassian.com/v1/token
+      scopes: []
+      refresh_before_seconds: 300
+      max_lifetime_seconds: 3600
+      material:
+        - name: client_id
+          description: Atlassian OAuth2 client ID
+          required: true
+          secret: false
+        - name: client_secret
+          description: Atlassian OAuth2 client secret
+          required: true
+          secret: true
+        - name: refresh_token
+          description: Atlassian OAuth2 refresh token
+          required: true
+          secret: true
+endpoints:
+  - host: mcp.atlassian.com
+    port: 443
+    protocol: rest
+    enforcement: enforce
+    access: full
+  - host: cf.mcp.atlassian.com
+    port: 443
+    protocol: rest
+    enforcement: enforce
+    access: full
+binaries:
+  - /usr/local/bin/claude
+  - /usr/bin/node
+  - /usr/bin/node-22
+discovery:
+  credentials:
+    - access_token

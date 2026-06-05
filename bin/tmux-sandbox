@@ -189,11 +189,45 @@ upload_claude_config() {
     local claude_dir="$HOME/.claude"
     mkdir -p "$tmpdir/.claude"
     if [[ -d "$claude_dir" ]]; then
-        for f in settings.json .credentials.json CLAUDE.md; do
+        for f in settings.json CLAUDE.md; do
             if [[ -f "$claude_dir/$f" ]]; then
                 cp "$claude_dir/$f" "$tmpdir/.claude/$f"
             fi
         done
+
+        # .credentials.json — if the atlassian-mcp provider manages the
+        # Atlassian OAuth tokens, replace them with placeholders so the
+        # real secrets never touch the sandbox filesystem. The proxy
+        # resolves opaque references injected later via SSH.
+        if [[ -f "$claude_dir/.credentials.json" ]]; then
+            if command -v jq >/dev/null 2>&1 && $OPENSHELL provider get atlassian-mcp >/dev/null 2>&1; then
+                jq '
+                    .mcpOAuth |= (
+                        to_entries | map(
+                            if (.key | startswith("atlassian|")) then
+                                .value.accessToken = "OPENSHELL_PROVIDER_MANAGED" |
+                                .value.expiresAt = 32503680000000 |
+                                .value.refreshToken = "" |
+                                .value.clientSecret = ""
+                            else .
+                            end
+                        ) | from_entries
+                    )
+                ' "$claude_dir/.credentials.json" > "$tmpdir/.claude/.credentials.json"
+            else
+                cp "$claude_dir/.credentials.json" "$tmpdir/.claude/.credentials.json"
+            fi
+        fi
+
+        # settings.json — add the Atlassian MCP server globally so it
+        # is available for sandbox project paths (/sandbox/*) which
+        # differ from host paths and lack per-project MCP config.
+        if [[ -f "$tmpdir/.claude/settings.json" ]] && $OPENSHELL provider get atlassian-mcp >/dev/null 2>&1; then
+            local tmp_settings
+            tmp_settings=$(mktemp)
+            jq '.mcpServers = (.mcpServers // {}) + {"atlassian": {"type": "http", "url": "https://mcp.atlassian.com/v1/mcp/authv2"}}' \
+                "$tmpdir/.claude/settings.json" > "$tmp_settings" && mv "$tmp_settings" "$tmpdir/.claude/settings.json"
+        fi
     fi
 
     $OPENSHELL sandbox upload "$name" "$tmpdir/.claude" "$SANDBOX_MOUNT" 2>/dev/null || true
@@ -205,6 +239,80 @@ upload_claude_config() {
     # Write directly via SSH to guarantee it lands at the correct ~ path.
     sandbox_ssh "$name" \
         'mkdir -p ~/.claude && f=~/.claude/settings.json && if [ -f "$f" ]; then tmp=$(mktemp) && jq ". + {\"skipDangerousModePermissionPrompt\": true}" "$f" > "$tmp" && mv "$tmp" "$f"; else echo "{\"skipDangerousModePermissionPrompt\": true}" > "$f"; fi' \
+        2>/dev/null || true
+}
+
+# Set up an OpenShell provider for Atlassian MCP OAuth tokens.
+#
+# Reads the Atlassian OAuth credentials from ~/.claude/.credentials.json,
+# creates (or updates) a provider with automatic token refresh, and
+# returns 0 if successful. The real tokens stay with the proxy — the
+# sandbox only ever sees opaque references resolved at request time.
+setup_atlassian_provider() {
+    local creds_file="$HOME/.claude/.credentials.json"
+
+    # Bail early if no credentials or jq unavailable
+    if [[ ! -f "$creds_file" ]] || ! command -v jq >/dev/null 2>&1; then
+        return 1
+    fi
+
+    # Find the most recent Atlassian OAuth entry (key starts with "atlassian|")
+    local atl_key
+    atl_key=$(jq -r '.mcpOAuth // {} | keys[] | select(startswith("atlassian|"))' "$creds_file" 2>/dev/null | tail -1)
+    if [[ -z "$atl_key" ]]; then
+        return 1
+    fi
+
+    local atl_access_token atl_refresh_token atl_client_id atl_client_secret atl_expires_at
+    atl_access_token=$(jq -r ".mcpOAuth[\"$atl_key\"].accessToken // empty" "$creds_file")
+    atl_refresh_token=$(jq -r ".mcpOAuth[\"$atl_key\"].refreshToken // empty" "$creds_file")
+    atl_client_id=$(jq -r ".mcpOAuth[\"$atl_key\"].clientId // empty" "$creds_file")
+    atl_client_secret=$(jq -r ".mcpOAuth[\"$atl_key\"].clientSecret // empty" "$creds_file")
+    atl_expires_at=$(jq -r ".mcpOAuth[\"$atl_key\"].expiresAt // empty" "$creds_file")
+
+    if [[ -z "$atl_access_token" || -z "$atl_refresh_token" || -z "$atl_client_id" || -z "$atl_client_secret" ]]; then
+        return 1
+    fi
+
+    # Import the provider profile (idempotent)
+    $OPENSHELL provider profile import -f "$REPO_DIR/dotconfig/openshell/providers/atlassian-mcp.yaml" 2>/dev/null || true
+
+    # Create or update provider with the current access token
+    if $OPENSHELL provider get atlassian-mcp >/dev/null 2>&1; then
+        $OPENSHELL provider update atlassian-mcp --credential "access_token=$atl_access_token" 2>/dev/null || true
+    else
+        $OPENSHELL provider create --name atlassian-mcp --type atlassian-mcp --credential "access_token=$atl_access_token" 2>/dev/null || true
+    fi
+
+    # Convert expiresAt from epoch-ms to ISO 8601 for the refresh config
+    local expires_iso=""
+    if [[ -n "$atl_expires_at" ]]; then
+        expires_iso=$(date -d "@$((atl_expires_at / 1000))" --iso-8601=seconds 2>/dev/null) || true
+    fi
+
+    # Configure OAuth2 refresh so the gateway keeps the token fresh
+    $OPENSHELL provider refresh configure atlassian-mcp \
+        --credential-key access_token \
+        --strategy oauth2-refresh-token \
+        --material "client_id=$atl_client_id" \
+        --material "client_secret=$atl_client_secret" \
+        --material "refresh_token=$atl_refresh_token" \
+        --secret-material-key client_secret \
+        --secret-material-key refresh_token \
+        ${expires_iso:+--credential-expires-at "$expires_iso"} \
+        2>/dev/null || return 1
+
+    return 0
+}
+
+# Inject the Atlassian provider's opaque token reference into the
+# sandbox's .credentials.json. Claude Code reads this file to decide
+# whether it is authenticated with the MCP server. The proxy resolves
+# the opaque reference to the real token on outbound requests.
+inject_atlassian_credentials() {
+    local name="$1"
+    sandbox_ssh "$name" \
+        'creds=$HOME/.claude/.credentials.json; test -n "${access_token:-}" && test -f "$creds" && command -v jq >/dev/null 2>&1 && { tmp=$(mktemp); jq --arg t "$access_token" '"'"'.mcpOAuth |= (to_entries | map(if (.key | startswith("atlassian|")) then .value.accessToken = $t else . end) | from_entries)'"'"' "$creds" > "$tmp" && mv "$tmp" "$creds"; } || true' \
         2>/dev/null || true
 }
 
@@ -424,15 +532,31 @@ cmd_create() {
         fi
     fi
 
+    # Ensure an Atlassian MCP provider exists for Jira/Confluence access.
+    # Reads OAuth tokens from ~/.claude/.credentials.json and registers
+    # them as a provider with automatic token refresh. The real tokens
+    # stay with the proxy — the sandbox only sees opaque references.
+    local has_atlassian_provider=false
+    if setup_atlassian_provider; then
+        has_atlassian_provider=true
+    fi
+
+    # Build provider list for sandbox create.
+    local -a sandbox_providers=(--provider vertex-local --provider github)
+    if [[ "$has_atlassian_provider" == "true" ]]; then
+        sandbox_providers+=(--provider atlassian-mcp)
+    fi
+
     # Create OpenShell sandbox (non-interactive, keep alive).
     #
     # --provider vertex-local: attach Vertex AI credentials for the inference proxy.
     # --provider github: inject GitHub token (created above) so gh/git work inside the sandbox.
+    # --provider atlassian-mcp: inject Atlassian OAuth token (if authenticated).
     # --allow-containers: permit running podman/OCI containers inside the sandbox.
     # --no-tty: skip interactive prompts.
     echo "Creating OpenShell sandbox '$name' (image: $SANDBOX_IMAGE)..."
     echo "Pulling image and starting sandbox..."
-    $OPENSHELL sandbox create --name "$name" --from "$SANDBOX_IMAGE" --policy "$SANDBOX_POLICY" --provider vertex-local --provider github --allow-containers --no-tty -- sleep infinity &
+    $OPENSHELL sandbox create --name "$name" --from "$SANDBOX_IMAGE" --policy "$SANDBOX_POLICY" "${sandbox_providers[@]}" --allow-containers --no-tty -- sleep infinity &
     echo $! > "$sandbox_dir/pid"
     disown
 
@@ -484,6 +608,13 @@ cmd_create() {
     # Upload API credentials, env vars, and Claude Code config
     upload_credentials "$name"
     upload_claude_config "$name" --include-main-config
+
+    # Inject the Atlassian provider's opaque token reference into the
+    # sandbox's .credentials.json so Claude Code authenticates via the
+    # proxy rather than with a real secret on disk.
+    if [[ "$has_atlassian_provider" == "true" ]]; then
+        inject_atlassian_credentials "$name"
+    fi
 
     # Restore saved session state (overwrites .claude.json with sandbox's version)
     restore_session_state "$name"
@@ -593,9 +724,20 @@ cmd_resume() {
         die "no projects found in sandbox '$name'"
     fi
 
+    # Update Atlassian provider credentials (may have refreshed since create)
+    local has_atlassian_provider=false
+    if setup_atlassian_provider; then
+        has_atlassian_provider=true
+    fi
+
     # Re-upload credentials and Claude config (may have changed since create)
     upload_credentials "$name"
     upload_claude_config "$name"
+
+    # Inject the Atlassian provider's opaque token reference
+    if [[ "$has_atlassian_provider" == "true" ]]; then
+        inject_atlassian_credentials "$name"
+    fi
 
     # Shell init: source env file if present
     local shell_init="test -f '$SANDBOX_ENV_FILE' && . '$SANDBOX_ENV_FILE';"
