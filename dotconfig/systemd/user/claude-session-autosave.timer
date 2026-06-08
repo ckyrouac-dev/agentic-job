@@ -1,0 +1,17 @@
+[Unit]
+Description=Periodically autosave Claude session state from running sandboxes
+Documentation=man:tmux-sandbox(1)
+
+[Timer]
+# First run 30 seconds after the user session starts (gives sandboxes time to
+# become reachable before the first save attempt).
+OnBootSec=30s
+# Subsequent runs every 30 seconds while the session is active.
+OnUnitActiveSec=30s
+Unit=claude-session-autosave.service
+# Persist the last-run timestamp so the timer fires promptly after a reboot
+# even if the usual boot delay has not elapsed yet.
+Persistent=true
+
+[Install]
+WantedBy=timers.target
