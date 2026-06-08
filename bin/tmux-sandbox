@@ -408,7 +408,7 @@ cmd_create() {
     #   (required because --no-tty disables the terminal).
     echo "Creating OpenShell sandbox '$name' (image: $SANDBOX_IMAGE)..."
     echo "Pulling image and starting sandbox..."
-    openshell sandbox create --name "$name" --from "$SANDBOX_IMAGE" --policy "$SANDBOX_POLICY" --provider vertex-local --auto-providers --no-tty -- sleep infinity &
+    openshell sandbox create --name "$name" --from "$SANDBOX_IMAGE" --policy "$SANDBOX_POLICY" --provider vertex-local --auto-providers --allow-containers --no-tty -- sleep infinity &
     echo $! > "$sandbox_dir/pid"
     disown
 
