@@ -4,11 +4,10 @@
   "name": "All Windows + Save/Restore Window Positions",
   "settings-schema": "org.gnome.shell.extensions.all-windows-srwp",
   "shell-version": [
-    "46",
-    "47",
-    "48"
+    "49",
+    "50"
   ],
   "url": "https://github.com/jkavery/all-windows",
   "uuid": "all-windows-srwp@jkavery.github.io",
-  "version": 8
+  "version": 9
 }
