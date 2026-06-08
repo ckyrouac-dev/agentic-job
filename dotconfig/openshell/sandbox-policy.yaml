@@ -35,30 +35,49 @@ network_policies:
         access: full
       - host: statsig.anthropic.com
         port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-write
       - host: sentry.io
-        port: 443
-      - host: raw.githubusercontent.com
-        port: 443
-      - host: platform.claude.com
-        port: 443
-      - host: aiplatform.googleapis.com
         port: 443
         protocol: rest
         enforcement: enforce
         access: read-write
-      - host: global-aiplatform.googleapis.com
+      - host: raw.githubusercontent.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-write
+      - host: platform.claude.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-write
+      - host: aiplatform.googleapis.com
         port: 443
         protocol: rest
         enforcement: enforce
         access: read-write
       - host: oauth2.googleapis.com
         port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-write
       - host: registry.npmjs.org
         port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-write
       - host: testing-farm.io
         port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-write
       - host: artifacts.dev.testing-farm.io
         port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-write
     binaries:
       - path: /usr/local/bin/claude
       - path: /usr/bin/opencode

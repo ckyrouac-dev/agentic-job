@@ -124,18 +124,16 @@ upload_credentials() {
     # No browser in the sandbox — print OAuth URLs for manual copy-paste
     echo 'export BROWSER=echo' >> "$env_file"
 
-    # Vertex AI configuration — always use Vertex as the backend.
-    echo 'export CLAUDE_CODE_USE_VERTEX=1' >> "$env_file"
-    echo 'export CLOUD_ML_REGION="global"' >> "$env_file"
+    # vertex-local provider: the OpenShell gateway proxies Vertex AI
+    # requests via a local inference endpoint. Claude connects to
+    # inference.local (resolved by the gateway) with a dummy API key;
+    # real credentials are injected by the provider transparently.
+    echo 'export ANTHROPIC_BASE_URL="https://inference.local"' >> "$env_file"
+    echo 'export ANTHROPIC_API_KEY=unused' >> "$env_file"
+    echo 'export CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1' >> "$env_file"
 
-    # Write env vars (only if set).
-    #
-    # API credentials (ANTHROPIC_API_KEY, Vertex ADC/OAuth) are handled by
-    # OpenShell providers via --provider/--auto-providers on sandbox create,
-    # so the proxy resolves them without exposing real secrets to the
-    # sandboxed process. Only non-secret config and credentials that can't
-    # use provider auto-discovery (generic type) are uploaded here.
-    for var in ANTHROPIC_MODEL ANTHROPIC_VERTEX_PROJECT_ID; do
+    # Write optional env vars (only if set on the host).
+    for var in ANTHROPIC_MODEL; do
         if [[ -n "${!var:-}" ]]; then
             echo "export $var='${!var}'" >> "$env_file"
         fi
@@ -403,14 +401,14 @@ cmd_create() {
 
     # Create OpenShell sandbox (non-interactive, keep alive).
     #
-    # --provider redhat-gcp: attach Red Hat GCP credentials for Vertex AI.
+    # --provider vertex-local: attach Vertex AI credentials (ADC, OAuth, project config).
     #   The CLI auto-discovers credentials from the local environment and
     #   registers the provider after the gateway is running.
     # --auto-providers: skip interactive confirmation for provider creation
     #   (required because --no-tty disables the terminal).
     echo "Creating OpenShell sandbox '$name' (image: $SANDBOX_IMAGE)..."
     echo "Pulling image and starting sandbox..."
-    openshell sandbox create --name "$name" --from "$SANDBOX_IMAGE" --policy "$SANDBOX_POLICY" --provider redhat-gcp --auto-providers --no-tty -- sleep infinity &
+    openshell sandbox create --name "$name" --from "$SANDBOX_IMAGE" --policy "$SANDBOX_POLICY" --provider vertex-local --auto-providers --no-tty -- sleep infinity &
     echo $! > "$sandbox_dir/pid"
     disown
 
@@ -500,13 +498,13 @@ cmd_create() {
     # CLI --prompt takes priority over SANDBOX_INITIAL_PROMPT env var.
     # When restoring a previous session (no prompt given), use --continue.
     local prompt="${initial_prompt:-${SANDBOX_INITIAL_PROMPT:-}}"
-    local claude_cmd="claude --dangerously-skip-permissions"
+    local claude_cmd="claude --bare --dangerously-skip-permissions"
     if [[ -n "$prompt" ]]; then
         local escaped_prompt
         escaped_prompt=$(printf '%q' "$prompt")
-        claude_cmd="claude --dangerously-skip-permissions $escaped_prompt"
+        claude_cmd="claude --bare --dangerously-skip-permissions $escaped_prompt"
     elif [[ -d "$SESSION_STATE_DIR/$name/projects" ]]; then
-        claude_cmd="claude --continue --dangerously-skip-permissions"
+        claude_cmd="claude --bare --continue --dangerously-skip-permissions"
     fi
     tmux send-keys -t "$session:1.2" \
         "${shell_init} cd '$primary_dir' && $claude_cmd" Enter
@@ -602,7 +600,7 @@ cmd_resume() {
         "$connect_cmd" Enter
     sleep 0.5
     tmux send-keys -t "$session:1.2" \
-        "${shell_init} cd '$primary_dir' && claude --continue --dangerously-skip-permissions" Enter
+        "${shell_init} cd '$primary_dir' && claude --bare --continue --dangerously-skip-permissions" Enter
 
     # Focus Claude pane
     tmux select-pane -t "$session:1.2"
