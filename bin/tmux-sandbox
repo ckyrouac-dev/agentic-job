@@ -425,6 +425,10 @@ cmd_create() {
         sleep 1
     done
 
+    # Ensure the sandbox container restarts automatically after a host reboot.
+    # Requires loginctl enable-linger for rootless podman.
+    podman update --restart=always "openshell-sandbox-$name" >/dev/null 2>&1 || true
+
     # Upload each selected project into the sandbox
     local upload_success=0
     while IFS= read -r project; do
@@ -544,6 +548,22 @@ cmd_resume() {
     # Verify sandbox still exists in OpenShell
     if ! openshell sandbox get "$name" >/dev/null 2>&1; then
         die "OpenShell sandbox '$name' not found — use 'tmux-sandbox delete $name' and recreate"
+    fi
+
+    # Start the container if it was stopped (e.g., after a host reboot)
+    local container="openshell-sandbox-$name"
+    if podman inspect --format '{{.State.Status}}' "$container" 2>/dev/null | grep -q exited; then
+        echo "Starting stopped container..."
+        podman start "$container" >/dev/null
+        # Wait for sandbox to become reachable
+        local retries=0
+        while ! sandbox_ssh "$name" true >/dev/null 2>&1; do
+            retries=$((retries + 1))
+            if [[ "$retries" -gt 60 ]]; then
+                die "timed out waiting for sandbox '$name' to start"
+            fi
+            sleep 1
+        done
     fi
 
     # If tmux session already exists, just switch to it
