@@ -154,6 +154,17 @@ network_policies:
       - path: /usr/bin/crun
       - path: /usr/bin/conmon
       - path: /usr/bin/curl
+  host_libvirt:
+    name: host-libvirt
+    endpoints:
+      - host: host.openshell.internal
+        port: 16509
+        enforcement: enforce
+        access: full
+    binaries:
+      - path: /usr/bin/virsh
+      - path: /usr/bin/virt-install
+      - path: /usr/bin/qemu-img
   atlassian_rovo_mcp:
     name: atlassian-rovo-mcp
     endpoints:
