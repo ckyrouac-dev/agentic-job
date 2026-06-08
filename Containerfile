@@ -93,8 +93,3 @@ RUN <<EOF
     rm /usr/lib/systemd/system/bootc-fetch-apply-updates.timer
     rm /usr/lib/systemd/system/default.target.wants/bootc-fetch-apply-updates.timer
 EOF
-
-RUN <<EOF
-    set -euxo pipefail
-    curl -LsSf https://raw.githubusercontent.com/NVIDIA/OpenShell/main/install.sh | sh
-EOF
