@@ -797,10 +797,10 @@ cmd_pull() {
         fi
 
         # Download project from sandbox.
-        # openshell download places the source *inside* the destination (like cp),
-        # so download to $tmpdir to create $tmpdir/$project/.
+        # openshell download places the source *at* the destination (like rsync),
+        # so download to $tmpdir/$project to create $tmpdir/$project/.
         echo "Downloading $project from sandbox..."
-        if ! openshell sandbox download "$name" "$SANDBOX_MOUNT/$project" "$tmpdir"; then
+        if ! openshell sandbox download "$name" "$SANDBOX_MOUNT/$project" "$tmpdir/$project"; then
             echo "Warning: failed to download $project, skipping" >&2
             continue
         fi
