@@ -69,3 +69,5 @@ export PATH=/home/chris/projects/rpm-ostree/target/release:$PATH
 if [ -f /run/.toolboxenv ]; then
   export CONTAINER_HOST=unix:///run/user/$UID/podman/podman.sock
 fi
+
+export OPENSHELL_PODMAN_SOCKET=unix:///run/user/$UID/podman/podman.sock
