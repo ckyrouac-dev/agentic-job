@@ -45,7 +45,7 @@ network_policies:
         port: 443
         protocol: rest
         enforcement: enforce
-        access: full
+        access: read-write
       - host: oauth2.googleapis.com
         port: 443
       - host: registry.npmjs.org
@@ -56,6 +56,7 @@ network_policies:
         port: 443
     binaries:
       - path: /usr/local/bin/claude
+      - path: /usr/bin/opencode
       - path: /usr/bin/node
       - path: /usr/bin/node-22
   github_rest_api:
