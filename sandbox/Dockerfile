@@ -76,7 +76,8 @@ RUN mkdir -p /sandbox/.cache/gitstatus && \
     tar -xz -C /sandbox/.cache/gitstatus && \
     chown -R sandbox:sandbox /sandbox/.cache/gitstatus
 
-RUN dnf -y install podman
+RUN dnf -y install podman && \
+    chmod u+s /usr/bin/newuidmap /usr/bin/newgidmap
 
 # Configure podman for rootless operation inside sandbox
 RUN mkdir -p /sandbox/.config/containers && \
@@ -85,6 +86,10 @@ RUN mkdir -p /sandbox/.config/containers && \
     echo 'graphroot = "/sandbox/.local/share/containers/storage"' >> /sandbox/.config/containers/storage.conf && \
     echo 'runroot = "/tmp/containers-user"' >> /sandbox/.config/containers/storage.conf && \
     chown -R sandbox:sandbox /sandbox/.config/containers
+
+RUN <<EOF
+    dnf -y install bcvk
+EOF
 
 # Exec zsh as default interactive shell (OpenShell overrides login shell to bash).
 # Use a wrapper bashrc (not a symlink) that sources the dotfiles bashrc and execs zsh.
