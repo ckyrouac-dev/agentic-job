@@ -46,6 +46,11 @@ network_policies:
         protocol: rest
         enforcement: enforce
         access: read-write
+      - host: global-aiplatform.googleapis.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-write
       - host: oauth2.googleapis.com
         port: 443
       - host: registry.npmjs.org
