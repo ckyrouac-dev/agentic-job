@@ -1,6 +1,4 @@
 version: 1
-seccomp:
-  mode: allow_containers
 filesystem_policy:
   include_workdir: true
   read_only:
