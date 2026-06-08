@@ -9,7 +9,7 @@ ExecStart=/usr/bin/tmux new-session -d
 
 ExecStop=/var/home/chris/.tmux/plugins/tmux-resurrect/scripts/save.sh
 ExecStop=/usr/bin/tmux kill-server
-KillMode=control-group
+KillMode=none
 
 RestartSec=2
 

@@ -125,8 +125,13 @@ reconnect_claude() {
 # Main
 log "--- post-restore hook started ---"
 
+# Log all sessions for debugging restore issues
+all_sessions=$(tmux list-sessions -F "#S" 2>/dev/null)
+log "sessions: ${all_sessions//$'\n'/, }"
+
 found=0
-for session in $(tmux list-sessions -F "#S" 2>/dev/null); do
+while IFS= read -r session; do
+    [[ -n "$session" ]] || continue
     [[ "$session" == sandbox/* ]] || continue
 
     sandbox_name="${session#sandbox/}"
@@ -147,7 +152,7 @@ for session in $(tmux list-sessions -F "#S" 2>/dev/null); do
     else
         reconnect_claude "$session" &
     fi
-done
+done <<< "$all_sessions"
 
 if [[ "$found" -eq 0 ]]; then
     log "no sandbox sessions found"
