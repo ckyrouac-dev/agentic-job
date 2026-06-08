@@ -404,14 +404,14 @@ cmd_create() {
 
     # Create OpenShell sandbox (non-interactive, keep alive).
     #
-    # --provider vertex: attach Vertex AI credentials (ADC, OAuth, project config).
+    # --provider redhat-gcp: attach Red Hat GCP credentials for Vertex AI.
     #   The CLI auto-discovers credentials from the local environment and
     #   registers the provider after the gateway is running.
     # --auto-providers: skip interactive confirmation for provider creation
     #   (required because --no-tty disables the terminal).
     echo "Creating OpenShell sandbox '$name' (image: $SANDBOX_IMAGE)..."
     echo "Pulling image and starting sandbox..."
-    openshell sandbox create --name "$name" --from "$SANDBOX_IMAGE" --policy "$SANDBOX_POLICY" --provider vertex --auto-providers --no-tty -- sleep infinity &
+    openshell sandbox create --name "$name" --from "$SANDBOX_IMAGE" --policy "$SANDBOX_POLICY" --provider redhat-gcp --auto-providers --no-tty -- sleep infinity &
     echo $! > "$sandbox_dir/pid"
     disown
 
