@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+#
+# tmux-reconnect-sandboxes — Reconnect sandbox tmux sessions after restore.
+#
+# Called by tmux-resurrect's post-restore-all hook. After a reboot,
+# resurrect restores the session layout but sandbox panes have dead
+# shells. This script detects sandbox sessions, starts stopped
+# containers, and re-establishes connections in each pane.
+#
+
+set -euo pipefail
+
+SANDBOXES_DIR="$HOME/sandboxes"
+
+start_sandbox_container() {
+    local container="$1"
+    if ! podman inspect --format '{{.State.Running}}' "$container" 2>/dev/null | grep -q true; then
+        podman start "$container" >/dev/null 2>&1 || return 1
+        podman wait --condition=running "$container" >/dev/null 2>&1 || return 1
+    fi
+}
+
+reconnect_openshell() {
+    local session="$1"
+    local sandbox_name="${session#sandbox/}"
+    local sandbox_dir="$SANDBOXES_DIR/$sandbox_name"
+
+    # Verify sandbox exists in OpenShell
+    openshell sandbox get "$sandbox_name" >/dev/null 2>&1 || return
+
+    # Start the container if stopped
+    start_sandbox_container "openshell-sandbox-$sandbox_name"
+
+    local primary_project primary_dir
+    primary_project="$(head -1 "$sandbox_dir/projects" 2>/dev/null)"
+    [[ -n "$primary_project" ]] || return
+    primary_dir="/sandbox/$primary_project"
+
+    local shell_init="test -f '/sandbox/.sandbox-env' && . '/sandbox/.sandbox-env';"
+
+    # Re-send connect commands to each pane
+    tmux send-keys -t "$session:1.1" \
+        "openshell sandbox connect '$sandbox_name'" Enter
+    tmux send-keys -t "$session:1.2" \
+        "openshell sandbox connect '$sandbox_name'" Enter
+    sleep 0.5
+    tmux send-keys -t "$session:1.2" \
+        "${shell_init} cd '$primary_dir' && claude --bare --continue --dangerously-skip-permissions" Enter
+    tmux send-keys -t "$session:1.3" \
+        "openshell sandbox connect '$sandbox_name'" Enter
+}
+
+reconnect_claude() {
+    local session="$1"
+    local sandbox_name="${session#sandbox/}"
+    local container="claude-sandbox-${sandbox_name}"
+    local sandbox_dir="$SANDBOXES_DIR/$sandbox_name"
+
+    start_sandbox_container "$container"
+
+    local primary_project primary_dir
+    primary_project="$(ls -1 "$sandbox_dir" 2>/dev/null | head -1)"
+    [[ -n "$primary_project" ]] || return
+    primary_dir="$sandbox_dir/$primary_project"
+
+    tmux send-keys -t "$session:1.1" \
+        "podman exec -it -e TERM=$TERM -w '$primary_dir' '$container' zsh -l" Enter
+    tmux send-keys -t "$session:1.2" \
+        "podman exec -it -e TERM=$TERM -w '$primary_dir' '$container' zsh -lc 'exec claude --continue --dangerously-skip-permissions'" Enter
+    tmux send-keys -t "$session:1.3" \
+        "podman exec -it -e TERM=$TERM -w '$primary_dir' '$container' zsh -l" Enter
+}
+
+# Reconnect all sandbox sessions
+for session in $(tmux list-sessions -F "#S" 2>/dev/null); do
+    [[ "$session" == sandbox/* ]] || continue
+
+    sandbox_name="${session#sandbox/}"
+    sandbox_dir="$SANDBOXES_DIR/$sandbox_name"
+    [[ -d "$sandbox_dir" ]] || continue
+
+    sandbox_type="claude"
+    if [[ -f "$sandbox_dir/type" ]]; then
+        sandbox_type="$(cat "$sandbox_dir/type")"
+    fi
+
+    if [[ "$sandbox_type" == "openshell" ]]; then
+        reconnect_openshell "$session" &
+    else
+        reconnect_claude "$session" &
+    fi
+done
+
+wait
