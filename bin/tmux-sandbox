@@ -124,6 +124,10 @@ upload_credentials() {
     # No browser in the sandbox — print OAuth URLs for manual copy-paste
     echo 'export BROWSER=echo' >> "$env_file"
 
+    # Vertex AI configuration — always use Vertex as the backend.
+    echo 'export CLAUDE_CODE_USE_VERTEX=1' >> "$env_file"
+    echo 'export CLOUD_ML_REGION="global"' >> "$env_file"
+
     # Write env vars (only if set).
     #
     # API credentials (ANTHROPIC_API_KEY, Vertex ADC/OAuth) are handled by
@@ -131,12 +135,7 @@ upload_credentials() {
     # so the proxy resolves them without exposing real secrets to the
     # sandboxed process. Only non-secret config and credentials that can't
     # use provider auto-discovery (generic type) are uploaded here.
-    #
-    # CLOUD_ML_REGION: Vertex AI region — the auto-provider discovers
-    #   ANTHROPIC_VERTEX_REGION but Claude Code reads CLOUD_ML_REGION.
-    #   Without it, Claude defaults to us-east5 which may not match the
-    #   sandbox network policy.
-    for var in ANTHROPIC_MODEL CLOUD_ML_REGION; do
+    for var in ANTHROPIC_MODEL ANTHROPIC_VERTEX_PROJECT_ID; do
         if [[ -n "${!var:-}" ]]; then
             echo "export $var='${!var}'" >> "$env_file"
         fi
