@@ -1,0 +1,129 @@
+version: 1
+nested_containers: true
+seccomp:
+  mode: allow_containers
+filesystem_policy:
+  include_workdir: true
+  read_only:
+    - /usr
+    - /lib
+    - /dev/urandom
+    - /app
+    - /etc
+    - /var/log
+  read_write:
+    - /sandbox
+    - /tmp
+    - /dev/null
+    - /dev/tty
+    - /dev/pts
+    - /var/tmp
+    - /run
+    - /proc
+landlock:
+  compatibility: best_effort
+process:
+  run_as_user: sandbox
+  run_as_group: sandbox
+network_policies:
+  claude_code:
+    name: claude-code
+    endpoints:
+      - host: api.anthropic.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: full
+      - host: statsig.anthropic.com
+        port: 443
+      - host: sentry.io
+        port: 443
+      - host: raw.githubusercontent.com
+        port: 443
+      - host: platform.claude.com
+        port: 443
+      - host: aiplatform.googleapis.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: full
+        oauth:
+          token_env_var: VERTEX_ACCESS_TOKEN
+          header_format: "Bearer {token}"
+      - host: oauth2.googleapis.com
+        port: 443
+      - host: registry.npmjs.org
+        port: 443
+      - host: testing-farm.io
+        port: 443
+      - host: artifacts.dev.testing-farm.io
+        port: 443
+    binaries:
+      - path: /usr/local/bin/claude
+      - path: /usr/bin/node
+      - path: /usr/bin/node-22
+  github_rest_api:
+    name: github-rest-api
+    endpoints:
+      - host: api.github.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+    binaries:
+      - path: /usr/local/bin/claude
+      - path: /usr/bin/gh
+  crates_io:
+    name: crates-io
+    endpoints:
+      - host: index.crates.io
+        port: 443
+      - host: static.crates.io
+        port: 443
+    binaries:
+      - path: /usr/bin/cargo
+  github_ssh_over_https:
+    name: github-ssh-over-https
+    endpoints:
+      - host: github.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        rules:
+          - allow:
+              method: GET
+              path: /**/info/refs*
+          - allow:
+              method: POST
+              path: /**/git-upload-pack
+    binaries:
+      - path: /usr/bin/git
+  service_gator:
+    name: service-gator
+    endpoints:
+      - host: host.openshell.internal
+        port: 8081
+        protocol: rest
+        enforcement: enforce
+        access: full
+    binaries:
+      - path: /usr/local/bin/claude
+      - path: /usr/bin/node
+      - path: /usr/bin/node-22
+  atlassian_rovo_mcp:
+    name: atlassian-rovo-mcp
+    endpoints:
+      - host: mcp.atlassian.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: full
+      - host: cf.mcp.atlassian.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: full
+    binaries:
+      - path: /usr/local/bin/claude
+      - path: /usr/bin/node
+      - path: /usr/bin/node-22
