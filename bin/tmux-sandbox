@@ -435,19 +435,21 @@ cmd_create() {
         local project_root="$PROJECTS_DIR/$project"
 
         echo "Uploading $project..."
-        if ! openshell sandbox upload "$name" "$project_root" "$SANDBOX_MOUNT/$project"; then
+        # openshell upload places the source *inside* the destination (like cp),
+        # so upload to $SANDBOX_MOUNT to create $SANDBOX_MOUNT/$project/.
+        if ! openshell sandbox upload "$name" "$project_root" "$SANDBOX_MOUNT"; then
             echo "Warning: failed to upload $project, skipping" >&2
             continue
         fi
 
         # Upload .git directory (excluded by default gitignore filtering)
         if [[ -d "$project_root/.git" ]]; then
-            openshell sandbox upload --no-git-ignore "$name" "$project_root/.git" "$SANDBOX_MOUNT/$project/.git"
+            openshell sandbox upload --no-git-ignore "$name" "$project_root/.git" "$SANDBOX_MOUNT/$project"
         fi
 
         # Upload .claude directory if present (gitignored, so excluded from main upload)
         if [[ -d "$project_root/.claude" ]]; then
-            openshell sandbox upload "$name" "$project_root/.claude" "$SANDBOX_MOUNT/$project/.claude"
+            openshell sandbox upload "$name" "$project_root/.claude" "$SANDBOX_MOUNT/$project"
             echo "Uploaded .claude directory to $project"
         fi
         # CLAUDE.md is tracked (not gitignored), so it's already included in the main upload
@@ -721,19 +723,21 @@ cmd_add() {
         local project_root="$PROJECTS_DIR/$project"
 
         echo "Uploading $project..."
-        if ! openshell sandbox upload "$name" "$project_root" "$SANDBOX_MOUNT/$project"; then
+        # openshell upload places the source *inside* the destination (like cp),
+        # so upload to $SANDBOX_MOUNT to create $SANDBOX_MOUNT/$project/.
+        if ! openshell sandbox upload "$name" "$project_root" "$SANDBOX_MOUNT"; then
             echo "Warning: failed to upload $project, skipping" >&2
             continue
         fi
 
         # Upload .git directory (excluded by default gitignore filtering)
         if [[ -d "$project_root/.git" ]]; then
-            openshell sandbox upload --no-git-ignore "$name" "$project_root/.git" "$SANDBOX_MOUNT/$project/.git"
+            openshell sandbox upload --no-git-ignore "$name" "$project_root/.git" "$SANDBOX_MOUNT/$project"
         fi
 
         # Upload .claude directory if present (gitignored, so excluded from main upload)
         if [[ -d "$project_root/.claude" ]]; then
-            openshell sandbox upload "$name" "$project_root/.claude" "$SANDBOX_MOUNT/$project/.claude"
+            openshell sandbox upload "$name" "$project_root/.claude" "$SANDBOX_MOUNT/$project"
             echo "Uploaded .claude directory to $project"
         fi
         # CLAUDE.md is tracked (not gitignored), so it's already included in the main upload
@@ -792,9 +796,11 @@ cmd_pull() {
             continue
         fi
 
-        # Download project from sandbox
+        # Download project from sandbox.
+        # openshell download places the source *inside* the destination (like cp),
+        # so download to $tmpdir to create $tmpdir/$project/.
         echo "Downloading $project from sandbox..."
-        if ! openshell sandbox download "$name" "$SANDBOX_MOUNT/$project" "$tmpdir/$project"; then
+        if ! openshell sandbox download "$name" "$SANDBOX_MOUNT/$project" "$tmpdir"; then
             echo "Warning: failed to download $project, skipping" >&2
             continue
         fi
