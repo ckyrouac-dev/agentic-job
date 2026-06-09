@@ -229,9 +229,13 @@ save_session_state() {
     # Download session-critical directories and files.
     # sessions/ is included because claude --continue uses it to locate the most
     # recent conversation; without it the session reference is broken after recreate.
+    #
+    # openshell download places the source directory *inside* the destination
+    # (like cp), so download into $state_dir/ — not $state_dir/$subdir — to
+    # avoid creating nested paths like projects/projects/.
     for subdir in projects sessions file-history todos; do
         if sandbox_ssh "$name" "test -d ~/.claude/$subdir" 2>/dev/null; then
-            openshell sandbox download "$name" "/sandbox/.claude/$subdir" "$state_dir/$subdir" 2>/dev/null \
+            openshell sandbox download "$name" "/sandbox/.claude/$subdir" "$state_dir/" 2>/dev/null \
                 || echo "Warning: failed to download $subdir" >&2
         fi
     done
@@ -266,10 +270,13 @@ restore_session_state() {
     # Ensure ~/.claude exists in sandbox
     sandbox_ssh "$name" "mkdir -p ~/.claude" 2>/dev/null || true
 
-    # Upload session directories
+    # Upload session directories.
+    # openshell upload places the source *inside* the destination (like cp),
+    # so upload into /sandbox/.claude/ — not /sandbox/.claude/$subdir — to
+    # restore e.g. /sandbox/.claude/projects/ instead of /sandbox/.claude/projects/projects/.
     for subdir in projects sessions file-history todos; do
         if [[ -d "$state_dir/$subdir" ]]; then
-            openshell sandbox upload "$name" "$state_dir/$subdir" "/sandbox/.claude/$subdir" 2>/dev/null \
+            openshell sandbox upload "$name" "$state_dir/$subdir" "/sandbox/.claude/" 2>/dev/null \
                 || echo "Warning: failed to upload $subdir" >&2
         fi
     done
