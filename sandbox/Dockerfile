@@ -53,8 +53,9 @@ RUN HOME=/sandbox su -s /bin/bash sandbox -c \
     'nvim --headless "+Lazy! sync" +qa && nvim --headless "+TSUpdateSync" +qa'
 
 # Pre-install Mason language servers (avoids runtime downloads blocked by sandbox network policy)
+# GOTOOLCHAIN=auto lets Go download the toolchain version required by gopls.
 RUN su -s /bin/bash -l sandbox -c \
-    'nvim --headless \
+    'export GOTOOLCHAIN=auto && nvim --headless \
       -c "lua vim.defer_fn(function() vim.cmd([[quitall]]) end, 90000)" \
       -c "MasonInstall lua-language-server stylua gopls goimports delve jq"'
 
