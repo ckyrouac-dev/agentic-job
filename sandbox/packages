@@ -15,6 +15,10 @@ golang
 htop
 just
 lazygit
+libvirt-daemon-driver-qemu
+libvirt-client
+qemu-kvm
+virt-install
 make
 man-db
 man-pages

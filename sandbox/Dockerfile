@@ -25,6 +25,7 @@ RUN dnf config-manager addrepo --from-repofile=https://acli.atlassian.com/linux/
 # Create supervisor and sandbox users (required by OpenShell)
 RUN groupadd -r supervisor && useradd -r -g supervisor -s /usr/sbin/nologin supervisor && \
     groupadd -r sandbox && useradd -r -g sandbox -d /sandbox -s /bin/zsh sandbox && \
+    usermod -aG libvirt,kvm sandbox && \
     echo "sandbox:100000:65536" >> /etc/subuid && \
     echo "sandbox:100000:65536" >> /etc/subgid
 
