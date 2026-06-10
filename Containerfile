@@ -8,7 +8,7 @@
 # ENV CARGO_HOME=/tmp/cargo
 # RUN cargo build --release
 
-FROM quay.io/fedora/fedora-bootc:43
+FROM quay.io/fedora/fedora-bootc:44
 
 # COPY --from=bootc-builder /bootc-src/target/release/bootc /usr/bin/bootc
 
