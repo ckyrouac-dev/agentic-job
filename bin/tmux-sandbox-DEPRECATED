@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 #
+# DEPRECATED. See github.com/ckyrouac/tmux-sandbox for the replacement.
+
+#
 # tmux-sandbox — Isolated sandbox environments using NVIDIA OpenShell.
 #
 # Creates sandboxes using OpenShell for kernel-level isolation (Landlock LSM,
