@@ -39,6 +39,11 @@ RUN curl -fsSL https://claude.ai/install.sh | bash && \
     cp /root/.local/bin/claude /usr/local/bin/claude && \
     chmod 755 /usr/local/bin/claude
 
+# Install OpenCode system-wide
+RUN curl -fsSL https://opencode.ai/install | bash && \
+    cp /root/.opencode/bin/opencode /usr/local/bin/opencode && \
+    chmod 755 /usr/local/bin/opencode
+
 # Configure git for sandbox user
 COPY --chown=sandbox:sandbox sandbox/gitconfig /sandbox/.gitconfig
 
