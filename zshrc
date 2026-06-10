@@ -70,7 +70,7 @@ export NVM_DIR="$HOME/.nvm"
 
 export LIBVA_DRIVER_NAME=iHD
 
-
+source ~/.local/share/zsh/site-functions/_tmux_sandbox
 
 # if [ -n "$TOOLBOX_PATH" ]; then
 #     alias podman='flatpak-spawn --host podman'
