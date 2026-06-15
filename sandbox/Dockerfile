@@ -98,6 +98,25 @@ RUN <<EOF
     dnf -y install bcvk
 EOF
 
+# Configure OpenCode to use inference.local proxy (gateway handles Vertex AI auth).
+# baseURL must include /v1 because the Anthropic SDK appends /messages directly.
+RUN mkdir -p /sandbox/.config/opencode && \
+    printf '%s\n' \
+      '{' \
+      '  "$schema": "https://opencode.ai/config.json",' \
+      '  "model": "anthropic/claude-opus-4-5-20251101",' \
+      '  "autoupdate": false,' \
+      '  "share": "disabled",' \
+      '  "provider": {' \
+      '    "anthropic": {' \
+      '      "options": {' \
+      '        "baseURL": "https://inference.local/v1"' \
+      '      }' \
+      '    }' \
+      '  }' \
+      '}' > /sandbox/.config/opencode/opencode.json && \
+    chown -R sandbox:sandbox /sandbox/.config/opencode
+
 # Exec zsh as default interactive shell (OpenShell overrides login shell to bash).
 # Use a wrapper bashrc (not a symlink) that sources the dotfiles bashrc and execs zsh.
 # This covers both login shells (.bash_profile sources .bashrc) and non-login shells.
