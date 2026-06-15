@@ -1,0 +1,37 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "vertex/claude-opus-4-5@20251101",
+  "permission": {
+    "edit": "ask",
+    "bash": "ask",
+    "webfetch": "ask",
+    "doom_loop": "ask",
+    "external_directory": "ask"
+  },
+  "theme": "system",
+  "autoupdate": true,
+  "share": "disabled",
+  "tui": {
+    "simple_ui": true
+  },
+  "agent": {
+    "build": {
+      "model": "anthropic/claude-opus-4-5-20251101"
+    },
+    "plan": {
+      "model": "anthropic/claude-opus-4-5-20251101"
+    },
+    "explore": {
+      "model": "anthropic/claude-sonnet-4-6"
+    },
+    "general": {
+      "model": "anthropic/claude-sonnet-4-6"
+    },
+    "summary": {
+      "model": "google-vertex/gemini-flash-latest"
+    },
+    "compaction": {
+      "model": "anthropic/claude-opus-4-5-20251101"
+    }
+  }
+}
