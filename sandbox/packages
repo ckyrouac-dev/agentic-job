@@ -22,7 +22,6 @@ virt-install
 make
 man-db
 man-pages
-neovim
 openssl-devel
 python3-neovim
 ripgrep

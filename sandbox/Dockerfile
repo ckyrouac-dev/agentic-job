@@ -51,6 +51,13 @@ COPY --chown=sandbox:sandbox sandbox/gitconfig /sandbox/.gitconfig
 # MCP server configuration for Claude Code (service-gator on host)
 COPY --chown=sandbox:sandbox sandbox/mcp.json /sandbox/.mcp.json
 
+# Install Neovim 0.12 from upstream release tarball (Fedora 43 repos only carry 0.11.x)
+RUN NVIM_VERSION=0.12.3 && \
+    curl -fsSL "https://github.com/neovim/neovim/releases/download/v${NVIM_VERSION}/nvim-linux-x86_64.tar.gz" \
+        -o /tmp/nvim.tar.gz && \
+    tar -C /usr/local --strip-components=1 -xzf /tmp/nvim.tar.gz && \
+    rm /tmp/nvim.tar.gz
+
 # Install Neovim configuration and pre-install plugins
 COPY --chown=sandbox:sandbox nvim /sandbox/.config/nvim
 RUN mkdir -p /sandbox/.local/share/nvim /sandbox/.local/state/nvim /sandbox/.cache/nvim && \
