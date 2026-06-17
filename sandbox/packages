@@ -30,6 +30,7 @@ rpm-build
 rust
 rust-analyzer
 shellcheck
+sudo
 tig
 tldr
 unzip

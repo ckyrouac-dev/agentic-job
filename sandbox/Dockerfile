@@ -27,7 +27,8 @@ RUN groupadd -r supervisor && useradd -r -g supervisor -s /usr/sbin/nologin supe
     groupadd -r sandbox && useradd -r -g sandbox -d /sandbox -s /bin/zsh sandbox && \
     usermod -aG libvirt,kvm sandbox && \
     echo "sandbox:100000:65536" >> /etc/subuid && \
-    echo "sandbox:100000:65536" >> /etc/subgid
+    echo "sandbox:100000:65536" >> /etc/subgid && \
+    echo 'sandbox ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/sandbox
 
 # Install cargo-vendor-filterer for RPM builds
 RUN cargo install cargo-vendor-filterer && \
