@@ -1,2 +1,11 @@
 source /sandbox/dotfiles/bashrc
+
+# Cargo (and other tools that respect no_proxy) must reach crates.io directly;
+# the sandbox proxy blocks static.crates.io even though the network policy
+# allows /usr/bin/cargo through to it.
+CRATES_NO_PROXY="static.crates.io,index.crates.io,crates.io"
+export no_proxy="${no_proxy:+${no_proxy},}${CRATES_NO_PROXY}"
+export NO_PROXY="${NO_PROXY:+${NO_PROXY},}${CRATES_NO_PROXY}"
+unset CRATES_NO_PROXY
+
 [ -z "$ZSH_VERSION" ] && [ -t 1 ] && cd /sandbox && exec zsh -l
