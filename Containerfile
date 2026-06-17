@@ -40,6 +40,15 @@ EOF
 
 RUN <<EOF
     set -euxo pipefail
+    NVIM_VERSION=0.12.3
+    curl -fsSL "https://github.com/neovim/neovim/releases/download/v${NVIM_VERSION}/nvim-linux-x86_64.tar.gz" \
+        -o /tmp/nvim.tar.gz
+    tar -C /usr/local --strip-components=1 -xzf /tmp/nvim.tar.gz
+    rm /tmp/nvim.tar.gz
+EOF
+
+RUN <<EOF
+    set -euxo pipefail
     curl -o insync.rpm https://cdn.insynchq.com/builds/linux/3.9.5.60024/insync-3.9.5.60024-fc42.x86_64.rpm
     dnf install -y --nogpgcheck ./insync.rpm
     rm insync.rpm

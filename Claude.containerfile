@@ -26,6 +26,16 @@ RUN <<EOF
     dnf clean all
 EOF
 
+# Install Neovim 0.12 from the upstream release tarball (Fedora 43 repos only carry 0.11.x)
+RUN <<EOF
+    set -euxo pipefail
+    NVIM_VERSION=0.12.3
+    curl -fsSL "https://github.com/neovim/neovim/releases/download/v${NVIM_VERSION}/nvim-linux-x86_64.tar.gz" \
+        -o /tmp/nvim.tar.gz
+    tar -C /usr/local --strip-components=1 -xzf /tmp/nvim.tar.gz
+    rm /tmp/nvim.tar.gz
+EOF
+
 RUN useradd -m -s /bin/zsh claude && \
     echo 'claude ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/claude
 
