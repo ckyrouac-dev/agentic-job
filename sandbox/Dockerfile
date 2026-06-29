@@ -1,4 +1,15 @@
 # Build from repo root: podman build -t quay.io/ckyrouac/sandbox:latest -f sandbox/Dockerfile .
+
+# Build bcvk from source.
+# The upstream Fedora repo ships 0.16.0 which predates the --restrict-network
+# flag; clone the fork and build until the changes land upstream.
+# TODO: switch back to `dnf -y install bcvk` once 0.17+ is in the Fedora repo.
+FROM quay.io/fedora/fedora:43 AS bcvk-builder
+RUN dnf -y install cargo gcc git && dnf clean all
+RUN git clone https://github.com/ckyrouac/bcvk.git /bcvk && \
+    cargo build --release --manifest-path /bcvk/Cargo.toml && \
+    strip /bcvk/target/release/bcvk
+
 FROM quay.io/fedora/fedora:43
 
 COPY sandbox/packages /run/packages
@@ -102,11 +113,8 @@ RUN mkdir -p /sandbox/.config/containers && \
     echo 'runroot = "/tmp/containers-user"' >> /sandbox/.config/containers/storage.conf && \
     chown -R sandbox:sandbox /sandbox/.config/containers
 
-# Install bcvk 0.17+ with --restrict-network support.
-# The Fedora repo ships 0.16.0 which predates this flag; we ship a pre-built
-# binary until the changes land upstream and are packaged.
-# TODO: switch back to `dnf -y install bcvk` once 0.17+ is in the Fedora repo.
-COPY --chmod=755 sandbox/bcvk /usr/bin/bcvk
+# Install bcvk built from source in the builder stage above.
+COPY --from=bcvk-builder --chmod=755 /bcvk/target/release/bcvk /usr/bin/bcvk
 
 # OpenCode configuration (rewritten at sandbox creation by tmux-sandbox to
 # route through inference.local and auto-approve permissions).
