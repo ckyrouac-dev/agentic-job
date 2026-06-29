@@ -5,7 +5,7 @@
 # flag; clone the fork and build until the changes land upstream.
 # TODO: switch back to `dnf -y install bcvk` once 0.17+ is in the Fedora repo.
 FROM quay.io/fedora/fedora:43 AS bcvk-builder
-RUN dnf -y install cargo gcc git && dnf clean all
+RUN dnf -y install cargo gcc git openssl-devel && dnf clean all
 RUN git clone https://github.com/ckyrouac/bcvk.git /bcvk && \
     cargo build --release --manifest-path /bcvk/Cargo.toml && \
     strip /bcvk/target/release/bcvk
