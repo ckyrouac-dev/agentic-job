@@ -29,9 +29,12 @@ rpm-build
 rust
 rust-analyzer
 shellcheck
+skopeo
 sudo
 tig
 tldr
+tmt
+tmt+provision-container
 unzip
 zsh
 zstd

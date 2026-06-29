@@ -102,9 +102,11 @@ RUN mkdir -p /sandbox/.config/containers && \
     echo 'runroot = "/tmp/containers-user"' >> /sandbox/.config/containers/storage.conf && \
     chown -R sandbox:sandbox /sandbox/.config/containers
 
-RUN <<EOF
-    dnf -y install bcvk
-EOF
+# Install bcvk 0.17+ with --restrict-network support.
+# The Fedora repo ships 0.16.0 which predates this flag; we ship a pre-built
+# binary until the changes land upstream and are packaged.
+# TODO: switch back to `dnf -y install bcvk` once 0.17+ is in the Fedora repo.
+COPY --chmod=755 sandbox/bcvk /usr/bin/bcvk
 
 # OpenCode configuration (rewritten at sandbox creation by tmux-sandbox to
 # route through inference.local and auto-approve permissions).

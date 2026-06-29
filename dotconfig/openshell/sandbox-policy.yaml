@@ -1,4 +1,9 @@
 version: 1
+# Allow running OCI containers (podman) and KVM-accelerated VMs (virtqemud /
+# libvirt) inside this sandbox.  This raises CAP_NET_ADMIN as an ambient
+# capability for agent processes so that libvirt can create the netlink sockets
+# it needs for network-interface enumeration and device-event monitoring.
+allow_containers: true
 filesystem_policy:
   include_workdir: true
   read_only:
