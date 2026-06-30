@@ -186,6 +186,10 @@ network_policies:
         port: 443
       - host: pkg-containers.githubusercontent.com
         port: 443
+      - host: registry.access.redhat.com
+        port: 443
+      - host: "*.access.redhat.com"
+        port: 443
     binaries:
       - path: /usr/bin/podman
       - path: /usr/bin/crun
