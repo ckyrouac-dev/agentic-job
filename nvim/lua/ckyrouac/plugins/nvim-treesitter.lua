@@ -30,7 +30,7 @@ return {
       })
 
       -- Textobjects: select
-      local select = require("nvim-treesitter-textobjects.select")
+      local select = require("nvim-treesitter.textobjects.select")
       local keymaps_select = {
         ["aa"] = { query = "@parameter.outer", desc = "outer parameter" },
         ["ia"] = { query = "@parameter.inner", desc = "inner parameter" },
@@ -41,12 +41,12 @@ return {
       }
       for key, opts in pairs(keymaps_select) do
         vim.keymap.set({ "x", "o" }, key, function()
-          select.select(opts.query, "textobjects", "v", true)
+          select.select_textobject(opts.query, "textobjects")
         end, { desc = "TS select " .. opts.desc })
       end
 
       -- Textobjects: move
-      local move = require("nvim-treesitter-textobjects.move")
+      local move = require("nvim-treesitter.textobjects.move")
       vim.keymap.set({ "n", "x", "o" }, "]m", function() move.goto_next_start("@function.outer", "textobjects") end, { desc = "Next function start" })
       vim.keymap.set({ "n", "x", "o" }, "]]", function() move.goto_next_start("@class.outer",    "textobjects") end, { desc = "Next class start" })
       vim.keymap.set({ "n", "x", "o" }, "]M", function() move.goto_next_end("@function.outer",   "textobjects") end, { desc = "Next function end" })
@@ -57,7 +57,7 @@ return {
       vim.keymap.set({ "n", "x", "o" }, "[]", function() move.goto_previous_end("@class.outer",      "textobjects") end, { desc = "Prev class end" })
 
       -- Textobjects: swap
-      local swap = require("nvim-treesitter-textobjects.swap")
+      local swap = require("nvim-treesitter.textobjects.swap")
       vim.keymap.set("n", "<leader>a", function() swap.swap_next("@parameter.inner") end, { desc = "Swap next parameter" })
       vim.keymap.set("n", "<leader>A", function() swap.swap_previous("@parameter.inner") end, { desc = "Swap prev parameter" })
     end,
