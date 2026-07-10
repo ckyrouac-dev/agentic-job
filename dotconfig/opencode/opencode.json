@@ -8,12 +8,8 @@
     "doom_loop": "ask",
     "external_directory": "ask"
   },
-  "theme": "system",
   "autoupdate": true,
   "share": "disabled",
-  "tui": {
-    "simple_ui": true
-  },
   "agent": {
     "build": {
       "model": "anthropic/claude-opus-4-5-20251101"
