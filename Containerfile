@@ -52,17 +52,13 @@ RUN <<EOF
     curl -o insync.rpm https://cdn.insynchq.com/builds/linux/3.9.5.60024/insync-3.9.5.60024-fc42.x86_64.rpm
     dnf install -y --nogpgcheck ./insync.rpm
     rm insync.rpm
-    SLACK_VERSION=$(curl -s https://slack.com/release-notes/linux | grep -oP '(?<=Slack )\d+\.\d+\.\d+' | head -1)
-    SLACK_URL="https://downloads.slack-edge.com/desktop-releases/linux/x64/${SLACK_VERSION}/slack-${SLACK_VERSION}-0.1.el8.x86_64.rpm"
-    curl -fsS --head "${SLACK_URL}" > /dev/null
-    curl -o slack.rpm "${SLACK_URL}"
-    dnf install -y --nogpgcheck ./slack.rpm
-    rm slack.rpm
+
     curl -o keymapp.tar.gz https://oryx.nyc3.cdn.digitaloceanspaces.com/keymapp/keymapp-latest.tar.gz
     tar -xvf keymapp.tar.gz
     rm keymapp.tar.gz
     mv keymapp /usr/bin/keymapp
     mv icon.png /usr/share/icons/keymapp.png
+
     fc-cache /usr/share/fonts
 EOF
 
