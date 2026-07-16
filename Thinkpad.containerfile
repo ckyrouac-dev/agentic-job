@@ -1,6 +1,7 @@
 FROM ghcr.io/ckyrouac/dotfiles/bootc-base:latest
 
 RUN <<EOF
+    set -euxo pipefail
     dnf -y install iwlwifi-mvm-firmware iwlwifi-dvm-firmware alsa-sof-firmware intel-audio-firmware alsa-ucm
     dnf clean all
 EOF
