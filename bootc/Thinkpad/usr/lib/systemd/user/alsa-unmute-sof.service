@@ -1,6 +1,6 @@
 [Unit]
 Description=Unmute sof-hda-dsp speaker and headphone outputs
-After=alsa-state.service sound.target
+After=wireplumber.service pipewire.service
 
 [Service]
 Type=oneshot
@@ -9,4 +9,4 @@ ExecStart=/usr/bin/amixer -c sofhdadsp sset Speaker unmute
 ExecStart=/usr/bin/amixer -c sofhdadsp sset Headphone unmute
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target
