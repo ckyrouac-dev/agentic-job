@@ -5,8 +5,8 @@ After=wireplumber.service pipewire.service
 [Service]
 Type=oneshot
 ExecStartPre=/usr/bin/sleep 3
-ExecStart=/usr/bin/amixer -c sofhdadsp sset Speaker unmute
-ExecStart=/usr/bin/amixer -c sofhdadsp sset Headphone unmute
+ExecStart=/usr/bin/amixer -c sofhdadsp sset Speaker 100% unmute
+ExecStart=/usr/bin/amixer -c sofhdadsp sset Headphone 100% unmute
 
 [Install]
 WantedBy=default.target
