@@ -12,13 +12,13 @@
   "share": "disabled",
   "agent": {
     "build": {
-      "model": "anthropic/claude-opus-4-5-20251101"
+      "model": "anthropic/claude-opus-4-6"
     },
     "plan": {
-      "model": "anthropic/claude-opus-4-5-20251101"
+      "model": "anthropic/claude-opus-4-6"
     },
     "explore": {
-      "model": "anthropic/claude-sonnet-4-6"
+      "model": "anthropic/claude-sonnet-5"
     },
     "general": {
       "model": "anthropic/claude-sonnet-4-6"
@@ -27,7 +27,7 @@
       "model": "google-vertex/gemini-flash-latest"
     },
     "compaction": {
-      "model": "anthropic/claude-opus-4-5-20251101"
+      "model": "anthropic/claude-opus-4-6"
     }
   }
 }
