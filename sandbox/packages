@@ -2,6 +2,7 @@ acli
 bash-completion
 cargo
 cargo-rpm-macros
+composefs-devel
 diff-so-fancy
 fd-find
 fzf
@@ -11,12 +12,19 @@ gh
 git-core-doc
 git-lfs
 gitui
+glib2-devel
 golang
+gpgme-devel
 htop
 just
 lazygit
+libarchive-devel
+libgpg-error-devel
+libselinux-devel
 libvirt-daemon-driver-qemu
 libvirt-client
+libzstd-devel
+ostree-devel
 qemu-kvm
 virt-install
 make
