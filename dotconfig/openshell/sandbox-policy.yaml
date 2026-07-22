@@ -115,8 +115,10 @@ network_policies:
     endpoints:
       - host: index.crates.io
         port: 443
+        tls: skip
       - host: static.crates.io
         port: 443
+        tls: skip
     binaries:
       - path: /usr/bin/cargo
   fedora_packages:
@@ -149,9 +151,13 @@ network_policies:
     endpoints:
       - host: "*.centos.org"
         port: 443
+      - host: "*.stream.centos.org"
+        port: 443
       - host: centos.org
         port: 443
       - host: "*.centos.org"
+        port: 80
+      - host: "*.stream.centos.org"
         port: 80
       - host: centos.org
         port: 80
@@ -160,6 +166,12 @@ network_policies:
       - path: /usr/bin/dnf5
       - path: /usr/bin/rpm
       - path: /usr/bin/curl
+      # podman build runs rpm-ostree inside containers; traffic appears as podman
+      - path: /usr/bin/podman
+      # pasta / pasta.avx2 provides rootless container networking; TCP connections
+      # from inside podman-build containers appear as /usr/bin/pasta.avx2 to the proxy.
+      - path: /usr/bin/pasta
+      - path: /usr/bin/pasta.avx2
   github_ssh_over_https:
     name: github-ssh-over-https
     endpoints:
@@ -231,6 +243,29 @@ network_policies:
       # bootc pulls images from inside VMs via the host's podman-remote socket;
       # the host-side podman proxy also needs registry access
       - path: /usr/bin/bootc
+  redhat_internal_ssh:
+    name: redhat-internal-ssh
+    # SSH access to Red Hat internal lab machines in the bos2 datacenter.
+    endpoints:
+      - host: lenovo-sr650v2-02.khw.eng.bos2.dc.redhat.com
+        port: 22
+        tls: skip
+    binaries:
+      - path: /usr/bin/ssh
+      - path: /usr/bin/ncat
+  redhat_jira_mcp:
+    name: redhat-jira-mcp
+    endpoints:
+      - host: issues.redhat.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: full
+    binaries:
+      - path: /usr/local/bin/opencode
+      - path: /usr/local/bin/claude
+      - path: /usr/bin/node
+      - path: /usr/bin/node-22
   atlassian_rovo_mcp:
     name: atlassian-rovo-mcp
     endpoints:
