@@ -261,6 +261,11 @@ network_policies:
         protocol: rest
         enforcement: enforce
         access: full
+      - host: redhat.atlassian.net
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: full
     binaries:
       - path: /usr/local/bin/opencode
       - path: /usr/local/bin/claude
