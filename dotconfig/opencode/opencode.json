@@ -14,7 +14,6 @@
     "jira": {
       "type": "remote",
       "url": "https://mcp.atlassian.com",
-      "oauth": true,
       "enabled": true
     }
   },
