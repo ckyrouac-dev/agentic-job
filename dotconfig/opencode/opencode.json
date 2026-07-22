@@ -38,7 +38,7 @@
       "description": "Triage incoming Jira tickets - classify issue type, detect duplicates, recommend priority and metadata",
       "template": "Use the intake-triage skill to classify and assess this Jira ticket for the Bootc team. $ARGUMENTS"
     },
-    "jira": {
+    "jira-policy": {
       "description": "Enforce Bootc team Jira policy for all ticket operations",
       "template": "Use the jira-policy skill to enforce Bootc team standards for this Jira operation. $ARGUMENTS"
     },
