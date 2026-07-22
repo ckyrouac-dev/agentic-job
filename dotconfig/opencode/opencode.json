@@ -13,7 +13,7 @@
   "mcp": {
     "jira": {
       "type": "remote",
-      "url": "https://issues.redhat.com",
+      "url": "https://mcp.atlassian.com",
       "enabled": true
     }
   },

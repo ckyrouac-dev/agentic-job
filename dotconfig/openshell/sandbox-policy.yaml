@@ -286,6 +286,7 @@ network_policies:
         access: full
     binaries:
       - path: /usr/local/bin/claude
+      - path: /usr/local/bin/opencode
       - path: /usr/bin/node
       - path: /usr/bin/node-22
   programming_docs:
