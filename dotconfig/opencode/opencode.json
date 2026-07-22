@@ -10,6 +10,13 @@
   },
   "autoupdate": true,
   "share": "disabled",
+  "mcp": {
+    "jira": {
+      "type": "remote",
+      "url": "https://issues.redhat.com",
+      "enabled": true
+    }
+  },
   "skills": {
     "paths": [
       "/sandbox/bootc-team-operations/agent-skills/skills",
