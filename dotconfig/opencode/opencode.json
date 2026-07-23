@@ -104,6 +104,7 @@
       "grep *": "allow",
       "awk *": "allow",
       "echo *": "allow",
+      "koji *": "allow",
       "sed *": "ask",
       "xargs *": "ask",
       "tee *": "ask",
