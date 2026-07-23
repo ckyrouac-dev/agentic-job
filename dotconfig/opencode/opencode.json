@@ -103,6 +103,7 @@
       "find *": "allow",
       "grep *": "allow",
       "awk *": "allow",
+      "echo *": "allow",
       "sed *": "ask",
       "xargs *": "ask",
       "tee *": "ask",
