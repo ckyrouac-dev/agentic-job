@@ -35,6 +35,8 @@
       "git ls-files *": "allow",
       "git ls-tree *": "allow",
       "git add *": "allow",
+      "git reset *": "allow",
+      "git cherry-pick *": "allow",
       "git commit *": "ask",
       "git push *": "ask",
       "git reset --hard *": "ask",
