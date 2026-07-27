@@ -56,13 +56,17 @@ RUN curl -fsSL https://opencode.ai/install | bash && \
     cp /root/.opencode/bin/opencode /usr/local/bin/opencode && \
     chmod 755 /usr/local/bin/opencode
 
-# Install CodeGraph system-wide.
+# Install CodeGraph system-wide and wire it into the sandbox agents (opencode, claude).
 # The install script bundles a vendored Node runtime inside CODEGRAPH_INSTALL_DIR;
 # the launcher in CODEGRAPH_BIN_DIR is a symlink into that bundle, so both must
 # live in permanent system paths rather than being copied out of /root.
+# Note: opencode.json is overwritten at sandbox creation time by tmux-sandbox;
+# rewrite_config_for_sandbox in agent/opencode.rs preserves the mcpServers entry.
 RUN CODEGRAPH_INSTALL_DIR=/usr/local/lib/codegraph \
     CODEGRAPH_BIN_DIR=/usr/local/bin \
-    curl -fsSL https://raw.githubusercontent.com/colbymchenry/codegraph/main/install.sh | sh
+    curl -fsSL https://raw.githubusercontent.com/colbymchenry/codegraph/main/install.sh | sh && \
+    HOME=/sandbox su -s /bin/bash sandbox -c \
+        '/usr/local/bin/codegraph install --yes'
 
 # Configure git for sandbox user
 COPY --chown=sandbox:sandbox sandbox/gitconfig /sandbox/.gitconfig
@@ -127,13 +131,6 @@ COPY --from=bcvk-builder --chmod=755 /bcvk/target/release/bcvk /usr/bin/bcvk
 # OpenCode configuration (rewritten at sandbox creation by tmux-sandbox to
 # route through inference.local and auto-approve permissions).
 COPY --chown=sandbox:sandbox dotconfig/opencode/opencode.json /sandbox/.config/opencode/opencode.json
-
-# Wire CodeGraph into the sandbox agents (opencode, claude).
-# codegraph install writes the MCP server config to each agent's config file.
-# Note: opencode.json is overwritten at sandbox creation time by tmux-sandbox;
-# rewrite_config_for_sandbox in agent/opencode.rs preserves the mcpServers entry.
-RUN HOME=/sandbox su -s /bin/bash sandbox -c \
-    'PATH=/usr/local/bin:/usr/bin:/bin codegraph install --yes'
 
 # Exec zsh as default interactive shell (OpenShell overrides login shell to bash).
 # Use a wrapper bashrc (not a symlink) that sources the dotfiles bashrc and execs zsh.
