@@ -64,6 +64,12 @@ RUN export CODEGRAPH_INSTALL_DIR=/usr/local/lib/codegraph && \
     export CODEGRAPH_BIN_DIR=/usr/local/bin && \
     curl -fsSL https://raw.githubusercontent.com/colbymchenry/codegraph/main/install.sh | sh
 
+# Install rtk system-wide.
+# RTK_INSTALL_DIR controls the destination; /usr/local/bin puts it on PATH for all users.
+# export is required so the piped sh that runs install.sh inherits the variable.
+RUN export RTK_INSTALL_DIR=/usr/local/bin && \
+    curl -fsSL https://raw.githubusercontent.com/rtk-ai/rtk/refs/heads/master/install.sh | sh
+
 # Configure git for sandbox user
 COPY --chown=sandbox:sandbox sandbox/gitconfig /sandbox/.gitconfig
 
@@ -134,6 +140,10 @@ COPY --chown=sandbox:sandbox dotconfig/opencode/opencode.json /sandbox/.config/o
 # rewrite_config_for_sandbox in agent/opencode.rs preserves the mcp entry.
 RUN HOME=/sandbox su -s /bin/bash sandbox -c \
     '/usr/local/bin/codegraph install --yes'
+
+# Wire rtk into opencode. --auto-patch suppresses interactive prompts.
+RUN HOME=/sandbox su -s /bin/bash sandbox -c \
+    '/usr/local/bin/rtk init -g --opencode --auto-patch'
 
 # Exec zsh as default interactive shell (OpenShell overrides login shell to bash).
 # Use a wrapper bashrc (not a symlink) that sources the dotfiles bashrc and execs zsh.
