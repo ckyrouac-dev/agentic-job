@@ -141,6 +141,14 @@ COPY --chown=sandbox:sandbox dotconfig/opencode/opencode.json /sandbox/.config/o
 RUN HOME=/sandbox su -s /bin/bash sandbox -c \
     '/usr/local/bin/codegraph install --yes'
 
+# Install uv (fast Python package/tool manager) system-wide.
+RUN curl -fsSL https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
+
+# Install headroom-ai (context compression proxy) as a uv tool for the sandbox user.
+# [proxy] extra is sufficient for running `headroom proxy --port 8787`.
+RUN HOME=/sandbox su -s /bin/bash sandbox -c \
+    'uv tool install --python 3.13 "headroom-ai[proxy]"'
+
 # Wire rtk into opencode. --auto-patch suppresses interactive prompts.
 RUN HOME=/sandbox su -s /bin/bash sandbox -c \
     '/usr/local/bin/rtk init -g --opencode --auto-patch'

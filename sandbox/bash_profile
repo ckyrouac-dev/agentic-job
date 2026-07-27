@@ -27,5 +27,17 @@ if [ -f "$HOME/.claude/session-env" ]; then
     mkdir -p "$HOME/.claude/session-env"
 fi
 
+# Start headroom context-compression proxy in the background if not already running.
+# Headroom listens on localhost:8787 and forwards (compressed) to inference.local.
+# ANTHROPIC_BASE_URL tells headroom where the real upstream is.
+# HEADROOM_LOG_LEVEL=WARNING keeps the background logs quiet.
+if ! pgrep -f 'headroom proxy' > /dev/null 2>&1; then
+    ANTHROPIC_BASE_URL="https://inference.local" \
+    ANTHROPIC_API_KEY="unused" \
+    HEADROOM_LOG_LEVEL="WARNING" \
+    nohup "$HOME/.local/bin/headroom" proxy --port 8787 \
+        > /tmp/headroom.log 2>&1 &
+fi
+
 # Source .bashrc for env setup, then exec zsh
 [ -f ~/.bashrc ] && . ~/.bashrc
