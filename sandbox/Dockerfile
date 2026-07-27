@@ -61,9 +61,9 @@ RUN curl -fsSL https://opencode.ai/install | bash && \
 # the launcher in CODEGRAPH_BIN_DIR is a symlink into that bundle, so both must
 # live in permanent system paths rather than being copied out of /root.
 # Note: opencode.json is overwritten at sandbox creation time by tmux-sandbox;
-# rewrite_config_for_sandbox in agent/opencode.rs preserves the mcpServers entry.
-RUN CODEGRAPH_INSTALL_DIR=/usr/local/lib/codegraph \
-    CODEGRAPH_BIN_DIR=/usr/local/bin \
+# rewrite_config_for_sandbox in agent/opencode.rs preserves the mcp entry.
+RUN export CODEGRAPH_INSTALL_DIR=/usr/local/lib/codegraph && \
+    export CODEGRAPH_BIN_DIR=/usr/local/bin && \
     curl -fsSL https://raw.githubusercontent.com/colbymchenry/codegraph/main/install.sh | sh && \
     HOME=/sandbox su -s /bin/bash sandbox -c \
         '/usr/local/bin/codegraph install --yes'
