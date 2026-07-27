@@ -56,10 +56,13 @@ RUN curl -fsSL https://opencode.ai/install | bash && \
     cp /root/.opencode/bin/opencode /usr/local/bin/opencode && \
     chmod 755 /usr/local/bin/opencode
 
-# Install CodeGraph system-wide
-RUN curl -fsSL https://raw.githubusercontent.com/colbymchenry/codegraph/main/install.sh | sh && \
-    cp /root/.local/bin/codegraph /usr/local/bin/codegraph && \
-    chmod 755 /usr/local/bin/codegraph
+# Install CodeGraph system-wide.
+# The install script bundles a vendored Node runtime inside CODEGRAPH_INSTALL_DIR;
+# the launcher in CODEGRAPH_BIN_DIR is a symlink into that bundle, so both must
+# live in permanent system paths rather than being copied out of /root.
+RUN CODEGRAPH_INSTALL_DIR=/usr/local/lib/codegraph \
+    CODEGRAPH_BIN_DIR=/usr/local/bin \
+    curl -fsSL https://raw.githubusercontent.com/colbymchenry/codegraph/main/install.sh | sh
 
 # Configure git for sandbox user
 COPY --chown=sandbox:sandbox sandbox/gitconfig /sandbox/.gitconfig
