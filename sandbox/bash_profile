@@ -42,7 +42,7 @@ if ! pgrep -f 'headroom proxy' > /dev/null 2>&1; then
     nohup "$HOME/.local/bin/headroom" proxy --port 8787 \
         --anthropic-api-url "https://inference.local" \
         --no-subscription-tracking \
-        > /tmp/headroom.log 2>&1 &
+        >| /tmp/headroom.log 2>&1 &
 fi
 
 # Source .bashrc for env setup, then exec zsh
