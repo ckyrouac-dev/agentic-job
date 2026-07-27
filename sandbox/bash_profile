@@ -33,8 +33,12 @@ fi
 # We do NOT set ANTHROPIC_API_KEY here; headroom will pass through the key that
 # opencode sends (which inference.local accepts as-is via its own auth layer).
 # HEADROOM_LOG_LEVEL=WARNING keeps the background logs quiet.
+# Start headroom context-compression proxy in the background if not already running.
+# The proxy is started (and restarted if stale) by .sandbox-env, which is
+# re-uploaded by tmux-sandbox on every create/resume with the correct
+# --anthropic-api-url flag pointing at inference.local.  This block is a
+# fallback for the very first login before .sandbox-env has been sourced.
 if ! pgrep -f 'headroom proxy' > /dev/null 2>&1; then
-    HEADROOM_LOG_LEVEL="WARNING" \
     nohup "$HOME/.local/bin/headroom" proxy --port 8787 \
         --anthropic-api-url "https://inference.local" \
         --no-subscription-tracking \
