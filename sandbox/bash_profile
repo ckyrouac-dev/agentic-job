@@ -29,11 +29,12 @@ fi
 
 # Start headroom context-compression proxy in the background if not already running.
 # Headroom listens on localhost:8787 and forwards (compressed) to inference.local.
-# ANTHROPIC_BASE_URL tells headroom where the real upstream is.
+# ANTHROPIC_TARGET_API_URL tells headroom where to forward upstream requests.
+# We do NOT set ANTHROPIC_API_KEY here; headroom will pass through the key that
+# opencode sends (which inference.local accepts as-is via its own auth layer).
 # HEADROOM_LOG_LEVEL=WARNING keeps the background logs quiet.
 if ! pgrep -f 'headroom proxy' > /dev/null 2>&1; then
-    ANTHROPIC_BASE_URL="https://inference.local" \
-    ANTHROPIC_API_KEY="unused" \
+    ANTHROPIC_TARGET_API_URL="https://inference.local" \
     HEADROOM_LOG_LEVEL="WARNING" \
     nohup "$HOME/.local/bin/headroom" proxy --port 8787 \
         > /tmp/headroom.log 2>&1 &
