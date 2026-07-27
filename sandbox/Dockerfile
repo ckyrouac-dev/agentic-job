@@ -56,6 +56,11 @@ RUN curl -fsSL https://opencode.ai/install | bash && \
     cp /root/.opencode/bin/opencode /usr/local/bin/opencode && \
     chmod 755 /usr/local/bin/opencode
 
+# Install CodeGraph system-wide
+RUN curl -fsSL https://raw.githubusercontent.com/colbymchenry/codegraph/main/install.sh | sh && \
+    cp /root/.local/bin/codegraph /usr/local/bin/codegraph && \
+    chmod 755 /usr/local/bin/codegraph
+
 # Configure git for sandbox user
 COPY --chown=sandbox:sandbox sandbox/gitconfig /sandbox/.gitconfig
 
@@ -119,6 +124,13 @@ COPY --from=bcvk-builder --chmod=755 /bcvk/target/release/bcvk /usr/bin/bcvk
 # OpenCode configuration (rewritten at sandbox creation by tmux-sandbox to
 # route through inference.local and auto-approve permissions).
 COPY --chown=sandbox:sandbox dotconfig/opencode/opencode.json /sandbox/.config/opencode/opencode.json
+
+# Wire CodeGraph into the sandbox agents (opencode, claude).
+# codegraph install writes the MCP server config to each agent's config file.
+# Note: opencode.json is overwritten at sandbox creation time by tmux-sandbox;
+# rewrite_config_for_sandbox in agent/opencode.rs preserves the mcpServers entry.
+RUN HOME=/sandbox su -s /bin/bash sandbox -c \
+    'codegraph install --yes'
 
 # Exec zsh as default interactive shell (OpenShell overrides login shell to bash).
 # Use a wrapper bashrc (not a symlink) that sources the dotfiles bashrc and execs zsh.
