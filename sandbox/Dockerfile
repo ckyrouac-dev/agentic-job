@@ -133,7 +133,7 @@ COPY --chown=sandbox:sandbox dotconfig/opencode/opencode.json /sandbox/.config/o
 # Note: opencode.json is overwritten at sandbox creation time by tmux-sandbox;
 # rewrite_config_for_sandbox in agent/opencode.rs preserves the mcpServers entry.
 RUN HOME=/sandbox su -s /bin/bash sandbox -c \
-    'codegraph install --yes'
+    'PATH=/usr/local/bin:/usr/bin:/bin codegraph install --yes'
 
 # Exec zsh as default interactive shell (OpenShell overrides login shell to bash).
 # Use a wrapper bashrc (not a symlink) that sources the dotfiles bashrc and execs zsh.
