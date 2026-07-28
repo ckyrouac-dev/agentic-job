@@ -147,8 +147,10 @@ network_policies:
       - path: /usr/bin/dnf
       - path: /usr/bin/dnf5
       - path: /usr/bin/rpm
-      - path: /usr/libexec/libdnf5/distribution-synchronization
       - path: /usr/bin/curl
+      - path: /usr/libexec/libdnf5/distribution-synchronization
+      # gvproxy provides userspace NAT for podman machine (QEMU) VMs
+      - path: /usr/libexec/podman/gvproxy
   centos_packages:
     name: centos-packages
     # CentOS Stream package mirrors, Koji build system (ostree RPMs),
@@ -177,6 +179,9 @@ network_policies:
       # from inside podman-build containers appear as /usr/bin/pasta.avx2 to the proxy.
       - path: /usr/bin/pasta
       - path: /usr/bin/pasta.avx2
+      # gvproxy provides userspace NAT for podman machine (QEMU) VMs;
+      # dnf/rpm traffic from inside the VM appears as gvproxy on the host
+      - path: /usr/libexec/podman/gvproxy
   github_ssh_over_https:
     name: github-ssh-over-https
     endpoints:
@@ -248,6 +253,9 @@ network_policies:
       # bootc pulls images from inside VMs via the host's podman-remote socket;
       # the host-side podman proxy also needs registry access
       - path: /usr/bin/bootc
+      # gvproxy provides userspace NAT for podman machine (QEMU) VMs;
+      # all outbound TCP from inside the VM appears as gvproxy on the host
+      - path: /usr/libexec/podman/gvproxy
   redhat_internal_ssh:
     name: redhat-internal-ssh
     # SSH access to Red Hat internal lab machines in the bos2 datacenter.
