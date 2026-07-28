@@ -50,8 +50,8 @@ RUN <<EOF
     dotfiles/setup.sh -v -z
 EOF
 
-# Pre-install neovim plugins from lock file
-RUN nvim --headless "+Lazy! restore" +qa
+# Pre-install neovim plugins from lock file and compile treesitter parsers
+RUN nvim --headless "+Lazy! restore" +qa && nvim --headless "+TSUpdateSync" +qa
 
 # Install Claude Code
 RUN curl -fsSL https://claude.ai/install.sh | bash
