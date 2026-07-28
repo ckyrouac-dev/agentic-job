@@ -2,6 +2,7 @@ acli
 bash-completion
 cargo
 cargo-rpm-macros
+clang-tools-extra
 composefs-devel
 diff-so-fancy
 dosfstools
@@ -52,5 +53,6 @@ tmt+provision-container
 tmt+provision-virtual
 unzip
 virt-install
+wget
 zsh
 zstd

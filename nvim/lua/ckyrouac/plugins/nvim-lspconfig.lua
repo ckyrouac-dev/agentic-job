@@ -76,7 +76,7 @@ return {
 
       -- Ensure the servers above are installed via Mason
       require("mason-lspconfig").setup({
-        ensure_installed = { "lua_ls", "gopls", "pyright" },
+        ensure_installed = { "lua_ls", "gopls", "pyright", "yamlls", "clangd" },
       })
 
       -- rustaceanvim handles rust_analyzer; configure it before the plugin loads

@@ -96,7 +96,7 @@ RUN HOME=/sandbox su -s /bin/bash sandbox -c \
 RUN su -s /bin/bash -l sandbox -c \
     'export GOTOOLCHAIN=auto && nvim --headless \
       -c "lua vim.defer_fn(function() vim.cmd([[quitall]]) end, 90000)" \
-      -c "MasonInstall lua-language-server stylua gopls goimports delve jq"'
+      -c "MasonInstall lua-language-server stylua gopls goimports delve jq clangd yaml-language-server"'
 
 # Setup zsh for sandbox user
 COPY --chown=sandbox:sandbox . /sandbox/dotfiles/
