@@ -51,6 +51,7 @@ tldr
 tmt
 tmt+provision-container
 tmt+provision-virtual
+trash-cli
 unzip
 virt-install
 wget
