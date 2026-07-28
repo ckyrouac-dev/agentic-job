@@ -168,7 +168,7 @@
   "skills": {
     "paths": [
       "/sandbox/bootc-team-operations/agent-skills/skills",
-      "~/projects/bootc-team-operations/agent-skills/skills"
+      "~/projects/bootc-team-operations/agent-skills/skills",
       "~/.config/opencode/skills"
     ]
   },
