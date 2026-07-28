@@ -52,7 +52,8 @@ EOF
 
 # Pre-install neovim plugins from lock file and compile treesitter parsers
 RUN nvim --headless "+Lazy! restore" +qa && \
-    nvim -l /home/claude/.local/share/nvim/lazy/nvim-treesitter/scripts/install-parsers.lua --update all
+    cd /home/claude/.local/share/nvim/lazy/nvim-treesitter && \
+    nvim -l scripts/install-parsers.lua --update all
 
 # Install Claude Code
 RUN curl -fsSL https://claude.ai/install.sh | bash
