@@ -88,7 +88,8 @@ COPY --chown=sandbox:sandbox nvim /sandbox/.config/nvim
 RUN mkdir -p /sandbox/.local/share/nvim /sandbox/.local/state/nvim /sandbox/.cache/nvim && \
     chown -R sandbox:sandbox /sandbox/.local /sandbox/.cache
 RUN HOME=/sandbox su -s /bin/bash sandbox -c \
-    'nvim --headless "+Lazy! sync" +qa && nvim --headless "+TSUpdateSync" +qa'
+    'nvim --headless "+Lazy! sync" +qa && \
+     nvim -l /sandbox/.local/share/nvim/lazy/nvim-treesitter/scripts/install-parsers.lua --update all'
 
 # Pre-install Mason language servers (avoids runtime downloads blocked by sandbox network policy)
 # GOTOOLCHAIN=auto lets Go download the toolchain version required by gopls.
