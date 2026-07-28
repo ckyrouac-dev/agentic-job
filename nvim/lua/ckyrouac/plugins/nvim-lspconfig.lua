@@ -11,7 +11,6 @@ return {
       "saghen/blink.cmp",
 
       -- Useful status updates for LSP
-      -- NOTE: `opts = {}` is the same as calling `require('fidget').setup({})`
       { "j-hui/fidget.nvim", opts = {} },
 
       -- Additional lua configuration, makes nvim stuff amazing!
@@ -20,52 +19,83 @@ return {
     config = function()
       vim.lsp.inlay_hint.enable(false)
 
-      -- :LspInfo border
-      require("lspconfig.ui.windows").default_options = {
-        border = "rounded",
-      }
-
       -- neovim lua configuration
       require("neodev").setup({
         library = { plugins = { "nvim-dap-ui" }, types = true },
       })
 
-      local servers = {
-        yamlls = {},
-        clangd = {},
+      -- Per-server settings (merged on top of nvim-lspconfig's bundled lsp/*.lua defaults)
+      local server_settings = {
         gopls = {
-          gopls = {
-            semanticTokens = true,
+          settings = {
+            gopls = { semanticTokens = true },
           },
         },
-        pyright = {},
-        -- rust_analyzer = {},
-        -- tsserver = {},
-        -- html = { filetypes = { 'html', 'twig', 'hbs'} },
-
         lua_ls = {
-          Lua = {
-            workspace = { checkThirdParty = false },
-            telemetry = { enable = false },
-            diagnostics = {
-              disable = { "missing-fields" },
-              globals = { "vim" },
+          settings = {
+            Lua = {
+              workspace = { checkThirdParty = false },
+              telemetry = { enable = false },
+              diagnostics = {
+                disable = { "missing-fields" },
+                globals = { "vim" },
+              },
+            },
+          },
+        },
+        clangd = {
+          cmd = { "clangd", "--offset-encoding=utf-16" },
+        },
+        yamlls = {
+          settings = {
+            yaml = {
+              schemas = {
+                ["https://json.schemastore.org/github-workflow.json"] = "/.github/workflows/*",
+              },
             },
           },
         },
       }
 
-      -- -- nvim-cmp supports additional completion capabilities, so broadcast that to servers
-      local capabilities = vim.lsp.protocol.make_client_capabilities()
-      -- capabilities = require("cmp_nvim_lsp").default_capabilities(capabilities)
-
-      local lspconfig = require("lspconfig")
-      for server, config in pairs(servers) do
-        config.capabilities = require("blink.cmp").get_lsp_capabilities(config.capabilities)
-        lspconfig[server].setup(config)
+      -- Inject blink.cmp capabilities into every server config
+      local capabilities = require("blink.cmp").get_lsp_capabilities()
+      for server, cfg in pairs(server_settings) do
+        cfg.capabilities = capabilities
+        vim.lsp.config(server, cfg)
       end
 
-      -- Set up LSP keymaps via LspAttach autocmd so they apply to any buffer
+      -- Servers with no extra settings still need capabilities
+      local plain_servers = { "pyright", "nushell" }
+      for _, server in ipairs(plain_servers) do
+        vim.lsp.config(server, { capabilities = capabilities })
+      end
+
+      -- Enable all servers (mason-lspconfig also auto-enables installed ones)
+      local all_servers = vim.list_extend(vim.tbl_keys(server_settings), plain_servers)
+      vim.lsp.enable(all_servers)
+
+      -- Ensure the servers above are installed via Mason
+      require("mason-lspconfig").setup({
+        ensure_installed = { "lua_ls", "gopls", "pyright", "yamlls", "clangd" },
+      })
+
+      -- rustaceanvim handles rust_analyzer; configure it before the plugin loads
+      vim.g.rustaceanvim = {
+        server = {
+          capabilities = capabilities,
+          status_notify_level = "warn",
+          settings = {
+            ["rust-analyzer"] = {
+              check = { workspace = false },
+            },
+          },
+        },
+        tools = {
+          float_win_config = { border = "rounded" },
+        },
+      }
+
+      -- LSP keymaps via LspAttach autocmd
       vim.api.nvim_create_autocmd("LspAttach", {
         group = vim.api.nvim_create_augroup("UserLspConfig", {}),
         callback = function(ev)
@@ -104,9 +134,7 @@ return {
           )
 
           nmap("<leader>D", require("telescope.builtin").lsp_type_definitions, "Type Definition")
-
           nmap("K", vim.lsp.buf.hover, "Hover Documentation")
-
           nmap("<leader>wa", vim.lsp.buf.add_workspace_folder, "Workspace Add Folder")
           nmap("<leader>wr", vim.lsp.buf.remove_workspace_folder, "Workspace Remove Folder")
 
@@ -122,52 +150,7 @@ return {
         end,
       })
 
-      -- Keep on_attach for rustaceanvim (keymaps handled by LspAttach autocmd above)
-      local on_attach = function(client, bufnr) end
-
-      -- Ensure the servers above are installed
-      local mason_lspconfig = require("mason-lspconfig")
-
-      mason_lspconfig.setup({
-        ensure_installed = vim.tbl_keys(servers),
-      })
-
-      mason_lspconfig.setup_handlers({
-        -- Default handler for all servers
-        function(server_name)
-          require("lspconfig")[server_name].setup({
-            capabilities = capabilities,
-            on_attach = on_attach,
-            settings = servers[server_name],
-            filetypes = (servers[server_name] or {}).filetypes,
-            semanticTokens = true,
-          })
-        end,
-        -- Disable rust_analyzer since rustaceanvim handles it
-        ["rust_analyzer"] = function() end,
-      })
-
-      vim.g.rustaceanvim = {
-        server = {
-          on_attach = on_attach,
-          -- Show warning notifications when rust-analyzer has issues
-          status_notify_level = "warn",
-          settings = {
-            ["rust-analyzer"] = {
-              check = {
-                workspace = false,
-              },
-            },
-          },
-        },
-        tools = {
-          float_win_config = {
-            border = "rounded",
-          },
-        },
-      }
-
-      -- configure the built in diagnostics
+      -- Diagnostics config
       vim.diagnostic.config({
         signs = true,
         update_in_insert = false,
@@ -176,68 +159,13 @@ return {
           severity = { max = vim.diagnostic.severity.INFO },
         },
         virtual_text = false,
-
-        -- virtual_text = {
-        --   severity = {
-        --     min = vim.diagnostic.severity.ERROR,
-        --   }
-        -- }
       })
 
-      -- c config
-      -- require("cmp_nvim_lsp")
-
-      require("lspconfig").clangd.setup({
-        on_attach = on_attach,
-        capabilities = capabilities,
-        cmd = {
-          "clangd",
-          "--offset-encoding=utf-16",
-        },
-      })
-
-      require("lspconfig").nushell.setup({
-        on_attach = on_attach,
-        capabilities = capabilities,
-      })
-
-      require("lspconfig").yamlls.setup({
-        on_attach = on_attach,
-        capabilities = capabilities,
-        settings = {
-          yaml = {
-            schemas = {
-              ["https://json.schemastore.org/github-workflow.json"] = "/.github/workflows/*",
-            },
-          },
-        },
-      })
-
-      vim.api.nvim_create_autocmd({ "CursorHold" }, {
+      -- Document highlight on cursor hold
+      vim.api.nvim_create_autocmd({ "CursorHold", "CursorHoldI" }, {
         pattern = { "*" },
         callback = function()
-          if vim.bo.filetype == "nu" then
-            return
-          end
-
-          -- Only highlight if an LSP client with documentHighlight support is attached
-          for _, client in pairs(vim.lsp.get_clients({ bufnr = 0 })) do
-            if client.server_capabilities.documentHighlightProvider then
-              vim.lsp.buf.document_highlight()
-              return
-            end
-          end
-        end,
-      })
-
-      vim.api.nvim_create_autocmd({ "CursorHoldI" }, {
-        pattern = { "*" },
-        callback = function()
-          if vim.bo.filetype == "nu" then
-            return
-          end
-
-          -- Only highlight if an LSP client with documentHighlight support is attached
+          if vim.bo.filetype == "nu" then return end
           for _, client in pairs(vim.lsp.get_clients({ bufnr = 0 })) do
             if client.server_capabilities.documentHighlightProvider then
               vim.lsp.buf.document_highlight()
