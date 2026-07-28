@@ -14,18 +14,21 @@ return {
       -- The old require("nvim-treesitter.configs").setup() no longer exists.
       -- Parsers are installed via :TSInstall or TSUpdate; highlighting is
       -- enabled per-filetype via vim.treesitter.start() (built into Neovim).
-      require("nvim-treesitter").setup()
-
       -- Enable treesitter highlighting for common filetypes
       local langs = {
         "c", "cpp", "go", "lua", "python", "rust",
         "tsx", "javascript", "typescript", "vimdoc", "vim",
-        "bash", "markdown", "nu",
+        "bash", "markdown", "markdown_inline", "nu",
       }
+
+      require("nvim-treesitter").setup({
+        ensure_installed = langs,
+      })
+
       vim.api.nvim_create_autocmd("FileType", {
         pattern = langs,
         callback = function()
-          vim.treesitter.start()
+          pcall(vim.treesitter.start)
         end,
       })
 
