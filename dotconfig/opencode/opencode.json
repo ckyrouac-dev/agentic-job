@@ -1,6 +1,17 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "model": "vertex/claude-opus-4-5@20251101",
+  "model": "google-vertex/claude-sonnet-5@default",
+  "provider": {
+    "google-vertex": {
+      "models": {
+        "claude-sonnet-5@default": { "limit": { "context": 200000, "output": 128000 } },
+        "claude-opus-4-6@default": { "limit": { "context": 500000, "output": 128000 } },
+        "gemini-3.6-flash": { "limit": { "context": 200000, "output": 65536 } },
+        "gemini-3.5-flash-lite": { "limit": { "context": 200000, "output": 65536 } },
+        "gemini-3.1-pro-preview": { "limit": { "context": 500000, "output": 65536 } }
+      }
+    }
+  },
   "permission": {
     "read": {
       "*": "allow",
@@ -196,22 +207,61 @@
   },
   "agent": {
     "build": {
-      "model": "anthropic/claude-opus-4-6"
+      "prompt": "For non-trivial tasks, first use @architect-c or @architect-g to draft an implementation plan or sketch, then dispatch @general-c or @general-g subagents to implement and verify the result. Have another subagent review the work before considering the task complete."
     },
     "plan": {
-      "model": "anthropic/claude-opus-4-6"
-    },
-    "explore": {
-      "model": "anthropic/claude-sonnet-5"
+      "model": "anthropic/claude-opus-4-8"
     },
     "general": {
-      "model": "anthropic/claude-sonnet-4-6"
+      "description": "General-purpose subagent for multi-step tasks.",
+      "mode": "subagent"
     },
-    "summary": {
-      "model": "google-vertex/gemini-flash-latest"
+    "explore": {
+      "description": "Fast read-only codebase exploration.",
+      "mode": "subagent",
+      "model": "google-vertex/gemini-3.6-flash"
+    },
+    "flash": {
+      "description": "Cheap/fast subagent for simple, low-stakes tasks using Gemini Flash-Lite.",
+      "mode": "subagent",
+      "model": "google-vertex/gemini-3.5-flash-lite"
     },
     "compaction": {
-      "model": "anthropic/claude-opus-4-6"
+      "model": "google-vertex/claude-sonnet-5@default"
+    },
+    "title": {
+      "model": "google-vertex/gemini-3.6-flash"
+    },
+    "summary": {
+      "model": "google-vertex/gemini-3.6-flash"
+    },
+    "general-c": {
+      "description": "General-purpose subagent (Sonnet); can pair with @general-g for review/consensus",
+      "mode": "subagent",
+      "model": "google-vertex/claude-sonnet-5@default"
+    },
+    "general-g": {
+      "description": "General-purpose subagent (Gemini Flash); can pair with @general-c for review/consensus.",
+      "mode": "subagent",
+      "model": "google-vertex/gemini-3.6-flash"
+    },
+    "architect-c46": {
+      "description": "Architect for hard problems: planning, design, complex debugging, architectural decisions, tricky refactors. Also consider asking @architect-g and aiming for consensus.",
+      "mode": "subagent",
+      "model": "google-vertex/claude-opus-4-6@default",
+      "color": "warning"
+    },
+    "architect-c48": {
+      "description": "Architect for hard problems: planning, design, complex debugging, architectural decisions, tricky refactors. Also consider asking @architect-g and aiming for consensus.",
+      "mode": "subagent",
+      "model": "anthropic/claude-opus-4-8",
+      "color": "warning"
+    },
+    "architect-g": {
+      "description": "Architect for hard problems: planning, design, complex debugging, architectural decisions, tricky refactors. Also consider asking @architect-c and aiming for consensus.",
+      "mode": "subagent",
+      "model": "google-vertex/gemini-3.1-pro-preview",
+      "color": "#4285f4"
     }
   }
 }
