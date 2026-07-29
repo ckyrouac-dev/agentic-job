@@ -99,11 +99,6 @@ network_policies:
       - path: /usr/local/bin/opencode
       - path: /usr/bin/node
       - path: /usr/bin/node-22
-      # headroom proxy binary (uv tool install puts it here for the sandbox user)
-      - path: /sandbox/.local/bin/headroom
-      # Python interpreter that headroom runs under
-      - path: /sandbox/.local/share/uv/tools/headroom-ai/bin/python3
-      - path: /sandbox/.local/share/uv/tools/headroom-ai/bin/python
   github_rest_api:
     name: github-rest-api
     endpoints:
@@ -198,6 +193,8 @@ network_policies:
               path: /**/git-upload-pack
     binaries:
       - path: /usr/bin/git
+      # cargo fetches git dependencies (e.g. composefs-rs) directly from github
+      - path: /usr/bin/cargo
   github_releases:
     name: github-releases
     # curl downloads release artifacts (e.g. nushell binary) from GitHub
@@ -243,6 +240,11 @@ network_policies:
       - host: registry.access.redhat.com
         port: 443
       - host: "*.access.redhat.com"
+        port: 443
+      # Signature verification fetches come from the bare hostname (no subdomain),
+      # e.g. access.redhat.com/webassets/docker/content/sigstore/...
+      # The *.access.redhat.com wildcard does not match this.
+      - host: access.redhat.com
         port: 443
     binaries:
       - path: /usr/bin/podman
