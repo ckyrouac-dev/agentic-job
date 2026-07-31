@@ -46,6 +46,7 @@ ipa-client
 just
 keepassxc
 kernel-devel
+kexec-tools
 kitty
 langpacks-en_GB
 lazygit
@@ -77,6 +78,7 @@ powerline
 printer-driver-brlaser
 python3-libselinux
 python3-neovim
+rasdaemon
 rhc
 ripgrep
 rofi-wayland
