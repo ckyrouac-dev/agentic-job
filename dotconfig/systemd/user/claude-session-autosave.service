@@ -8,7 +8,7 @@ After=openshell-gateway.service
 Type=oneshot
 # saveall is best-effort: it warns on individual sandbox failures but always
 # exits 0 so the timer is not marked as failed when sandboxes are unreachable.
-ExecStart=/var/home/chris/dotfiles/bin/tmux-sandbox saveall
+ExecStart=%h/.local/bin/tmux-sandbox saveall
 # Capture output in the journal (visible via: journalctl --user -u claude-session-autosave)
 StandardOutput=journal
 StandardError=journal
