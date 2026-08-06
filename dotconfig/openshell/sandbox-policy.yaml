@@ -246,6 +246,10 @@ network_policies:
       # The *.access.redhat.com wildcard does not match this.
       - host: access.redhat.com
         port: 443
+      # Candidate-build registry used by the rhel-bootc Konflux
+      # candidate-build-test pipeline (Brew/Errata advisory builds).
+      - host: images.paas.redhat.com
+        port: 443
     binaries:
       - path: /usr/bin/podman
       - path: /usr/bin/crun
@@ -258,6 +262,50 @@ network_policies:
       # gvproxy provides userspace NAT for podman machine (QEMU) VMs;
       # all outbound TCP from inside the VM appears as gvproxy on the host
       - path: /usr/libexec/podman/gvproxy
+  openshift_konflux:
+    name: openshift-konflux
+    # Konflux OpenShift cluster API (rhel-bootc-tenant namespace) used by `oc`
+    # to inspect/manage PipelineRuns for the candidate-build-test pipeline.
+    endpoints:
+      - host: api.stone-prod-p02.hjvn.p1.openshiftapps.com
+        port: 6443
+        tls: skip   # oc validates the cluster's own TLS cert/token; needs passthrough, not MITM
+    binaries:
+      - path: /usr/local/bin/oc
+  testing_farm_api:
+    name: testing-farm-api
+    # Testing Farm request submission/polling and artifact retrieval, used by
+    # the `testing-farm` CLI and by direct curl polling of request status.
+    endpoints:
+      - host: api.dev.testing-farm.io
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-write
+      - host: api.testing-farm.io
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-write
+      - host: artifacts.osci.redhat.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-write
+    binaries:
+      - path: /usr/bin/curl
+      - path: /sandbox/.local/bin/testing-farm
+  gitlab_ssh:
+    name: gitlab-ssh
+    # GitLab access for the rhel-bootc and bootc-workflow-test repos, both of
+    # which use git@gitlab.com (real SSH, not the smart-HTTP trick GitHub uses).
+    endpoints:
+      - host: gitlab.com
+        port: 22
+        tls: skip
+    binaries:
+      - path: /usr/bin/git
+      - path: /usr/bin/ssh
   redhat_internal_ssh:
     name: redhat-internal-ssh
     # SSH access to Red Hat internal lab machines in the bos2 datacenter.
