@@ -121,6 +121,14 @@ RUN mkdir -p /sandbox/.cache/gitstatus && \
 RUN dnf -y install podman && \
     chmod u+s /usr/bin/newuidmap /usr/bin/newgidmap
 
+# Install the OpenShift CLI (oc). Not packaged in Fedora repos, so pull the
+# official static binary tarball (same pattern as the Neovim install below).
+RUN curl -fsSL "https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/stable/openshift-client-linux.tar.gz" \
+        -o /tmp/oc.tar.gz && \
+    tar -C /usr/local/bin -xzf /tmp/oc.tar.gz oc kubectl && \
+    rm /tmp/oc.tar.gz && \
+    chmod 755 /usr/local/bin/oc /usr/local/bin/kubectl
+
 # Configure podman for rootless operation inside sandbox
 RUN mkdir -p /sandbox/.config/containers && \
     echo '[storage]' > /sandbox/.config/containers/storage.conf && \
@@ -145,6 +153,11 @@ RUN HOME=/sandbox su -s /bin/bash sandbox -c \
 
 # Install uv (fast Python package/tool manager) system-wide.
 RUN curl -fsSL https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
+
+# Install the Testing Farm CLI (tft-cli, provides the `testing-farm` command)
+# as a uv tool for the sandbox user. Lands in /sandbox/.local/bin/testing-farm.
+RUN HOME=/sandbox su -s /bin/bash sandbox -c \
+    'uv tool install tft-cli'
 
 # Install headroom-ai (context compression proxy) as a uv tool for the sandbox user.
 # [proxy] extra is sufficient for running `headroom proxy --port 8787`.
