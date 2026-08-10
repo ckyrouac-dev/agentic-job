@@ -10,5 +10,5 @@ README.md
 LICENSE
 *.md
 toolbox
-target
-node_modules
+**/target
+**/node_modules
