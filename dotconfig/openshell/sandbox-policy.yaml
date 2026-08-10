@@ -305,13 +305,17 @@ network_policies:
     name: gitlab-ssh
     # GitLab access for the rhel-bootc and bootc-workflow-test repos, both of
     # which use git@gitlab.com (real SSH, not the smart-HTTP trick GitHub uses).
+    # Port 443 is also included for HTTPS git push/clone with a token.
     endpoints:
       - host: gitlab.com
         port: 22
         tls: skip
+      - host: gitlab.com
+        port: 443
     binaries:
       - path: /usr/bin/git
       - path: /usr/bin/ssh
+      - path: /usr/bin/curl
   redhat_internal_ssh:
     name: redhat-internal-ssh
     # SSH access to Red Hat internal lab machines in the bos2 datacenter.
