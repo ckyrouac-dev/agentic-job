@@ -295,9 +295,7 @@ network_policies:
         access: read-write
       - host: artifacts.osci.redhat.com
         port: 443
-        protocol: rest
-        enforcement: enforce
-        access: read-write
+        tls: skip
     binaries:
       - path: /usr/bin/curl
       - path: /sandbox/.local/bin/testing-farm
