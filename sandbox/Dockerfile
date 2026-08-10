@@ -94,10 +94,18 @@ RUN HOME=/sandbox su -s /bin/bash sandbox -c \
 
 # Pre-install Mason language servers (avoids runtime downloads blocked by sandbox network policy)
 # GOTOOLCHAIN=auto lets Go download the toolchain version required by gopls.
+# gopls/goimports/delve are built via `go install`, which leaves the Go build
+# cache and module cache behind under $HOME; the compiled binaries land in
+# Mason's own bin dir, so these caches aren't needed at runtime. They're
+# removed in this same layer (~2.5GB, ~90k files) to keep the image's
+# /sandbox content small — OpenShell copies this into a fresh volume on a
+# sandbox's first start, and a bloated /sandbox makes that copy slow enough
+# to trip client-side start timeouts.
 RUN su -s /bin/bash -l sandbox -c \
     'export GOTOOLCHAIN=auto && nvim --headless \
       -c "lua vim.defer_fn(function() vim.cmd([[quitall]]) end, 90000)" \
-      -c "MasonInstall lua-language-server stylua gopls goimports delve jq clangd yaml-language-server pyright"'
+      -c "MasonInstall lua-language-server stylua gopls goimports delve jq clangd yaml-language-server pyright"' && \
+    rm -rf /sandbox/go/pkg /sandbox/.cache/go-build
 
 # Setup zsh for sandbox user
 COPY --chown=sandbox:sandbox . /sandbox/dotfiles/
