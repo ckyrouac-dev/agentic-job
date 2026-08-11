@@ -270,10 +270,16 @@ network_policies:
       - host: images.paas.redhat.com
         port: 443
       # Fedora bootc base images (e.g. registry.fedoraproject.org/fedora-bootc:44)
+      # Blob pulls are redirected from registry.fedoraproject.org to the CDN.
       - host: registry.fedoraproject.org
         port: 443
-      # Plex Media Server RPM packages fetched via curl/podman during image build
+      - host: cdn.registry.fedoraproject.org
+        port: 443
+      # Plex Media Server RPM packages and repo metadata fetched via curl/podman
+      # during image build. repo.plex.tv hosts the RPM repository index and packages.
       - host: downloads.plex.tv
+        port: 443
+      - host: repo.plex.tv
         port: 443
     binaries:
       - path: /usr/bin/podman
