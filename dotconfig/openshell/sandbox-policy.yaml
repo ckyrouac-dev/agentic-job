@@ -110,6 +110,12 @@ network_policies:
     binaries:
       - path: /usr/local/bin/claude
       - path: /usr/bin/gh
+      - path: /usr/local/bin/gh
+      - path: /usr/bin/git
+      - path: /usr/local/bin/git
+      - path: /usr/local/bin/opencode
+      - path: /usr/bin/node
+      - path: /usr/bin/node-22
   crates_io:
     name: crates-io
     endpoints:
