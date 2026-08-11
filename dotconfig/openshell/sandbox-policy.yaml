@@ -4,6 +4,10 @@ version: 1
 # capability for agent processes so that libvirt can create the netlink sockets
 # it needs for network-interface enumeration and device-event monitoring.
 allow_containers: true
+seccomp:
+  # allow_containers permits the unshare/clone syscalls that bcvk (and podman)
+  # need to create nested PID/user namespaces for virtiofsd and QEMU VMs.
+  mode: allow_containers
 filesystem_policy:
   include_workdir: true
   read_only:
