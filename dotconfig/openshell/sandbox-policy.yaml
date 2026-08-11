@@ -269,6 +269,12 @@ network_policies:
       # candidate-build-test pipeline (Brew/Errata advisory builds).
       - host: images.paas.redhat.com
         port: 443
+      # Fedora bootc base images (e.g. registry.fedoraproject.org/fedora-bootc:44)
+      - host: registry.fedoraproject.org
+        port: 443
+      # Plex Media Server RPM packages fetched via curl/podman during image build
+      - host: downloads.plex.tv
+        port: 443
     binaries:
       - path: /usr/bin/podman
       - path: /usr/bin/crun
@@ -658,6 +664,22 @@ network_policies:
         enforcement: enforce
         access: read-only
       - host: docs.headroomlabs.ai
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+      # Plex Media Server documentation and package downloads
+      - host: plex.tv
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+      - host: support.plex.tv
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+      - host: downloads.plex.tv
         port: 443
         protocol: rest
         enforcement: enforce
