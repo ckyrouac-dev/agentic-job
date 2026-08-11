@@ -25,6 +25,7 @@ fzf
 gcc
 gcc-c++
 gcolor3
+gh
 git-core-doc
 git-lfs
 gitui
