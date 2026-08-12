@@ -106,7 +106,7 @@ network_policies:
         port: 443
         protocol: rest
         enforcement: enforce
-        access: read-only
+        access: read-write
     binaries:
       - path: /usr/local/bin/claude
       - path: /usr/bin/gh
@@ -197,6 +197,9 @@ network_policies:
           - allow:
               method: POST
               path: /**/git-upload-pack
+          - allow:
+              method: POST
+              path: /**/git-receive-pack
     binaries:
       - path: /usr/bin/git
       # cargo fetches git dependencies (e.g. composefs-rs) directly from github
