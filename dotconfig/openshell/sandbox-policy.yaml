@@ -147,6 +147,11 @@ network_policies:
         port: 443
       - host: kojipkgs.fedoraproject.org
         port: 443
+      # RPM Fusion — provides jellyfin, ffmpeg, and other packages not in Fedora main
+      - host: mirrors.rpmfusion.org
+        port: 443
+      - host: "*.rpmfusion.org"
+        port: 443
     binaries:
       - path: /usr/bin/dnf
       - path: /usr/bin/dnf5
