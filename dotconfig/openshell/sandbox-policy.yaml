@@ -130,6 +130,9 @@ network_policies:
         tls: skip
     binaries:
       - path: /usr/bin/cargo
+      # gvproxy routes all outbound traffic from the QEMU podman machine VM;
+      # cargo inside the VM needs crates.io access
+      - path: /usr/libexec/podman/gvproxy
   fedora_packages:
     name: fedora-packages
     endpoints:
@@ -252,6 +255,9 @@ network_policies:
       - path: /usr/bin/git
       # cargo fetches git dependencies (e.g. composefs-rs) directly from github
       - path: /usr/bin/cargo
+      # gvproxy routes all outbound traffic from the QEMU podman machine VM;
+      # cargo inside the VM needs git access to fetch composefs-rs
+      - path: /usr/libexec/podman/gvproxy
   github_releases:
     name: github-releases
     # curl downloads release artifacts (e.g. nushell binary) from GitHub
