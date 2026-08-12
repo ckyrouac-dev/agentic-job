@@ -106,7 +106,7 @@ network_policies:
         port: 443
         protocol: rest
         enforcement: enforce
-        access: read-write
+        access: read-only
     binaries:
       - path: /usr/local/bin/claude
       - path: /usr/bin/gh
@@ -197,9 +197,6 @@ network_policies:
           - allow:
               method: POST
               path: /**/git-upload-pack
-          - allow:
-              method: POST
-              path: /**/git-receive-pack
     binaries:
       - path: /usr/bin/git
       # cargo fetches git dependencies (e.g. composefs-rs) directly from github
@@ -215,6 +212,19 @@ network_policies:
         port: 443
     binaries:
       - path: /usr/bin/curl
+  github_actions_logs:
+    name: github-actions-logs
+    # GitHub Actions log blobs are served from two CDN domains:
+    #   - results-receiver.actions.githubusercontent.com (log zip index)
+    #   - *.blob.core.windows.net (Azure Blob Storage, actual log content)
+    # These are needed so `gh run view --log-failed` can download job logs.
+    endpoints:
+      - host: results-receiver.actions.githubusercontent.com
+        port: 443
+      - host: "*.blob.core.windows.net"
+        port: 443
+    binaries:
+      - path: /usr/bin/gh
   service_gator:
     name: service-gator
     endpoints:
