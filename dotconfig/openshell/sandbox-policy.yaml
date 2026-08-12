@@ -147,6 +147,9 @@ network_policies:
         port: 443
       - host: kojipkgs.fedoraproject.org
         port: 443
+      # Cisco openh264 codec packages (Fedora openh264 repo)
+      - host: codecs.fedoraproject.org
+        port: 443
       # RPM Fusion — provides jellyfin, ffmpeg, and other packages not in Fedora main
       # mirrors.rpmfusion.org redirects to third-party CDN mirrors
       - host: mirrors.rpmfusion.org
