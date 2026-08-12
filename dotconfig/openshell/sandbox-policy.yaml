@@ -160,6 +160,10 @@ network_policies:
       - path: /usr/libexec/libdnf5/distribution-synchronization
       # gvproxy provides userspace NAT for podman machine (QEMU) VMs
       - path: /usr/libexec/podman/gvproxy
+      # pasta / pasta.avx2 provides rootless container networking; TCP connections
+      # from inside podman-build containers appear as /usr/bin/pasta.avx2 to the proxy
+      - path: /usr/bin/pasta
+      - path: /usr/bin/pasta.avx2
   centos_packages:
     name: centos-packages
     # CentOS Stream package mirrors, Koji build system (ostree RPMs),
