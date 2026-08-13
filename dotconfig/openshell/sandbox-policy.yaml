@@ -400,6 +400,18 @@ network_policies:
     binaries:
       - path: /usr/bin/ssh
       - path: /usr/bin/ncat
+  local_ssh:
+    name: local-ssh
+    # SSH access to LAN machines (e.g. the Plex/Jellyfin bootc server).
+    endpoints:
+      - host: 192.168.1.126
+        port: 22
+        tls: skip
+    binaries:
+      - path: /usr/bin/ssh
+      - path: /usr/bin/ncat
+      - path: /usr/bin/scp
+      - path: /usr/bin/sftp
   redhat_jira_mcp:
     name: redhat-jira-mcp
     endpoints:
