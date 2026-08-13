@@ -147,32 +147,48 @@ network_policies:
         port: 443
       - host: kojipkgs.fedoraproject.org
         port: 443
-      # Cisco openh264 codec packages (Fedora openh264 repo)
+      # Cisco openh264 codec packages — served over plain HTTP
       - host: codecs.fedoraproject.org
         port: 443
       - host: ciscobinary.openh264.org
         port: 443
-      # Additional RPM Fusion / Fedora mirror CDN hosts seen during podman build
+      - host: ciscobinary.openh264.org
+        port: 80
+      # Additional RPM Fusion / Fedora mirror CDN hosts (HTTP + HTTPS)
       - host: mirror.us.leaseweb.net
         port: 443
+      - host: mirror.us.leaseweb.net
+        port: 80
       - host: mirror.lstn.net
         port: 443
+      - host: mirror.lstn.net
+        port: 80
       - host: mirror.uoregon.edu
         port: 443
+      - host: mirror.uoregon.edu
+        port: 80
       - host: mirrors.rc.rit.edu
         port: 443
+      - host: mirrors.rc.rit.edu
+        port: 80
       - host: mirror.math.princeton.edu
         port: 443
+      - host: mirror.math.princeton.edu
+        port: 80
       # RPM Fusion — provides jellyfin, ffmpeg, and other packages not in Fedora main
-      # mirrors.rpmfusion.org redirects to third-party CDN mirrors
+      # mirrors.rpmfusion.org redirects to third-party CDN mirrors (HTTP + HTTPS)
       - host: mirrors.rpmfusion.org
         port: 443
       - host: "*.rpmfusion.org"
         port: 443
       - host: mirror.fcix.net
         port: 443
+      - host: mirror.fcix.net
+        port: 80
       - host: "*.mm.fcix.net"
         port: 443
+      - host: "*.mm.fcix.net"
+        port: 80
       - host: repos.eggycrew.com
         port: 443
     binaries:
