@@ -155,6 +155,14 @@ network_policies:
       # Additional RPM Fusion / Fedora mirror CDN hosts seen during podman build
       - host: mirror.us.leaseweb.net
         port: 443
+      - host: mirror.lstn.net
+        port: 443
+      - host: mirror.uoregon.edu
+        port: 443
+      - host: mirrors.rc.rit.edu
+        port: 443
+      - host: mirror.math.princeton.edu
+        port: 443
       # RPM Fusion — provides jellyfin, ffmpeg, and other packages not in Fedora main
       # mirrors.rpmfusion.org redirects to third-party CDN mirrors
       - host: mirrors.rpmfusion.org
