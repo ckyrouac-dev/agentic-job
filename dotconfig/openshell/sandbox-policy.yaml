@@ -403,8 +403,10 @@ network_policies:
   local_ssh:
     name: local-ssh
     # SSH access to LAN machines (e.g. the Plex/Jellyfin bootc server).
+    # Note: bare IP addresses are not matched by the policy engine — use the
+    # hostname alias defined in ~/.ssh/config which maps to the IP.
     endpoints:
-      - host: 192.168.1.126
+      - host: plex-server.local
         port: 22
         tls: skip
     binaries:
