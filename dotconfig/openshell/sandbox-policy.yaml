@@ -82,6 +82,11 @@ network_policies:
         protocol: rest
         enforcement: enforce
         access: read-only
+      - host: models.opencode.ai
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
       - host: registry.npmjs.org
         port: 443
         protocol: rest
