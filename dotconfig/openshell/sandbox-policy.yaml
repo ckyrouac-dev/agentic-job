@@ -409,6 +409,9 @@ network_policies:
       - host: plex-server.local
         port: 22
         tls: skip
+      - host: tv.chriskyrouac.com
+        port: 22
+        tls: skip
     binaries:
       - path: /usr/bin/ssh
       - path: /usr/bin/ncat
