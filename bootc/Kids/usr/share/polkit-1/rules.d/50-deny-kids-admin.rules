@@ -1,0 +1,8 @@
+// Deny all polkit administrative actions for the restricted "kids" account.
+// This prevents privilege escalation (e.g. package installs, system
+// settings, mounting devices) regardless of any other polkit rules.
+polkit.addRule(function(action, subject) {
+    if (subject.user == "kids") {
+        return polkit.Result.NO;
+    }
+});
