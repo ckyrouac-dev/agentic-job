@@ -56,7 +56,27 @@ jobs:
         run: |
           set -euxo pipefail
           IMAGE=ghcr.io/${{ github.repository }}/bootc-base:latest
-          sudo podman build -t "${IMAGE}" .
+          # rpm's sqlite-backed rpmdb has occasionally (intermittently, not
+          # every run) ended up corrupted ("database disk image is
+          # malformed") after the large gnome-desktop group install, likely
+          # due to runner-specific I/O flakiness rather than anything wrong
+          # with the Containerfile itself. Retry with --no-cache so a retry
+          # actually redoes the work instead of reusing a cached (possibly
+          # corrupted) layer.
+          for attempt in 1 2 3; do
+            build_args=()
+            if [ "$attempt" -gt 1 ]; then
+              echo "Build attempt $attempt/3: retrying from scratch (--no-cache)" >&2
+              build_args+=(--no-cache)
+            fi
+            if sudo podman build "${build_args[@]}" -t "${IMAGE}" .; then
+              break
+            fi
+            if [ "$attempt" = 3 ]; then
+              echo "podman build failed after 3 attempts" >&2
+              exit 1
+            fi
+          done
           sudo podman push "${IMAGE}"
 
   build-desktop:
@@ -96,7 +116,20 @@ jobs:
         run: |
           set -euxo pipefail
           IMAGE=ghcr.io/${{ github.repository }}/bootc-desktop:latest
-          sudo podman build -t "${IMAGE}" -f Desktop.containerfile .
+          for attempt in 1 2 3; do
+            build_args=()
+            if [ "$attempt" -gt 1 ]; then
+              echo "Build attempt $attempt/3: retrying from scratch (--no-cache)" >&2
+              build_args+=(--no-cache)
+            fi
+            if sudo podman build "${build_args[@]}" -t "${IMAGE}" -f Desktop.containerfile .; then
+              break
+            fi
+            if [ "$attempt" = 3 ]; then
+              echo "podman build failed after 3 attempts" >&2
+              exit 1
+            fi
+          done
           sudo podman push "${IMAGE}"
 
   # rechunk-desktop:
@@ -181,7 +214,20 @@ jobs:
         run: |
           set -euxo pipefail
           IMAGE=ghcr.io/${{ github.repository }}/bootc-thinkpad:latest
-          sudo podman build -t "${IMAGE}" -f Thinkpad.containerfile .
+          for attempt in 1 2 3; do
+            build_args=()
+            if [ "$attempt" -gt 1 ]; then
+              echo "Build attempt $attempt/3: retrying from scratch (--no-cache)" >&2
+              build_args+=(--no-cache)
+            fi
+            if sudo podman build "${build_args[@]}" -t "${IMAGE}" -f Thinkpad.containerfile .; then
+              break
+            fi
+            if [ "$attempt" = 3 ]; then
+              echo "podman build failed after 3 attempts" >&2
+              exit 1
+            fi
+          done
           sudo podman push "${IMAGE}"
   #
   # rechunk-thinkpad:
@@ -266,5 +312,18 @@ jobs:
         run: |
           set -euxo pipefail
           IMAGE=ghcr.io/${{ github.repository }}/bootc-kids:latest
-          sudo podman build -t "${IMAGE}" -f Kids.containerfile .
+          for attempt in 1 2 3; do
+            build_args=()
+            if [ "$attempt" -gt 1 ]; then
+              echo "Build attempt $attempt/3: retrying from scratch (--no-cache)" >&2
+              build_args+=(--no-cache)
+            fi
+            if sudo podman build "${build_args[@]}" -t "${IMAGE}" -f Kids.containerfile .; then
+              break
+            fi
+            if [ "$attempt" = 3 ]; then
+              echo "podman build failed after 3 attempts" >&2
+              exit 1
+            fi
+          done
           sudo podman push "${IMAGE}"
