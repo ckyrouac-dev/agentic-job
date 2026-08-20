@@ -43,9 +43,31 @@ EOF
 RUN <<EOF
     set -euxo pipefail
     dnf -y copr enable atim/lazygit
-    mapfile -t packages < <(grep -v '^$' /usr/share/dotfiles/bootc/extra-packages)
-    dnf install -y "${packages[@]}"
-    dnf clean all
+
+    # Install in batches of 5 (same workaround as Claude.containerfile).
+    # extra-packages mixes several repos (Fedora, RPM Fusion, Google Chrome,
+    # Docker CE, the lazygit copr) into one list; a single giant transaction
+    # that also has to fetch and import a new repo's GPG key partway through
+    # (e.g. the lazygit copr key, fetched from a remote URL late in a
+    # 1600+ package transaction) can corrupt the sqlite-backed rpmdb
+    # ("database disk image is malformed"). Small batches keep each
+    # transaction short enough that a mid-transaction key import doesn't
+    # hit this.
+    packages=()
+    while IFS= read -r pkg; do
+        if [ -n "$pkg" ]; then
+            packages+=("$pkg")
+            if [ ${#packages[@]} -eq 5 ]; then
+                dnf install -y "${packages[@]}"
+                dnf clean all
+                packages=()
+            fi
+        fi
+    done < <(grep -v '^$' /usr/share/dotfiles/bootc/extra-packages)
+    if [ ${#packages[@]} -gt 0 ]; then
+        dnf install -y "${packages[@]}"
+        dnf clean all
+    fi
 EOF
 
 RUN <<EOF
