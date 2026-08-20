@@ -25,6 +25,16 @@ RUN <<EOF
     dnf install -y https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-$(rpm -E %fedora).noarch.rpm
     dnf -y install fedora-workstation-repositories 'dnf5-command(config-manager)'
     dnf config-manager setopt google-chrome.enabled=1
+    # Google's published signing key (dl.google.com/linux/linux_signing_key.pub)
+    # is one certificate carrying every subkey it has ever rotated through,
+    # several of which are long expired. dnf5's OpenPGP verification rejects
+    # the whole certificate if any subkey is expired, even though the
+    # packages are actually signed with one of the still-valid subkeys, so
+    # gpgcheck must be disabled for this repo specifically until that dnf5
+    # behavior changes or Google trims the key. Packages still come over
+    # HTTPS directly from dl.google.com, so this only drops RPM-level
+    # signature verification, not transport authenticity.
+    dnf config-manager setopt google-chrome.gpgcheck=0
     dnf config-manager addrepo --from-repofile=https://download.docker.com/linux/fedora/docker-ce.repo
     dnf -y group install gnome-desktop
     dnf clean all
