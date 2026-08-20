@@ -228,3 +228,43 @@ jobs:
   #         sudo podman push ghcr.io/${{ github.repository }}/bootc-thinkpad:chunked
   #         # push a second time to preserve layer annotations
   #         sudo podman push ghcr.io/${{ github.repository }}/bootc-thinkpad:chunked
+
+  build-kids:
+    runs-on: ubuntu-24.04
+    needs: build-base
+    steps:
+      - name: Free Disk Space (Ubuntu)
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: master
+
+      - name: Update podman
+        run: |
+          set -euxo pipefail
+          IDV=$(. /usr/lib/os-release && echo ${ID}-${VERSION_ID})
+          test "${IDV}" = "ubuntu-24.04"
+          echo 'deb http://azure.archive.ubuntu.com/ubuntu plucky universe main' | sudo tee /etc/apt/sources.list.d/plucky.list
+          /bin/time -f '%E %C' sudo apt update
+          /bin/time -f '%E %C' sudo apt install -y --allow-downgrades crun/plucky podman/plucky skopeo/plucky
+
+      - name: Log in to ghcr.io
+        run: |
+          echo "${{ env.REGISTRY_PASSWORD }}" | sudo podman login -u "${{ env.REGISTRY_USER }}" --password-stdin ${{ env.IMAGE_REGISTRY }}
+
+      - name: Build kids
+        run: |
+          set -euxo pipefail
+          IMAGE=ghcr.io/${{ github.repository }}/bootc-kids:latest
+          sudo podman build -t "${IMAGE}" -f Kids.containerfile .
+          sudo podman push "${IMAGE}"
