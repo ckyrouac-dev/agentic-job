@@ -67,7 +67,7 @@ jobs:
           # Containerfile itself. Retry with --no-cache so a retry actually
           # redoes the work instead of reusing a cached (possibly
           # corrupted) layer, with a short backoff between attempts.
-          attempts=5
+          attempts=1
           for attempt in $(seq 1 "$attempts"); do
             build_args=()
             if [ "$attempt" -gt 1 ]; then

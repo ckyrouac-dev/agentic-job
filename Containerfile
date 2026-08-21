@@ -38,6 +38,16 @@ RUN <<EOF
     dnf config-manager addrepo --from-repofile=https://download.docker.com/linux/fedora/docker-ce.repo
     dnf -y group install gnome-desktop
     dnf clean all
+    # DIAGNOSTIC: determine whether the rpmdb is already corrupted here,
+    # inside this same container, before this layer is committed - or
+    # whether it only shows up as corrupted in the next layer (which would
+    # point to a podman/buildah layer-commit bug instead).
+    if rpm -qa >/dev/null 2>&1; then
+        echo "DIAGNOSTIC: rpmdb OK immediately after group install, before layer commit"
+    else
+        echo "DIAGNOSTIC: rpmdb ALREADY corrupted before layer commit" >&2
+        exit 1
+    fi
 EOF
 
 RUN <<EOF
