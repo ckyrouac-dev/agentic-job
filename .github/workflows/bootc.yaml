@@ -56,24 +56,30 @@ jobs:
         run: |
           set -euxo pipefail
           IMAGE=ghcr.io/${{ github.repository }}/bootc-base:latest
-          # rpm's sqlite-backed rpmdb has occasionally (intermittently, not
-          # every run) ended up corrupted ("database disk image is
-          # malformed") after the large gnome-desktop group install, likely
-          # due to runner-specific I/O flakiness rather than anything wrong
-          # with the Containerfile itself. Retry with --no-cache so a retry
-          # actually redoes the work instead of reusing a cached (possibly
-          # corrupted) layer.
-          for attempt in 1 2 3; do
+          # rpm's sqlite-backed rpmdb has intermittently ended up corrupted
+          # ("database disk image is malformed") right after the large
+          # gnome-desktop group install layer is committed, with identical
+          # Containerfile content succeeding on some --no-cache runs and
+          # failing on others. This points to a layer-commit bug in the
+          # podman 5.4.1 build pulled from Ubuntu's plucky repo (the newest
+          # podman available via apt at all, so there's no newer apt
+          # version to move to) rather than anything wrong with the
+          # Containerfile itself. Retry with --no-cache so a retry actually
+          # redoes the work instead of reusing a cached (possibly
+          # corrupted) layer, with a short backoff between attempts.
+          attempts=5
+          for attempt in $(seq 1 "$attempts"); do
             build_args=()
             if [ "$attempt" -gt 1 ]; then
-              echo "Build attempt $attempt/3: retrying from scratch (--no-cache)" >&2
+              echo "Build attempt $attempt/$attempts: retrying from scratch (--no-cache)" >&2
+              sleep 15
               build_args+=(--no-cache)
             fi
             if sudo podman build "${build_args[@]}" -t "${IMAGE}" .; then
               break
             fi
-            if [ "$attempt" = 3 ]; then
-              echo "podman build failed after 3 attempts" >&2
+            if [ "$attempt" = "$attempts" ]; then
+              echo "podman build failed after $attempts attempts" >&2
               exit 1
             fi
           done
@@ -116,17 +122,19 @@ jobs:
         run: |
           set -euxo pipefail
           IMAGE=ghcr.io/${{ github.repository }}/bootc-desktop:latest
-          for attempt in 1 2 3; do
+          attempts=5
+          for attempt in $(seq 1 "$attempts"); do
             build_args=()
             if [ "$attempt" -gt 1 ]; then
-              echo "Build attempt $attempt/3: retrying from scratch (--no-cache)" >&2
+              echo "Build attempt $attempt/$attempts: retrying from scratch (--no-cache)" >&2
+              sleep 15
               build_args+=(--no-cache)
             fi
             if sudo podman build "${build_args[@]}" -t "${IMAGE}" -f Desktop.containerfile .; then
               break
             fi
-            if [ "$attempt" = 3 ]; then
-              echo "podman build failed after 3 attempts" >&2
+            if [ "$attempt" = "$attempts" ]; then
+              echo "podman build failed after $attempts attempts" >&2
               exit 1
             fi
           done
@@ -214,17 +222,19 @@ jobs:
         run: |
           set -euxo pipefail
           IMAGE=ghcr.io/${{ github.repository }}/bootc-thinkpad:latest
-          for attempt in 1 2 3; do
+          attempts=5
+          for attempt in $(seq 1 "$attempts"); do
             build_args=()
             if [ "$attempt" -gt 1 ]; then
-              echo "Build attempt $attempt/3: retrying from scratch (--no-cache)" >&2
+              echo "Build attempt $attempt/$attempts: retrying from scratch (--no-cache)" >&2
+              sleep 15
               build_args+=(--no-cache)
             fi
             if sudo podman build "${build_args[@]}" -t "${IMAGE}" -f Thinkpad.containerfile .; then
               break
             fi
-            if [ "$attempt" = 3 ]; then
-              echo "podman build failed after 3 attempts" >&2
+            if [ "$attempt" = "$attempts" ]; then
+              echo "podman build failed after $attempts attempts" >&2
               exit 1
             fi
           done
@@ -312,17 +322,19 @@ jobs:
         run: |
           set -euxo pipefail
           IMAGE=ghcr.io/${{ github.repository }}/bootc-kids:latest
-          for attempt in 1 2 3; do
+          attempts=5
+          for attempt in $(seq 1 "$attempts"); do
             build_args=()
             if [ "$attempt" -gt 1 ]; then
-              echo "Build attempt $attempt/3: retrying from scratch (--no-cache)" >&2
+              echo "Build attempt $attempt/$attempts: retrying from scratch (--no-cache)" >&2
+              sleep 15
               build_args+=(--no-cache)
             fi
             if sudo podman build "${build_args[@]}" -t "${IMAGE}" -f Kids.containerfile .; then
               break
             fi
-            if [ "$attempt" = 3 ]; then
-              echo "podman build failed after 3 attempts" >&2
+            if [ "$attempt" = "$attempts" ]; then
+              echo "podman build failed after $attempts attempts" >&2
               exit 1
             fi
           done
