@@ -56,18 +56,19 @@ jobs:
         run: |
           set -euxo pipefail
           IMAGE=ghcr.io/${{ github.repository }}/bootc-base:latest
-          # rpm's sqlite-backed rpmdb has intermittently ended up corrupted
+          # rpm's sqlite-backed rpmdb was intermittently ending up corrupted
           # ("database disk image is malformed") right after the large
-          # gnome-desktop group install layer is committed, with identical
-          # Containerfile content succeeding on some --no-cache runs and
-          # failing on others. This points to a layer-commit bug in the
-          # podman 5.4.1 build pulled from Ubuntu's plucky repo (the newest
-          # podman available via apt at all, so there's no newer apt
-          # version to move to) rather than anything wrong with the
-          # Containerfile itself. Retry with --no-cache so a retry actually
-          # redoes the work instead of reusing a cached (possibly
-          # corrupted) layer, with a short backoff between attempts.
-          attempts=1
+          # gnome-desktop group install layer was committed - confirmed via
+          # a same-container check that the db was fine right before that
+          # commit, pointing to a podman/buildah layer-commit bug (likely
+          # unflushed dirty pages from the mmap'd sqlite db) rather than
+          # anything wrong with the dnf transaction. Containerfile now
+          # forces a sync before any layer with a large transaction
+          # commits. Keep a retry loop as a safety net for that and for
+          # ordinary transient issues (e.g. Fedora mirror timeouts), with
+          # --no-cache on retries so a retry actually redoes the work
+          # instead of reusing a cached (possibly corrupted) layer.
+          attempts=3
           for attempt in $(seq 1 "$attempts"); do
             build_args=()
             if [ "$attempt" -gt 1 ]; then

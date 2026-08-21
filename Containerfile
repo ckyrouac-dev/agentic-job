@@ -38,16 +38,16 @@ RUN <<EOF
     dnf config-manager addrepo --from-repofile=https://download.docker.com/linux/fedora/docker-ce.repo
     dnf -y group install gnome-desktop
     dnf clean all
-    # DIAGNOSTIC: determine whether the rpmdb is already corrupted here,
-    # inside this same container, before this layer is committed - or
-    # whether it only shows up as corrupted in the next layer (which would
-    # point to a podman/buildah layer-commit bug instead).
-    if rpm -qa >/dev/null 2>&1; then
-        echo "DIAGNOSTIC: rpmdb OK immediately after group install, before layer commit"
-    else
-        echo "DIAGNOSTIC: rpmdb ALREADY corrupted before layer commit" >&2
-        exit 1
-    fi
+    # Confirmed via a same-container check (rpm -qa succeeded right here,
+    # before this layer was committed) that the rpmdb is fine at this
+    # point, yet reads as corrupted ("database disk image is malformed")
+    # in the very next layer. That means the corruption is introduced by
+    # podman/buildah's layer commit itself after a transaction this large
+    # (2.3GB), not by anything in the dnf transaction - almost certainly
+    # dirty pages (rpm's sqlite rpmdb is mmap'd) not fully flushed to disk
+    # before the layer is snapshotted. Force a sync so the on-disk bytes
+    # buildah reads to build the layer are guaranteed consistent.
+    sync
 EOF
 
 RUN <<EOF
@@ -78,6 +78,10 @@ RUN <<EOF
         dnf install -y "${packages[@]}"
         dnf clean all
     fi
+
+    # See the sync comment in the previous RUN block: flush before this
+    # layer commits too.
+    sync
 EOF
 
 RUN <<EOF
