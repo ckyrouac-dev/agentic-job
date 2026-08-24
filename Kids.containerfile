@@ -8,14 +8,17 @@ FROM ${BASE_IMAGE}
 # healthy). Without this check the failure only surfaces minutes later as a
 # bare "[RPM] INSERT ... database disk image is malformed" during the first
 # dnf transaction, which says nothing about where the problem actually is.
-RUN python3 -c 'import sqlite3, sys
+RUN <<EOF
+    set -euxo pipefail
+    python3 -c 'import sqlite3, sys
 result = sqlite3.connect("file:/usr/share/rpm/rpmdb.sqlite?mode=ro", uri=True).execute("PRAGMA quick_check").fetchone()[0]
 print("rpmdb preflight:", result)
 sys.exit(0 if result == "ok" else 1)' || {
-    echo "FATAL: the base image has a corrupted /usr/share/rpm/rpmdb.sqlite." >&2
-    echo "Rebuild or repair bootc-base first; do not build kids images on top of it." >&2
-    exit 1
-}
+        echo "FATAL: the base image has a corrupted /usr/share/rpm/rpmdb.sqlite." >&2
+        echo "Rebuild or repair bootc-base first; do not build kids images on top of it." >&2
+        exit 1
+    }
+EOF
 
 COPY ./bootc/Kids/usr /usr
 COPY ./bootc/Kids/etc /etc
@@ -50,7 +53,7 @@ sys.exit(0 if result == "ok" else 1)' || {
 EOF
 
 # Remove web browsers, terminal emulators, launchers, and Flatpak so the
-# kids account has no way to open a shell, browse without going through the
+# zoey account has no way to open a shell, browse without going through the
 # DNS filter, or sideload arbitrary applications (Flatpak user installs
 # don't require root and would otherwise bypass the restrictions here).
 # Browsers are removed because their built-in DNS-over-HTTPS support would
@@ -88,15 +91,15 @@ RUN <<EOF
     systemctl enable firewalld
 EOF
 
-# Restricted "kids" account: a real login shell is required for GDM/
+# Restricted "zoey" account: a real login shell is required for GDM/
 # gnome-session to start a graphical session (/sbin/nologin would kill the
 # session immediately after login). Terminal emulators are removed above,
-# and /etc/profile.d/99-kids-tty-lockdown.sh drops straight to nologin if
+# and /etc/profile.d/99-zoey-tty-lockdown.sh drops straight to nologin if
 # the account is ever used from a plain text virtual console instead of the
 # graphical desktop. The account is not added to `wheel` or any admin
 # group, a polkit rule denies it all administrative actions (see
-# /usr/share/polkit-1/rules.d/50-deny-kids-admin.rules), and SSH login is
-# denied (see /etc/ssh/sshd_config.d/10-deny-kids.conf). Its home directory
+# /usr/share/polkit-1/rules.d/50-deny-zoey-admin.rules), and SSH login is
+# denied (see /etc/ssh/sshd_config.d/10-deny-zoey.conf). Its home directory
 # is only readable/writable by itself.
 RUN <<EOF
     set -euxo pipefail
