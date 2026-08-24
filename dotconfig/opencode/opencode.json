@@ -202,6 +202,8 @@
     "websearch": "ask",
     "doom_loop": "ask",
     "external_directory": {
+      "/var/home/chris/projects/**": "allow",
+      "/var/home/chris/worktrees/**": "allow",
       "~/projects/**": "allow",
       "~/worktrees/**": "allow",
       "/tmp/**": "allow",
