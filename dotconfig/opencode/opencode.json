@@ -4,15 +4,14 @@
   "provider": {
     "google-vertex": {
       "models": {
-        "gemini-3.7-flash": { "limit": { "context": 200000, "output": 65536 } },
-        "gemini-3.5-flash-lite": { "limit": { "context": 200000, "output": 65536 } },
-        "gemini-3.1-pro-preview": { "limit": { "context": 500000, "output": 65536 } }
+        "gemini-3.7-flash": { "limit": { "context": 200000, "output": 32000 } },
+        "gemini-3.5-flash-lite": { "limit": { "context": 200000, "output": 32000 } },
+        "gemini-3.1-pro-preview": { "limit": { "context": 500000, "output": 32000 } }
       }
     },
     "google-vertex-anthropic": {
       "npm": "@ai-sdk/google-vertex/anthropic",
       "models": {
-        "claude-4-5-haiku": { "limit": { "context": 200000, "output": 8192 } },
         "claude-sonnet-5@default": { "limit": { "context": 200000, "output": 8192 } },
         "claude-opus-4-8@default": { "limit": { "context": 200000, "output": 4096 } },
         "claude-opus-4-6@default": { "limit": { "context": 200000, "output": 4096 } }
@@ -70,6 +69,7 @@
       "*": "ask",
       "unzip *": "allow",
       "tar *": "allow",
+      "/usr/bin/git *": "allow",
       "git *": "allow",
       "git status": "allow",
       "git log *": "allow",
@@ -195,7 +195,8 @@
       "pip install *": "allow",
       "pip3 install *": "allow",
       "npm install *": "allow",
-      "brew *": "allow"
+      "brew *": "allow",
+      "rtk *": "allow"
     },
     "webfetch": "ask",
     "websearch": "ask",
