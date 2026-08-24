@@ -1,6 +1,22 @@
 ARG BASE_IMAGE=ghcr.io/ckyrouac/dotfiles/bootc-base:latest
 FROM ${BASE_IMAGE}
 
+# Preflight: refuse to build at all if the base image already has a
+# corrupted sqlite rpmdb (an intermittent dnf5/rpm-6 build bug has produced
+# such images before; podman resolves FROM against the local image store,
+# so a locally cached bad base is used even when the registry copy is
+# healthy). Without this check the failure only surfaces minutes later as a
+# bare "[RPM] INSERT ... database disk image is malformed" during the first
+# dnf transaction, which says nothing about where the problem actually is.
+RUN python3 -c 'import sqlite3, sys
+result = sqlite3.connect("file:/usr/share/rpm/rpmdb.sqlite?mode=ro", uri=True).execute("PRAGMA quick_check").fetchone()[0]
+print("rpmdb preflight:", result)
+sys.exit(0 if result == "ok" else 1)' || {
+    echo "FATAL: the base image has a corrupted /usr/share/rpm/rpmdb.sqlite." >&2
+    echo "Rebuild or repair bootc-base first; do not build kids images on top of it." >&2
+    exit 1
+}
+
 COPY ./bootc/Kids/usr /usr
 COPY ./bootc/Kids/etc /etc
 
@@ -17,14 +33,20 @@ RUN <<EOF
         malcontent-control \
         malcontent-pam \
         malcontent-tools \
-        gcompris-qt \
-        gcompris-qt-activities \
         tuxpaint \
         tuxpaint-stamps \
         tuxmath \
-        tuxtype2 \
-        ktuberling
+        tuxtype2
     dnf clean all
+    # Fail fast if this transaction corrupted the rpmdb (intermittent
+    # dnf5/rpm-6 bug) instead of baking the poison into a layer.
+    python3 -c 'import sqlite3, sys
+result = sqlite3.connect("file:/usr/share/rpm/rpmdb.sqlite?mode=ro", uri=True).execute("PRAGMA quick_check").fetchone()[0]
+print("rpmdb check:", result)
+sys.exit(0 if result == "ok" else 1)' || {
+        echo "FATAL: rpmdb.sqlite corrupted after installing kids apps." >&2
+        exit 1
+    }
 EOF
 
 # Remove web browsers, terminal emulators, launchers, and Flatpak so the
@@ -45,6 +67,14 @@ RUN <<EOF
         fi
     done
     dnf clean all
+    # See the check in the kids-apps step above: fail fast on corruption.
+    python3 -c 'import sqlite3, sys
+result = sqlite3.connect("file:/usr/share/rpm/rpmdb.sqlite?mode=ro", uri=True).execute("PRAGMA quick_check").fetchone()[0]
+print("rpmdb check:", result)
+sys.exit(0 if result == "ok" else 1)' || {
+        echo "FATAL: rpmdb.sqlite corrupted after removing browsers." >&2
+        exit 1
+    }
 EOF
 
 # Block DNS-over-TLS (port 853) so the family-safe DNS filtering above
@@ -70,6 +100,6 @@ EOF
 # is only readable/writable by itself.
 RUN <<EOF
     set -euxo pipefail
-    useradd -m -s /bin/bash kids
-    chmod 700 /home/kids
+    useradd -m -s /bin/bash zoey
+    chmod 700 /home/zoey
 EOF
