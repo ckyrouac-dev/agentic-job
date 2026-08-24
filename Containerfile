@@ -48,6 +48,18 @@ RUN <<EOF
     # before the layer is snapshotted. Force a sync so the on-disk bytes
     # buildah reads to build the layer are guaranteed consistent.
     sync
+    # Detection half of the fix (sync is prevention): quick_check walks
+    # every btree, catching damage in tables like Dirnames/Sha1header that
+    # plain reads (rpm -qa) sail straight past. Read-only open so a missing
+    # db file cannot silently pass as ok. Aborting here keeps a corrupted
+    # image from ever being tagged or pushed.
+    python3 -c 'import sqlite3, sys
+result = sqlite3.connect("file:/usr/share/rpm/rpmdb.sqlite?mode=ro", uri=True).execute("PRAGMA quick_check").fetchone()[0]
+print("rpmdb check:", result)
+sys.exit(0 if result == "ok" else 1)' || {
+        echo "FATAL: rpmdb.sqlite is corrupted; aborting so a broken image is never tagged." >&2
+        exit 1
+    }
 EOF
 
 RUN <<EOF
@@ -63,6 +75,20 @@ RUN <<EOF
     # ("database disk image is malformed"). Small batches keep each
     # transaction short enough that a mid-transaction key import doesn't
     # hit this.
+    #
+    # Batches alone proved insufficient though: a bootc-base built with them
+    # still shipped a corrupted db (Dirnames/Sha1header btrees, 2026-08-21),
+    # which then poisoned every downstream containerfile build. So verify
+    # integrity after every transaction and die at the exact offending batch.
+    check_rpmdb() {
+        python3 -c 'import sqlite3, sys
+result = sqlite3.connect("file:/usr/share/rpm/rpmdb.sqlite?mode=ro", uri=True).execute("PRAGMA quick_check").fetchone()[0]
+print("rpmdb check:", result)
+sys.exit(0 if result == "ok" else 1)' || {
+            echo "FATAL: rpmdb.sqlite corrupted after installing: ${1:-<unknown>}" >&2
+            exit 1
+        }
+    }
     packages=()
     while IFS= read -r pkg; do
         if [ -n "$pkg" ]; then
@@ -70,6 +96,7 @@ RUN <<EOF
             if [ ${#packages[@]} -eq 5 ]; then
                 dnf install -y "${packages[@]}"
                 dnf clean all
+                check_rpmdb "${packages[*]}"
                 packages=()
             fi
         fi
@@ -77,6 +104,7 @@ RUN <<EOF
     if [ ${#packages[@]} -gt 0 ]; then
         dnf install -y "${packages[@]}"
         dnf clean all
+        check_rpmdb "${packages[*]}"
     fi
 
     # See the sync comment in the previous RUN block: flush before this
@@ -98,6 +126,15 @@ RUN <<EOF
     curl -o insync.rpm https://cdn.insynchq.com/builds/linux/3.9.5.60024/insync-3.9.5.60024-fc42.x86_64.rpm
     dnf install -y --nogpgcheck ./insync.rpm
     rm insync.rpm
+
+    # See the check_rpmdb comments above: fail fast on rpmdb corruption.
+    python3 -c 'import sqlite3, sys
+result = sqlite3.connect("file:/usr/share/rpm/rpmdb.sqlite?mode=ro", uri=True).execute("PRAGMA quick_check").fetchone()[0]
+print("rpmdb check:", result)
+sys.exit(0 if result == "ok" else 1)' || {
+        echo "FATAL: rpmdb.sqlite corrupted after installing insync." >&2
+        exit 1
+    }
 
     curl -o keymapp.tar.gz https://oryx.nyc3.cdn.digitaloceanspaces.com/keymapp/keymapp-latest.tar.gz
     tar -xvf keymapp.tar.gz
@@ -122,6 +159,15 @@ RUN <<EOF
     bash /usr/local/Brother/Printer/MFC7860DW/cupswrapper/cupswrapperMFC7860DW-2.0.4 || true
     rm mfc7860dwlpr.rpm cupswrapperMFC7860DW.rpm
     dnf clean all
+
+    # See the check_rpmdb comments above: fail fast on rpmdb corruption.
+    python3 -c 'import sqlite3, sys
+result = sqlite3.connect("file:/usr/share/rpm/rpmdb.sqlite?mode=ro", uri=True).execute("PRAGMA quick_check").fetchone()[0]
+print("rpmdb check:", result)
+sys.exit(0 if result == "ok" else 1)' || {
+        echo "FATAL: rpmdb.sqlite corrupted after installing brother drivers." >&2
+        exit 1
+    }
 EOF
 
 RUN <<EOF
@@ -134,6 +180,32 @@ RUN <<EOF
     rm /usr/lib/systemd/system/akmods.service
     rm /usr/lib/systemd/system/akmods-shutdown.service
     dnf clean all
+
+    # See the check_rpmdb comments above: fail fast on rpmdb corruption.
+    python3 -c 'import sqlite3, sys
+result = sqlite3.connect("file:/usr/share/rpm/rpmdb.sqlite?mode=ro", uri=True).execute("PRAGMA quick_check").fetchone()[0]
+print("rpmdb check:", result)
+sys.exit(0 if result == "ok" else 1)' || {
+        echo "FATAL: rpmdb.sqlite corrupted after installing nvidia/kmod packages." >&2
+        exit 1
+    }
+EOF
+
+# Final gate before tagging: no matter which transaction above corrupted
+# the db (or whether it happened at layer-commit time, which an in-step
+# check can miss), fail here so a poisoned image is never tagged or pushed.
+# Downstream containerfiles inherit this db wholesale; corruption there
+# surfaces much later as a confusing dnf failure - exactly what broke the
+# bootc-kids build on 2026-08-21.
+RUN <<EOF
+    set -euxo pipefail
+    python3 -c 'import sqlite3, sys
+result = sqlite3.connect("file:/usr/share/rpm/rpmdb.sqlite?mode=ro", uri=True).execute("PRAGMA quick_check").fetchone()[0]
+print("rpmdb final check:", result)
+sys.exit(0 if result == "ok" else 1)' || {
+        echo "FATAL: rpmdb.sqlite is corrupted; refusing to tag this image." >&2
+        exit 1
+    }
 EOF
 
 RUN <<EOF
