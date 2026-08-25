@@ -2,28 +2,15 @@ ARG BASE_IMAGE=quay.io/fedora/fedora:43
 FROM ${BASE_IMAGE}
 
 COPY claude-sandbox-packages /run/claude-sandbox-packages
+COPY bootc/usr/bin/rpmdb-settle /usr/bin/rpmdb-settle
 
 RUN <<EOF
+    set -euxo pipefail
     dnf -y copr enable atim/lazygit
-
-    # Install packages in batches of 5 to avoid RPM database corruption
-    packages=()
-    while IFS= read -r pkg; do
-        if [ -n "$pkg" ]; then
-            packages+=("$pkg")
-            if [ ${#packages[@]} -eq 5 ]; then
-                dnf install -y "${packages[@]}"
-                dnf clean all
-                packages=()
-            fi
-        fi
-    done < /run/claude-sandbox-packages
-    if [ ${#packages[@]} -gt 0 ]; then
-        dnf install -y "${packages[@]}"
-        dnf clean all
-    fi
-
+    mapfile -t packages < <(grep -v '^$' /run/claude-sandbox-packages)
+    dnf install -y "${packages[@]}"
     dnf clean all
+    /usr/bin/rpmdb-settle
 EOF
 
 # Install Neovim 0.12 from the upstream release tarball (Fedora 43 repos only carry 0.11.x)

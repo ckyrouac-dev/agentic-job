@@ -11,7 +11,7 @@ FROM ${BASE_IMAGE}
 RUN <<EOF
     set -euxo pipefail
     python3 -c 'import sqlite3, sys
-result = sqlite3.connect("file:/usr/share/rpm/rpmdb.sqlite?mode=ro", uri=True).execute("PRAGMA quick_check").fetchone()[0]
+result = sqlite3.connect("file:/usr/share/rpm/rpmdb.sqlite?mode=ro&immutable=1", uri=True).execute("PRAGMA quick_check").fetchone()[0]
 print("rpmdb preflight:", result)
 sys.exit(0 if result == "ok" else 1)' || {
         echo "FATAL: the base image has a corrupted /usr/share/rpm/rpmdb.sqlite." >&2
@@ -41,15 +41,7 @@ RUN <<EOF
         tuxmath \
         tuxtype2
     dnf clean all
-    # Fail fast if this transaction corrupted the rpmdb (intermittent
-    # dnf5/rpm-6 bug) instead of baking the poison into a layer.
-    python3 -c 'import sqlite3, sys
-result = sqlite3.connect("file:/usr/share/rpm/rpmdb.sqlite?mode=ro", uri=True).execute("PRAGMA quick_check").fetchone()[0]
-print("rpmdb check:", result)
-sys.exit(0 if result == "ok" else 1)' || {
-        echo "FATAL: rpmdb.sqlite corrupted after installing kids apps." >&2
-        exit 1
-    }
+    /usr/bin/rpmdb-settle
 EOF
 
 # Remove web browsers, terminal emulators, launchers, and Flatpak so the
@@ -70,14 +62,7 @@ RUN <<EOF
         fi
     done
     dnf clean all
-    # See the check in the kids-apps step above: fail fast on corruption.
-    python3 -c 'import sqlite3, sys
-result = sqlite3.connect("file:/usr/share/rpm/rpmdb.sqlite?mode=ro", uri=True).execute("PRAGMA quick_check").fetchone()[0]
-print("rpmdb check:", result)
-sys.exit(0 if result == "ok" else 1)' || {
-        echo "FATAL: rpmdb.sqlite corrupted after removing browsers." >&2
-        exit 1
-    }
+    /usr/bin/rpmdb-settle
 EOF
 
 # Block DNS-over-TLS (port 853) so the family-safe DNS filtering above

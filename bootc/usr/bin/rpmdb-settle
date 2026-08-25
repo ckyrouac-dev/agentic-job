@@ -1,0 +1,140 @@
+#!/usr/bin/python3
+"""rpmdb-settle: flush and verify the sqlite-backed rpm database.
+
+An intermittent dnf5/rpm-6 bug can leave the sqlite-backed rpmdb with dirty
+pages that never made it out of WAL mode (rpm's sqlite backend mmaps the
+database) before a container layer is committed. The next layer, or the
+next `dnf`/`rpm` invocation, then sees "database disk image is malformed".
+
+This script is meant to be run as the last step of any RUN block that
+installs, removes, or otherwise touches packages:
+
+    dnf install -y ...
+    dnf clean all
+    /usr/bin/rpmdb-settle
+
+It does two things:
+
+1. Settle: for every sqlite rpmdb that exists on disk, checkpoint and
+   truncate the WAL, force the journal mode back to DELETE (which removes
+   the -wal/-shm files itself), checkpoint once more for good measure, and
+   run PRAGMA optimize. Any leftover .rpm.lock/-wal/-shm files are removed
+   directly afterwards, then a global sync() flushes everything to the
+   underlying storage before the container layer is snapshotted.
+
+2. Verify: reopen each rpmdb read-only and immutable (so a missing file or
+   a concurrent writer can't produce a false pass) and run PRAGMA
+   quick_check, which walks every btree and catches corruption that a
+   plain `rpm -qa` sails straight past. Exits 1 immediately if any database
+   is missing/corrupt, so a poisoned layer is never committed.
+"""
+
+import os
+import sqlite3
+import sys
+
+# Every location a Fedora/bootc system might keep the sqlite-backed rpmdb.
+RPMDB_DIRS = [
+    "/usr/share/rpm",
+    "/var/lib/rpm",
+    "/usr/lib/sysimage/rpm",
+]
+
+LEFTOVER_FILENAMES = [
+    ".rpm.lock",
+    "rpmdb.sqlite-wal",
+    "rpmdb.sqlite-shm",
+]
+
+
+def existing_rpmdbs():
+    """Return the unique real paths of every rpmdb.sqlite that actually exists."""
+    seen = set()
+    paths = []
+    for directory in RPMDB_DIRS:
+        path = os.path.join(directory, "rpmdb.sqlite")
+        if os.path.exists(path):
+            real = os.path.realpath(path)
+            if real not in seen:
+                seen.add(real)
+                paths.append(real)
+    return paths
+
+
+def _run_pragma(conn, sql):
+    cur = conn.execute(sql)
+    cur.fetchall()
+    cur.close()
+
+
+def settle():
+    """Checkpoint, flatten the journal mode, and optimize every rpmdb."""
+    dbs = existing_rpmdbs()
+    if not dbs:
+        print("rpmdb-settle: no rpmdb.sqlite found to settle!", file=sys.stderr)
+        sys.exit(1)
+
+    for path in dbs:
+        try:
+            conn = sqlite3.connect(path)
+            try:
+                _run_pragma(conn, "PRAGMA wal_checkpoint(TRUNCATE)")
+                _run_pragma(conn, "PRAGMA journal_mode=DELETE")
+                _run_pragma(conn, "PRAGMA wal_checkpoint(TRUNCATE)")
+                _run_pragma(conn, "PRAGMA optimize")
+            finally:
+                conn.close()
+        except sqlite3.Error as exc:
+            print(f"rpmdb-settle: failed to settle {path}: {exc}", file=sys.stderr)
+            sys.exit(1)
+
+    for directory in RPMDB_DIRS:
+        for filename in LEFTOVER_FILENAMES:
+            path = os.path.join(directory, filename)
+            if os.path.exists(path) and not os.path.islink(path):
+                try:
+                    os.remove(path)
+                except OSError as exc:
+                    print(f"rpmdb-settle: failed to remove {path}: {exc}", file=sys.stderr)
+
+    os.sync()
+
+
+def check():
+    """Reopen every rpmdb read-only/immutable and run PRAGMA quick_check."""
+    dbs = existing_rpmdbs()
+    if not dbs:
+        print("rpmdb-settle: no rpmdb.sqlite found to check!", file=sys.stderr)
+        return False
+
+    ok = True
+    for path in dbs:
+        uri = f"file:{path}?mode=ro&immutable=1"
+        try:
+            conn = sqlite3.connect(uri, uri=True)
+            try:
+                result = conn.execute("PRAGMA quick_check").fetchone()[0]
+            finally:
+                conn.close()
+        except sqlite3.Error as exc:
+            print(f"rpmdb-settle: quick_check failed for {path}: {exc}", file=sys.stderr)
+            ok = False
+            continue
+
+        print(f"rpmdb-settle: quick_check {path}: {result}")
+        if result != "ok":
+            ok = False
+
+    return ok
+
+
+def main():
+    settle()
+    if not check():
+        print("FATAL: rpmdb.sqlite is corrupted; aborting.", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

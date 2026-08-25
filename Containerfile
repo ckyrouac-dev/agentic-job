@@ -20,6 +20,14 @@ COPY ./bootc/usr /usr
 
 COPY . /usr/share/dotfiles
 
+# An intermittent dnf5/rpm-6 bug can leave the sqlite-backed rpmdb
+# corrupted ("database disk image is malformed") after a large transaction,
+# either from the transaction itself or from dirty pages (rpm's sqlite
+# rpmdb is mmap'd) not being flushed before the layer is committed.
+# /usr/bin/rpmdb-settle (installed via COPY above) checkpoints, flattens
+# the journal mode, syncs, and verifies every rpmdb; run it at the end of
+# every RUN block below that installs, removes, or otherwise touches
+# packages so a corrupted layer is never committed.
 RUN <<EOF
     set -euxo pipefail
     dnf install -y https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-$(rpm -E %fedora).noarch.rpm
@@ -36,80 +44,12 @@ RUN <<EOF
     # signature verification, not transport authenticity.
     dnf config-manager setopt google-chrome.gpgcheck=0
     dnf config-manager addrepo --from-repofile=https://download.docker.com/linux/fedora/docker-ce.repo
-    dnf -y group install gnome-desktop
-    dnf clean all
-    # Confirmed via a same-container check (rpm -qa succeeded right here,
-    # before this layer was committed) that the rpmdb is fine at this
-    # point, yet reads as corrupted ("database disk image is malformed")
-    # in the very next layer. That means the corruption is introduced by
-    # podman/buildah's layer commit itself after a transaction this large
-    # (2.3GB), not by anything in the dnf transaction - almost certainly
-    # dirty pages (rpm's sqlite rpmdb is mmap'd) not fully flushed to disk
-    # before the layer is snapshotted. Force a sync so the on-disk bytes
-    # buildah reads to build the layer are guaranteed consistent.
-    sync
-    # Detection half of the fix (sync is prevention): quick_check walks
-    # every btree, catching damage in tables like Dirnames/Sha1header that
-    # plain reads (rpm -qa) sail straight past. Read-only open so a missing
-    # db file cannot silently pass as ok. Aborting here keeps a corrupted
-    # image from ever being tagged or pushed.
-    python3 -c 'import sqlite3, sys
-result = sqlite3.connect("file:/usr/share/rpm/rpmdb.sqlite?mode=ro", uri=True).execute("PRAGMA quick_check").fetchone()[0]
-print("rpmdb check:", result)
-sys.exit(0 if result == "ok" else 1)' || {
-        echo "FATAL: rpmdb.sqlite is corrupted; aborting so a broken image is never tagged." >&2
-        exit 1
-    }
-EOF
-
-RUN <<EOF
-    set -euxo pipefail
     dnf -y copr enable atim/lazygit
-
-    # Install in batches of 5 (same workaround as Claude.containerfile).
-    # extra-packages mixes several repos (Fedora, RPM Fusion, Google Chrome,
-    # Docker CE, the lazygit copr) into one list; a single giant transaction
-    # that also has to fetch and import a new repo's GPG key partway through
-    # (e.g. the lazygit copr key, fetched from a remote URL late in a
-    # 1600+ package transaction) can corrupt the sqlite-backed rpmdb
-    # ("database disk image is malformed"). Small batches keep each
-    # transaction short enough that a mid-transaction key import doesn't
-    # hit this.
-    #
-    # Batches alone proved insufficient though: a bootc-base built with them
-    # still shipped a corrupted db (Dirnames/Sha1header btrees, 2026-08-21),
-    # which then poisoned every downstream containerfile build. So verify
-    # integrity after every transaction and die at the exact offending batch.
-    check_rpmdb() {
-        python3 -c 'import sqlite3, sys
-result = sqlite3.connect("file:/usr/share/rpm/rpmdb.sqlite?mode=ro", uri=True).execute("PRAGMA quick_check").fetchone()[0]
-print("rpmdb check:", result)
-sys.exit(0 if result == "ok" else 1)' || {
-            echo "FATAL: rpmdb.sqlite corrupted after installing: ${1:-<unknown>}" >&2
-            exit 1
-        }
-    }
-    packages=()
-    while IFS= read -r pkg; do
-        if [ -n "$pkg" ]; then
-            packages+=("$pkg")
-            if [ ${#packages[@]} -eq 5 ]; then
-                dnf install -y "${packages[@]}"
-                dnf clean all
-                check_rpmdb "${packages[*]}"
-                packages=()
-            fi
-        fi
-    done < <(grep -v '^$' /usr/share/dotfiles/bootc/extra-packages)
-    if [ ${#packages[@]} -gt 0 ]; then
-        dnf install -y "${packages[@]}"
-        dnf clean all
-        check_rpmdb "${packages[*]}"
-    fi
-
-    # See the sync comment in the previous RUN block: flush before this
-    # layer commits too.
-    sync
+    dnf -y group install gnome-desktop
+    mapfile -t extra_packages < <(grep -v '^$' /usr/share/dotfiles/bootc/extra-packages)
+    dnf install -y "${extra_packages[@]}"
+    dnf clean all
+    /usr/bin/rpmdb-settle
 EOF
 
 RUN <<EOF
@@ -127,15 +67,6 @@ RUN <<EOF
     dnf install -y --nogpgcheck ./insync.rpm
     rm insync.rpm
 
-    # See the check_rpmdb comments above: fail fast on rpmdb corruption.
-    python3 -c 'import sqlite3, sys
-result = sqlite3.connect("file:/usr/share/rpm/rpmdb.sqlite?mode=ro", uri=True).execute("PRAGMA quick_check").fetchone()[0]
-print("rpmdb check:", result)
-sys.exit(0 if result == "ok" else 1)' || {
-        echo "FATAL: rpmdb.sqlite corrupted after installing insync." >&2
-        exit 1
-    }
-
     curl -o keymapp.tar.gz https://oryx.nyc3.cdn.digitaloceanspaces.com/keymapp/keymapp-latest.tar.gz
     tar -xvf keymapp.tar.gz
     rm keymapp.tar.gz
@@ -143,6 +74,8 @@ sys.exit(0 if result == "ok" else 1)' || {
     mv icon.png /usr/share/icons/keymapp.png
 
     fc-cache /usr/share/fonts
+
+    /usr/bin/rpmdb-settle
 EOF
 
 # Brother MFC-7860DW printer drivers
@@ -159,15 +92,7 @@ RUN <<EOF
     bash /usr/local/Brother/Printer/MFC7860DW/cupswrapper/cupswrapperMFC7860DW-2.0.4 || true
     rm mfc7860dwlpr.rpm cupswrapperMFC7860DW.rpm
     dnf clean all
-
-    # See the check_rpmdb comments above: fail fast on rpmdb corruption.
-    python3 -c 'import sqlite3, sys
-result = sqlite3.connect("file:/usr/share/rpm/rpmdb.sqlite?mode=ro", uri=True).execute("PRAGMA quick_check").fetchone()[0]
-print("rpmdb check:", result)
-sys.exit(0 if result == "ok" else 1)' || {
-        echo "FATAL: rpmdb.sqlite corrupted after installing brother drivers." >&2
-        exit 1
-    }
+    /usr/bin/rpmdb-settle
 EOF
 
 RUN <<EOF
@@ -180,27 +105,17 @@ RUN <<EOF
     rm /usr/lib/systemd/system/akmods.service
     rm /usr/lib/systemd/system/akmods-shutdown.service
     dnf clean all
-
-    # See the check_rpmdb comments above: fail fast on rpmdb corruption.
-    python3 -c 'import sqlite3, sys
-result = sqlite3.connect("file:/usr/share/rpm/rpmdb.sqlite?mode=ro", uri=True).execute("PRAGMA quick_check").fetchone()[0]
-print("rpmdb check:", result)
-sys.exit(0 if result == "ok" else 1)' || {
-        echo "FATAL: rpmdb.sqlite corrupted after installing nvidia/kmod packages." >&2
-        exit 1
-    }
+    /usr/bin/rpmdb-settle
 EOF
 
-# Final gate before tagging: no matter which transaction above corrupted
-# the db (or whether it happened at layer-commit time, which an in-step
-# check can miss), fail here so a poisoned image is never tagged or pushed.
-# Downstream containerfiles inherit this db wholesale; corruption there
-# surfaces much later as a confusing dnf failure - exactly what broke the
-# bootc-kids build on 2026-08-21.
+# Final gate before tagging: downstream containerfiles inherit this db
+# wholesale, and corruption there surfaces much later as a confusing dnf
+# failure - exactly what broke the bootc-kids build on 2026-08-21. Fail
+# here instead so a poisoned image is never tagged or pushed.
 RUN <<EOF
     set -euxo pipefail
     python3 -c 'import sqlite3, sys
-result = sqlite3.connect("file:/usr/share/rpm/rpmdb.sqlite?mode=ro", uri=True).execute("PRAGMA quick_check").fetchone()[0]
+result = sqlite3.connect("file:/usr/share/rpm/rpmdb.sqlite?mode=ro&immutable=1", uri=True).execute("PRAGMA quick_check").fetchone()[0]
 print("rpmdb final check:", result)
 sys.exit(0 if result == "ok" else 1)' || {
         echo "FATAL: rpmdb.sqlite is corrupted; refusing to tag this image." >&2
