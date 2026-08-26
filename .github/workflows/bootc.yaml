@@ -15,21 +15,49 @@ env:
   IMAGE_REGISTRY: ghcr.io
   REGISTRY_USER: ${{ github.actor }}
   REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+  TMPDIR: /mnt/tmp
 
 jobs:
   build-base:
     runs-on: ubuntu-24.04
     steps:
-      - name: Free Disk Space (Ubuntu)
-        uses: jlumbroso/free-disk-space@v1.3.1
-        with:
-          tool-cache: true
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: true
-          docker-images: true
-          swap-storage: true
+      - name: Maximize Disk Space and Configure Storage
+        run: |
+          set -euxo pipefail
+          # 1. Disable swap to reclaim 4 GB on /mnt
+          sudo swapoff -a
+          sudo rm -f /mnt/swapfile
+
+          # 2. Fast purge of unused heavy SDKs/runtimes on /
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /opt/hostedtoolcache \
+            /usr/local/share/boost \
+            /usr/local/share/powershell \
+            /var/lib/docker || true
+
+          # 3. Create dedicated directories on the 75 GB /mnt disk
+          sudo mkdir -p /mnt/containers/storage /mnt/var-tmp /mnt/tmp
+          sudo chmod 1777 /mnt/var-tmp /mnt/tmp
+
+          # 4. Redirect /var/lib/containers and /var/tmp to /mnt
+          sudo mkdir -p /var/lib
+          sudo rm -rf /var/lib/containers /var/tmp
+          sudo ln -s /mnt/containers/storage /var/lib/containers
+          sudo ln -s /mnt/var-tmp /var/tmp
+
+          # 5. Configure Podman image copy temporary directory
+          sudo mkdir -p /etc/containers/containers.conf.d
+          sudo tee /etc/containers/containers.conf.d/01-tmpdir.conf > /dev/null << 'EOF'
+          [engine]
+          image_copy_tmp_dir = "/mnt/var-tmp"
+          EOF
+
+          # Log disk free space
+          df -h / /mnt
 
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -90,16 +118,43 @@ jobs:
     runs-on: ubuntu-24.04
     needs: build-base
     steps:
-      - name: Free Disk Space (Ubuntu)
-        uses: jlumbroso/free-disk-space@v1.3.1
-        with:
-          tool-cache: true
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: true
-          docker-images: true
-          swap-storage: true
+      - name: Maximize Disk Space and Configure Storage
+        run: |
+          set -euxo pipefail
+          # 1. Disable swap to reclaim 4 GB on /mnt
+          sudo swapoff -a
+          sudo rm -f /mnt/swapfile
+
+          # 2. Fast purge of unused heavy SDKs/runtimes on /
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /opt/hostedtoolcache \
+            /usr/local/share/boost \
+            /usr/local/share/powershell \
+            /var/lib/docker || true
+
+          # 3. Create dedicated directories on the 75 GB /mnt disk
+          sudo mkdir -p /mnt/containers/storage /mnt/var-tmp /mnt/tmp
+          sudo chmod 1777 /mnt/var-tmp /mnt/tmp
+
+          # 4. Redirect /var/lib/containers and /var/tmp to /mnt
+          sudo mkdir -p /var/lib
+          sudo rm -rf /var/lib/containers /var/tmp
+          sudo ln -s /mnt/containers/storage /var/lib/containers
+          sudo ln -s /mnt/var-tmp /var/tmp
+
+          # 5. Configure Podman image copy temporary directory
+          sudo mkdir -p /etc/containers/containers.conf.d
+          sudo tee /etc/containers/containers.conf.d/01-tmpdir.conf > /dev/null << 'EOF'
+          [engine]
+          image_copy_tmp_dir = "/mnt/var-tmp"
+          EOF
+
+          # Log disk free space
+          df -h / /mnt
 
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -190,16 +245,43 @@ jobs:
     runs-on: ubuntu-24.04
     needs: build-base
     steps:
-      - name: Free Disk Space (Ubuntu)
-        uses: jlumbroso/free-disk-space@v1.3.1
-        with:
-          tool-cache: true
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: true
-          docker-images: true
-          swap-storage: true
+      - name: Maximize Disk Space and Configure Storage
+        run: |
+          set -euxo pipefail
+          # 1. Disable swap to reclaim 4 GB on /mnt
+          sudo swapoff -a
+          sudo rm -f /mnt/swapfile
+
+          # 2. Fast purge of unused heavy SDKs/runtimes on /
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /opt/hostedtoolcache \
+            /usr/local/share/boost \
+            /usr/local/share/powershell \
+            /var/lib/docker || true
+
+          # 3. Create dedicated directories on the 75 GB /mnt disk
+          sudo mkdir -p /mnt/containers/storage /mnt/var-tmp /mnt/tmp
+          sudo chmod 1777 /mnt/var-tmp /mnt/tmp
+
+          # 4. Redirect /var/lib/containers and /var/tmp to /mnt
+          sudo mkdir -p /var/lib
+          sudo rm -rf /var/lib/containers /var/tmp
+          sudo ln -s /mnt/containers/storage /var/lib/containers
+          sudo ln -s /mnt/var-tmp /var/tmp
+
+          # 5. Configure Podman image copy temporary directory
+          sudo mkdir -p /etc/containers/containers.conf.d
+          sudo tee /etc/containers/containers.conf.d/01-tmpdir.conf > /dev/null << 'EOF'
+          [engine]
+          image_copy_tmp_dir = "/mnt/var-tmp"
+          EOF
+
+          # Log disk free space
+          df -h / /mnt
 
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -290,16 +372,43 @@ jobs:
     runs-on: ubuntu-24.04
     needs: build-base
     steps:
-      - name: Free Disk Space (Ubuntu)
-        uses: jlumbroso/free-disk-space@v1.3.1
-        with:
-          tool-cache: true
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: true
-          docker-images: true
-          swap-storage: true
+      - name: Maximize Disk Space and Configure Storage
+        run: |
+          set -euxo pipefail
+          # 1. Disable swap to reclaim 4 GB on /mnt
+          sudo swapoff -a
+          sudo rm -f /mnt/swapfile
+
+          # 2. Fast purge of unused heavy SDKs/runtimes on /
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /opt/hostedtoolcache \
+            /usr/local/share/boost \
+            /usr/local/share/powershell \
+            /var/lib/docker || true
+
+          # 3. Create dedicated directories on the 75 GB /mnt disk
+          sudo mkdir -p /mnt/containers/storage /mnt/var-tmp /mnt/tmp
+          sudo chmod 1777 /mnt/var-tmp /mnt/tmp
+
+          # 4. Redirect /var/lib/containers and /var/tmp to /mnt
+          sudo mkdir -p /var/lib
+          sudo rm -rf /var/lib/containers /var/tmp
+          sudo ln -s /mnt/containers/storage /var/lib/containers
+          sudo ln -s /mnt/var-tmp /var/tmp
+
+          # 5. Configure Podman image copy temporary directory
+          sudo mkdir -p /etc/containers/containers.conf.d
+          sudo tee /etc/containers/containers.conf.d/01-tmpdir.conf > /dev/null << 'EOF'
+          [engine]
+          image_copy_tmp_dir = "/mnt/var-tmp"
+          EOF
+
+          # Log disk free space
+          df -h / /mnt
 
       - name: Checkout repository
         uses: actions/checkout@v4
