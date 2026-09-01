@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+#
+# tmux-codeburn-status - Get daily spend from codeburn for tmux status bar
+#
+
+export PATH="$HOME/.npm-packages/bin:$HOME/.local/bin:$HOME/bin:/usr/local/bin:$PATH"
+
+if ! command -v codeburn >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+    exit 0
+fi
+
+# Configurable daily limit (default $15.00) and warning threshold ($12.00 / 80%)
+DAILY_LIMIT="${CODEBURN_DAILY_LIMIT:-15.00}"
+WARN_LIMIT="${CODEBURN_WARN_LIMIT:-12.00}"
+
+status=$(codeburn status --format json 2>/dev/null)
+if [[ -z "$status" ]]; then
+    exit 0
+fi
+
+cost=$(echo "$status" | jq -r '.today.cost // empty' 2>/dev/null)
+if [[ -n "$cost" ]]; then
+    color=$(awk -v c="$cost" -v l="$DAILY_LIMIT" -v w="$WARN_LIMIT" 'BEGIN {
+        if (c >= l) print "#[fg=red]"
+        else if (c >= w) print "#[fg=yellow]"
+        else print "#[fg=green]"
+    }')
+    printf "%s🔥 $%.2f#[default]\n" "$color" "$cost"
+fi
