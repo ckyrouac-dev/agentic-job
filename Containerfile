@@ -134,6 +134,5 @@ EOF
 
 RUN <<EOF
     set -euxo pipefail
-    dnf install netbird netbird-ui gtk4 webkitgtk6.0 xdg-utils gnome-shell-extension-appindicator
-    gnome-extensions enable appindicatorsupport@rgcjonas.gmail.com
+    dnf install --setopt=tsflags=noscripts -y netbird netbird-ui gtk4 webkitgtk6.0 xdg-utils gnome-shell-extension-appindicator
 EOF
