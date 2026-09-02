@@ -20,7 +20,7 @@ env:
 
 jobs:
   build-base:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest-m
     steps:
       - name: Maximize Disk Space and Configure Storage
         run: |
@@ -116,7 +116,7 @@ jobs:
           sudo podman push "${IMAGE}"
 
   build-desktop:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest-m
     needs: build-base
     steps:
       - name: Maximize Disk Space and Configure Storage
@@ -198,7 +198,7 @@ jobs:
           sudo podman push "${IMAGE}"
 
   # rechunk-desktop:
-  #   runs-on: ubuntu-24.04
+  #   runs-on: ubuntu-latest-m
   #   needs: build-desktop
   #   steps:
   #     - name: Free Disk Space (Ubuntu)
@@ -243,7 +243,7 @@ jobs:
   #         sudo podman push ghcr.io/${{ github.repository }}/bootc-desktop:chunked
 
   build-thinkpad:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest-m
     needs: build-base
     steps:
       - name: Maximize Disk Space and Configure Storage
@@ -325,7 +325,7 @@ jobs:
           sudo podman push "${IMAGE}"
   #
   # rechunk-thinkpad:
-  #   runs-on: ubuntu-24.04
+  #   runs-on: ubuntu-latest-m
   #   needs: build-thinkpad
   #   steps:
   #     - name: Free Disk Space (Ubuntu)
@@ -370,7 +370,7 @@ jobs:
   #         sudo podman push ghcr.io/${{ github.repository }}/bootc-thinkpad:chunked
 
   build-kids:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest-m
     needs: build-base
     steps:
       - name: Maximize Disk Space and Configure Storage
