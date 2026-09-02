@@ -6,14 +6,10 @@ beaker-client
 bison
 cargo
 conserver-client
-containerd.io
 cups
 deja-dup
 dejavu-fonts-all
 diff-so-fancy
-docker-buildx-plugin
-docker-ce
-docker-ce-cli
 easyeffects
 fd-find
 firefox

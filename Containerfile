@@ -47,7 +47,7 @@ RUN <<EOF
     dnf -y copr enable atim/lazygit
     dnf -y group install gnome-desktop
     mapfile -t extra_packages < <(grep -v '^$' /usr/share/dotfiles/bootc/extra-packages)
-    dnf install -y "${extra_packages[@]}"
+    dnf install -y --skip-unavailable "${extra_packages[@]}"
     dnf clean all
     /usr/bin/rpmdb-settle
 EOF
