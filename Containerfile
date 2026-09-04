@@ -110,7 +110,7 @@ EOF
 
 RUN <<EOF
     set -euxo pipefail
-    systemctl enable sshd lm_sensors libvirtd.socket libvirtd.service docker setup-brother-printer rasdaemon kdump
+    systemctl enable sshd lm_sensors libvirtd.socket libvirtd.service rasdaemon kdump
     systemctl set-default graphical.target
     rm /usr/lib/systemd/system/bootc-fetch-apply-updates.service
     rm /usr/lib/systemd/system/bootc-fetch-apply-updates.timer
