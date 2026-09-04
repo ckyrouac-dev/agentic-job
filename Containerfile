@@ -24,10 +24,10 @@ COPY . /usr/share/dotfiles
 # corrupted ("database disk image is malformed") after a large transaction,
 # either from the transaction itself or from dirty pages (rpm's sqlite
 # rpmdb is mmap'd) not being flushed before the layer is committed.
-# /usr/bin/rpmdb-settle (installed via COPY above) checkpoints, flattens
-# the journal mode, syncs, and verifies every rpmdb; run it at the end of
-# every RUN block below that installs, removes, or otherwise touches
-# packages so a corrupted layer is never committed.
+# /usr/bin/rpmdb-settle (installed via COPY above) makes a coherent SQLite
+# backup, validates it, fsyncs it, then atomically replaces every rpmdb; run
+# it at the end of every RUN block below that installs, removes, or otherwise
+# touches packages so a corrupted layer is never committed.
 RUN <<EOF
     set -euxo pipefail
     dnf install -y https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-$(rpm -E %fedora).noarch.rpm
@@ -108,21 +108,6 @@ RUN <<EOF
     /usr/bin/rpmdb-settle
 EOF
 
-# Final gate before tagging: downstream containerfiles inherit this db
-# wholesale, and corruption there surfaces much later as a confusing dnf
-# failure - exactly what broke the bootc-kids build on 2026-08-21. Fail
-# here instead so a poisoned image is never tagged or pushed.
-RUN <<EOF
-    set -euxo pipefail
-    python3 -c 'import sqlite3, sys
-result = sqlite3.connect("file:/usr/share/rpm/rpmdb.sqlite?mode=ro&immutable=1", uri=True).execute("PRAGMA quick_check").fetchone()[0]
-print("rpmdb final check:", result)
-sys.exit(0 if result == "ok" else 1)' || {
-        echo "FATAL: rpmdb.sqlite is corrupted; refusing to tag this image." >&2
-        exit 1
-    }
-EOF
-
 RUN <<EOF
     set -euxo pipefail
     systemctl enable sshd lm_sensors libvirtd.socket libvirtd.service docker setup-brother-printer rasdaemon kdump
@@ -135,4 +120,12 @@ EOF
 RUN <<EOF
     set -euxo pipefail
     dnf install --setopt=tsflags=noscripts -y netbird netbird-ui gtk4 webkitgtk6.0 xdg-utils gnome-shell-extension-appindicator
+    /usr/bin/rpmdb-settle
+EOF
+
+# Final gate before tagging: descendants inherit this database wholesale, so
+# validate the committed rpmdb state after the last package transaction.
+RUN <<EOF
+    set -euxo pipefail
+    /usr/bin/rpmdb-settle --check-only
 EOF

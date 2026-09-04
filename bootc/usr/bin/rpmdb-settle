@@ -1,37 +1,22 @@
 #!/usr/bin/python3
-"""rpmdb-settle: flush and verify the sqlite-backed rpm database.
+"""Create and verify durable sqlite-backed rpmdb snapshots.
 
-An intermittent dnf5/rpm-6 bug can leave the sqlite-backed rpmdb with dirty
-pages that never made it out of WAL mode (rpm's sqlite backend mmaps the
-database) before a container layer is committed. The next layer, or the
-next `dnf`/`rpm` invocation, then sees "database disk image is malformed".
-
-This script is meant to be run as the last step of any RUN block that
-installs, removes, or otherwise touches packages:
-
-    dnf install -y ...
-    dnf clean all
-    /usr/bin/rpmdb-settle
-
-It does two things:
-
-1. Settle: for every sqlite rpmdb that exists on disk, checkpoint and
-   truncate the WAL, force the journal mode back to DELETE (which removes
-   the -wal/-shm files itself), checkpoint once more for good measure, and
-   run PRAGMA optimize. Any leftover .rpm.lock/-wal/-shm files are removed
-   directly afterwards, then a global sync() flushes everything to the
-   underlying storage before the container layer is snapshotted.
-
-2. Verify: reopen each rpmdb read-only and immutable (so a missing file or
-   a concurrent writer can't produce a false pass) and run PRAGMA
-   quick_check, which walks every btree and catches corruption that a
-   plain `rpm -qa` sails straight past. Exits 1 immediately if any database
-   is missing/corrupt, so a poisoned layer is never committed.
+An intermittent dnf5/rpm-6 bug can leave dirty mmap-backed rpmdb pages out of
+the container layer.  Rather than changing the live database's journal state,
+normal mode uses SQLite's backup API to make a coherent fresh copy, validates
+it, then durably replaces the original.  ``--check-only`` only validates the
+database currently on disk.
 """
 
+import argparse
+import errno
+import fcntl
 import os
 import sqlite3
+import stat
 import sys
+import tempfile
+from urllib.parse import quote
 
 # Every location a Fedora/bootc system might keep the sqlite-backed rpmdb.
 RPMDB_DIRS = [
@@ -40,18 +25,20 @@ RPMDB_DIRS = [
     "/usr/lib/sysimage/rpm",
 ]
 
-LEFTOVER_FILENAMES = [
-    ".rpm.lock",
-    "rpmdb.sqlite-wal",
-    "rpmdb.sqlite-shm",
-]
+
+def rpmdb_dirs():
+    """Return rpmdb locations, optionally rooted for isolated tests."""
+    root = os.environ.get("RPMDB_SETTLE_ROOT")
+    if not root:
+        return RPMDB_DIRS
+    return [os.path.join(root, directory.lstrip("/")) for directory in RPMDB_DIRS]
 
 
 def existing_rpmdbs():
-    """Return the unique real paths of every rpmdb.sqlite that actually exists."""
+    """Return unique real paths of rpmdb.sqlite files, preserving aliases."""
     seen = set()
     paths = []
-    for directory in RPMDB_DIRS:
+    for directory in rpmdb_dirs():
         path = os.path.join(directory, "rpmdb.sqlite")
         if os.path.exists(path):
             real = os.path.realpath(path)
@@ -61,79 +48,158 @@ def existing_rpmdbs():
     return paths
 
 
-def _run_pragma(conn, sql):
-    cur = conn.execute(sql)
-    cur.fetchall()
-    cur.close()
+def immutable_database_uri(path):
+    return "file:{}?mode=ro&immutable=1".format(quote(path, safe="/"))
 
 
-def settle():
-    """Checkpoint, flatten the journal mode, and optimize every rpmdb."""
-    dbs = existing_rpmdbs()
-    if not dbs:
-        print("rpmdb-settle: no rpmdb.sqlite found to settle!", file=sys.stderr)
-        sys.exit(1)
+def backup_database_uri(path):
+    """Open normally enough for SQLite to include a live WAL in its backup."""
+    return "file:{}?mode=ro".format(quote(path, safe="/"))
 
-    for path in dbs:
+
+def quick_check(path):
+    """Validate the on-disk database without observing a live WAL."""
+    try:
+        conn = sqlite3.connect(immutable_database_uri(path), uri=True)
         try:
-            conn = sqlite3.connect(path)
-            try:
-                _run_pragma(conn, "PRAGMA wal_checkpoint(TRUNCATE)")
-                _run_pragma(conn, "PRAGMA journal_mode=DELETE")
-                _run_pragma(conn, "PRAGMA wal_checkpoint(TRUNCATE)")
-                _run_pragma(conn, "PRAGMA optimize")
-            finally:
-                conn.close()
-        except sqlite3.Error as exc:
-            print(f"rpmdb-settle: failed to settle {path}: {exc}", file=sys.stderr)
-            sys.exit(1)
-
-    for directory in RPMDB_DIRS:
-        for filename in LEFTOVER_FILENAMES:
-            path = os.path.join(directory, filename)
-            if os.path.exists(path) and not os.path.islink(path):
-                try:
-                    os.remove(path)
-                except OSError as exc:
-                    print(f"rpmdb-settle: failed to remove {path}: {exc}", file=sys.stderr)
-
-    os.sync()
-
-
-def check():
-    """Reopen every rpmdb read-only/immutable and run PRAGMA quick_check."""
-    dbs = existing_rpmdbs()
-    if not dbs:
-        print("rpmdb-settle: no rpmdb.sqlite found to check!", file=sys.stderr)
+            results = [row[0] for row in conn.execute("PRAGMA quick_check")]
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        print("rpmdb-settle: quick_check failed for {}: {}".format(path, exc), file=sys.stderr)
         return False
 
-    ok = True
-    for path in dbs:
-        uri = f"file:{path}?mode=ro&immutable=1"
+    for result in results:
+        print("rpmdb-settle: quick_check {}: {}".format(path, result))
+    return results == ["ok"]
+
+
+def fsync_file(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def fsync_directory(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def preserve_metadata(source, destination):
+    """Keep the replacement accessible under the source file's permissions."""
+    metadata = os.stat(source)
+    try:
+        os.chown(destination, metadata.st_uid, metadata.st_gid)
+    except PermissionError:
+        destination_metadata = os.stat(destination)
+        if (destination_metadata.st_uid, destination_metadata.st_gid) != (metadata.st_uid, metadata.st_gid):
+            raise
+    os.chmod(destination, stat.S_IMODE(metadata.st_mode))
+    if not all(hasattr(os, function) for function in ("listxattr", "getxattr", "setxattr")):
+        return
+    try:
+        attributes = os.listxattr(source)
+    except OSError as exc:
+        if exc.errno in (errno.ENOTSUP, errno.EOPNOTSUPP):
+            return
+        raise
+    for attribute in attributes:
+        value = os.getxattr(source, attribute)
         try:
-            conn = sqlite3.connect(uri, uri=True)
+            os.setxattr(destination, attribute, value)
+        except OSError as exc:
+            if exc.errno in (errno.ENOTSUP, errno.EOPNOTSUPP):
+                return
+            raise
+
+
+def acquire_rpmdb_lock(directory):
+    """Return an exclusive POSIX rpm writer lock, creating it if necessary."""
+    lock_path = os.path.join(directory, ".rpm.lock")
+    fd = None
+    try:
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        # RPM 6 uses POSIX advisory record locks rather than BSD flock locks.
+        fcntl.lockf(fd, fcntl.LOCK_EX)
+    except (OSError, AttributeError) as exc:
+        if fd is not None:
+            os.close(fd)
+        raise RuntimeError("cannot acquire exclusive rpmdb lock {}: {}".format(lock_path, exc))
+    return fd
+
+
+def remove_sqlite_sidecars(path):
+    """Discard stale SQLite state belonging to the replaced database."""
+    for suffix in ("-journal", "-wal", "-shm"):
+        try:
+            os.unlink(path + suffix)
+        except FileNotFoundError:
+            pass
+
+
+def replace_with_snapshot(path):
+    """Back up, validate, sync, and atomically replace one rpm database."""
+    directory = os.path.dirname(path)
+    lock_fd = None
+    temporary = None
+    try:
+        lock_fd = acquire_rpmdb_lock(directory)
+        fd, temporary = tempfile.mkstemp(prefix=".rpmdb-settle-", suffix=".sqlite", dir=directory)
+        os.close(fd)
+        try:
+            source = None
+            destination = None
             try:
-                result = conn.execute("PRAGMA quick_check").fetchone()[0]
+                source = sqlite3.connect(backup_database_uri(path), uri=True)
+                destination = sqlite3.connect(temporary)
+                source.backup(destination)
             finally:
-                conn.close()
+                if destination is not None:
+                    destination.close()
+                if source is not None:
+                    source.close()
         except sqlite3.Error as exc:
-            print(f"rpmdb-settle: quick_check failed for {path}: {exc}", file=sys.stderr)
-            ok = False
-            continue
+            raise RuntimeError("failed to back up {}: {}".format(path, exc))
 
-        print(f"rpmdb-settle: quick_check {path}: {result}")
-        if result != "ok":
-            ok = False
+        preserve_metadata(path, temporary)
+        if not quick_check(temporary):
+            raise RuntimeError("snapshot validation failed for {}".format(path))
+        fsync_file(temporary)
+        os.replace(temporary, path)
+        remove_sqlite_sidecars(path)
+        fsync_directory(directory)
+    except (OSError, RuntimeError) as exc:
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+        print("rpmdb-settle: {}".format(exc), file=sys.stderr)
+        return False
+    finally:
+        if lock_fd is not None:
+            os.close(lock_fd)
+    return True
 
-    return ok
 
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check-only", action="store_true", help="validate without replacing databases")
+    args = parser.parse_args(argv)
 
-def main():
-    settle()
-    if not check():
-        print("FATAL: rpmdb.sqlite is corrupted; aborting.", file=sys.stderr)
+    databases = existing_rpmdbs()
+    if not databases:
+        print("rpmdb-settle: no rpmdb.sqlite found!", file=sys.stderr)
         return 1
-    return 0
+
+    if args.check_only:
+        return 0 if all(quick_check(path) for path in databases) else 1
+    return 0 if all(replace_with_snapshot(path) for path in databases) else 1
 
 
 if __name__ == "__main__":
