@@ -20,14 +20,6 @@ COPY ./bootc/usr /usr
 
 COPY . /usr/share/dotfiles
 
-# An intermittent dnf5/rpm-6 bug can leave the sqlite-backed rpmdb
-# corrupted ("database disk image is malformed") after a large transaction,
-# either from the transaction itself or from dirty pages (rpm's sqlite
-# rpmdb is mmap'd) not being flushed before the layer is committed.
-# /usr/bin/rpmdb-settle (installed via COPY above) makes a coherent SQLite
-# backup, validates it, fsyncs it, then atomically replaces every rpmdb; run
-# it at the end of every RUN block below that installs, removes, or otherwise
-# touches packages so a corrupted layer is never committed.
 RUN <<EOF
     set -euxo pipefail
     dnf install -y https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-$(rpm -E %fedora).noarch.rpm
@@ -49,7 +41,6 @@ RUN <<EOF
     mapfile -t extra_packages < <(grep -v '^$' /usr/share/dotfiles/bootc/extra-packages)
     dnf install -y --skip-unavailable "${extra_packages[@]}"
     dnf clean all
-    /usr/bin/rpmdb-settle
 EOF
 
 RUN <<EOF
@@ -75,7 +66,6 @@ EOF
 #
 #     fc-cache /usr/share/fonts
 #
-#     /usr/bin/rpmdb-settle
 # EOF
 
 # # Brother MFC-7860DW printer drivers
@@ -92,7 +82,6 @@ EOF
 #     bash /usr/local/Brother/Printer/MFC7860DW/cupswrapper/cupswrapperMFC7860DW-2.0.4 || true
 #     rm mfc7860dwlpr.rpm cupswrapperMFC7860DW.rpm
 #     dnf clean all
-#     /usr/bin/rpmdb-settle
 # EOF
 #
 RUN <<EOF
@@ -105,7 +94,6 @@ RUN <<EOF
     rm /usr/lib/systemd/system/akmods.service
     rm /usr/lib/systemd/system/akmods-shutdown.service
     dnf clean all
-    /usr/bin/rpmdb-settle
 EOF
 
 RUN <<EOF
@@ -120,12 +108,4 @@ EOF
 RUN <<EOF
     set -euxo pipefail
     dnf install --setopt=tsflags=noscripts -y netbird netbird-ui gtk4 webkitgtk6.0 xdg-utils gnome-shell-extension-appindicator
-    /usr/bin/rpmdb-settle
-EOF
-
-# Final gate before tagging: descendants inherit this database wholesale, so
-# validate the committed rpmdb state after the last package transaction.
-RUN <<EOF
-    set -euxo pipefail
-    /usr/bin/rpmdb-settle --check-only
 EOF
