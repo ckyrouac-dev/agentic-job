@@ -187,7 +187,7 @@ jobs:
               sleep 15
               build_args+=(--no-cache)
             fi
-            if sudo podman build "${build_args[@]}" -t "${IMAGE}" -f Desktop.containerfile .; then
+            if sudo podman build "${build_args[@]}" --build-arg BASE_IMAGE=ghcr.io/${{ github.repository }}/bootc-base:latest -t "${IMAGE}" -f Desktop.containerfile .; then
               break
             fi
             if [ "$attempt" = "$attempts" ]; then
@@ -314,7 +314,7 @@ jobs:
               sleep 15
               build_args+=(--no-cache)
             fi
-            if sudo podman build "${build_args[@]}" -t "${IMAGE}" -f Thinkpad.containerfile .; then
+            if sudo podman build "${build_args[@]}" --build-arg BASE_IMAGE=ghcr.io/${{ github.repository }}/bootc-base:latest -t "${IMAGE}" -f Thinkpad.containerfile .; then
               break
             fi
             if [ "$attempt" = "$attempts" ]; then
@@ -441,7 +441,7 @@ jobs:
               sleep 15
               build_args+=(--no-cache)
             fi
-            if sudo podman build "${build_args[@]}" -t "${IMAGE}" -f Kids.containerfile .; then
+            if sudo podman build "${build_args[@]}" --build-arg BASE_IMAGE=ghcr.io/${{ github.repository }}/bootc-base:latest -t "${IMAGE}" -f Kids.containerfile .; then
               break
             fi
             if [ "$attempt" = "$attempts" ]; then
