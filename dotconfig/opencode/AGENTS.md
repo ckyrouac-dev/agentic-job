@@ -13,4 +13,6 @@ Always use the `gh` cli tool when communicating with github. Stop processing if 
 
 Always use the `glab` cli tool when communicating with gitlab. Stop processing if `glab` is not logged in. Prompt me to manually login.
 
+Always use a reviewer subagent to review any changes.
+
 Always commit your changes following the repo's commit guidelines. If the repo lacks commit guidelines, follow the linux kernel's commit standards.
