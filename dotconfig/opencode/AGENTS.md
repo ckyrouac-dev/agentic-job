@@ -12,3 +12,5 @@ If there is no `.codegraph/` directory, skip CodeGraph entirely — indexing is 
 Always use the `gh` cli tool when communicating with github. Stop processing if `gh` is not logged in. Prompt me to manually login.
 
 Always use the `glab` cli tool when communicating with gitlab. Stop processing if `glab` is not logged in. Prompt me to manually login.
+
+Always commit your changes following the repo's commit guidelines. If the repo lacks commit guidelines, follow the linux kernel's commit standards.
