@@ -5,6 +5,7 @@
     "openai": {
       "models": {
         "gpt-5.6-luna": { "limit": { "context": 200000, "output": 8192 } },
+        "gpt-5.6-luna-fast": { "limit": { "context": 200000, "output": 8192 } }
         "gpt-5.6-luna-pro": { "limit": { "context": 200000, "output": 16384 } },
         "gpt-5.6-terra": { "limit": { "context": 200000, "output": 16384 } },
         "gpt-5.6-terra-fast": { "limit": { "context": 200000, "output": 16384 } },
@@ -18,7 +19,6 @@
         "gpt-5.3-codex": { "limit": { "context": 400000, "output": 65536 } },
         "gpt-5.3-codex-spark": { "limit": { "context": 400000, "output": 32768 } },
         "gpt-5.4-mini": { "limit": { "context": 400000, "output": 16384 } },
-        "gpt-5.6-luna-fast": { "limit": { "context": 200000, "output": 8192 } }
       }
     },
     "google-vertex": {
@@ -61,7 +61,7 @@
       "general": {
         "description": "General-purpose subagent",
         "mode": "subagent",
-        "model": "openai/gpt-5.6-terra"
+        "model": "openai/gpt-5.6-luna"
       },
       "architect": {
         "description": "Architect for hard problems: planning, design, complex debugging, architectural decisions, tricky refactors",
