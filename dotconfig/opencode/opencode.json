@@ -39,10 +39,10 @@
   },
   "agent": {
       "build": {
-        "prompt": "For non-trivial tasks, first use @architect to draft an implementation plan or sketch, then dispatch @general subagents to implement and verify the result. Have another @general subagent review the work before considering the task complete. Always use @explore when reading code."
+        "prompt": "For non-trivial tasks, first use @architect to draft an implementation plan or sketch, then dispatch @general subagents to implement and verify the result. If the task is extremely complex, use @architect-heavy. Only use @architect-heavy for very complex tasks. Have another @general subagent review the work before considering the task complete. Always use @explore when reading code."
       },
       "plan": {
-        "model": "openai/gpt-5.6-sol-pro"
+        "model": "openai/gpt-5.6-sol"
       },
       "explore": {
         "description": "Fast read-only codebase exploration.",
@@ -65,6 +65,12 @@
       },
       "architect": {
         "description": "Architect for hard problems: planning, design, complex debugging, architectural decisions, tricky refactors",
+        "mode": "subagent",
+        "model": "openai/gpt-5.6-sol",
+        "color": "warning"
+      },
+      "architect-heavy": {
+        "description": "Architect for extremely complex problems that cross multiple complex code bases, features, systems",
         "mode": "subagent",
         "model": "openai/gpt-5.6-sol-pro",
         "color": "warning"
