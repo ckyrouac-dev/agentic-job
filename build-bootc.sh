@@ -3,12 +3,19 @@ set -euo pipefail
 
 REGISTRY="ghcr.io/ckyrouac/dotfiles"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+FCP_CARD_NUMBER="${FCP_CARD_NUMBER:-}"
+
+if [ -n "${FCP_CARD_NUMBER}" ] && [[ ! "${FCP_CARD_NUMBER}" =~ ^[0-9]+$ ]]; then
+    echo "FCP_CARD_NUMBER must be a non-negative integer" >&2
+    exit 1
+fi
 
 build_base() {
     echo "Pulling base image..."
     podman pull "${REGISTRY}/bootc-base:latest"
     echo "Building base image..."
-    podman build -t "${REGISTRY}/bootc-base:latest" "${SCRIPT_DIR}"
+    podman build -t "${REGISTRY}/bootc-base:latest" \
+        --build-arg "FCP_CARD_NUMBER=${FCP_CARD_NUMBER}" "${SCRIPT_DIR}"
     echo "Pushing base image..."
     podman push "${REGISTRY}/bootc-base:latest"
 }
@@ -42,6 +49,9 @@ usage() {
     echo "  base    - Build base image only"
     echo "  desktop - Build desktop image only (requires base)"
     echo "  all     - Build base then desktop (default)"
+    echo
+    echo "Set FCP_CARD_NUMBER to enable fcp-server for an ALSA card, e.g.:"
+    echo "  FCP_CARD_NUMBER=1 $0 base"
     exit 1
 }
 

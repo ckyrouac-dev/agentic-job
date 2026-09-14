@@ -10,6 +10,9 @@
 
 FROM quay.io/fedora/fedora-bootc:44
 
+# Optional ALSA card number, for example: --build-arg FCP_CARD_NUMBER=1.
+ARG FCP_CARD_NUMBER=""
+
 # COPY --from=bootc-builder /bootc-src/target/release/bootc /usr/bin/bootc
 
 COPY ./fonts/UbuntuMono /usr/share/fonts
@@ -114,4 +117,24 @@ RUN <<EOF
     set -euxo pipefail
     dnf -y install https://github.com/geoffreybennett/fcp-support/releases/download/1.0beta1/fcp-support-1.0beta1.x86_64.rpm
     dnf -y install https://github.com/geoffreybennett/alsa-scarlett-gui/releases/download/1.0beta9/alsa-scarlett-gui-1.0beta9.x86_64.rpm
+EOF
+
+RUN <<EOF
+    set -euxo pipefail
+    if [ -n "${FCP_CARD_NUMBER}" ]; then
+        case "${FCP_CARD_NUMBER}" in
+            *[!0-9]*)
+                echo "FCP_CARD_NUMBER must be a non-negative integer" >&2
+                exit 1
+                ;;
+        esac
+
+        # fcp-server@.service has no [Install] section, so wire its instance
+        # directly to the ALSA device unit instead of using systemctl enable.
+        wants_dir="/etc/systemd/system/dev-snd-controlC${FCP_CARD_NUMBER}.device.wants"
+        mkdir -p "${wants_dir}"
+        ln -s \
+            /usr/lib/systemd/system/fcp-server@.service \
+            "${wants_dir}/fcp-server@${FCP_CARD_NUMBER}.service"
+    fi
 EOF
