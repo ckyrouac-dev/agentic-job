@@ -109,3 +109,9 @@ RUN <<EOF
     set -euxo pipefail
     dnf install --setopt=tsflags=noscripts -y netbird netbird-ui gtk4 webkitgtk6.0 xdg-utils gnome-shell-extension-appindicator
 EOF
+
+RUN <<EOF
+    set -euxo pipefail
+    dnf -y install https://github.com/geoffreybennett/fcp-support/releases/download/1.0beta1/fcp-support-1.0beta1.x86_64.rpm
+    dnf -y install https://github.com/geoffreybennett/alsa-scarlett-gui/releases/download/1.0beta9/alsa-scarlett-gui-1.0beta9.x86_64.rpm
+EOF
