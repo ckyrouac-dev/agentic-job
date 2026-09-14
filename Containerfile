@@ -8,7 +8,7 @@
 # ENV CARGO_HOME=/tmp/cargo
 # RUN cargo build --release
 
-FROM quay.io/fedora/fedora-bootc:45
+FROM quay.io/fedora/fedora-bootc:44
 
 # COPY --from=bootc-builder /bootc-src/target/release/bootc /usr/bin/bootc
 
@@ -51,22 +51,22 @@ RUN <<EOF
     tar -C /usr/local --strip-components=1 -xzf /tmp/nvim.tar.gz
     rm /tmp/nvim.tar.gz
 EOF
-#
-# RUN <<EOF
-#     set -euxo pipefail
-#     curl -o insync.rpm https://cdn.insynchq.com/builds/linux/3.9.5.60024/insync-3.9.5.60024-fc42.x86_64.rpm
-#     dnf install -y --nogpgcheck ./insync.rpm
-#     rm insync.rpm
-#
-#     curl -o keymapp.tar.gz https://oryx.nyc3.cdn.digitaloceanspaces.com/keymapp/keymapp-latest.tar.gz
-#     tar -xvf keymapp.tar.gz
-#     rm keymapp.tar.gz
-#     mv keymapp /usr/bin/keymapp
-#     mv icon.png /usr/share/icons/keymapp.png
-#
-#     fc-cache /usr/share/fonts
-#
-# EOF
+
+RUN <<EOF
+    set -euxo pipefail
+    curl -o insync.rpm https://cdn.insynchq.com/builds/linux/3.9.11.60043/insync-3.9.11.60043-fc44.x86_64.rpm
+    dnf install -y --nogpgcheck ./insync.rpm
+    rm insync.rpm
+
+    curl -o keymapp.tar.gz https://oryx.nyc3.cdn.digitaloceanspaces.com/keymapp/keymapp-latest.tar.gz
+    tar -xvf keymapp.tar.gz
+    rm keymapp.tar.gz
+    mv keymapp /usr/bin/keymapp
+    mv icon.png /usr/share/icons/keymapp.png
+
+    fc-cache /usr/share/fonts
+
+EOF
 
 # # Brother MFC-7860DW printer drivers
 # RUN <<EOF
