@@ -15,3 +15,8 @@ applications/chrome-*-Default.desktop
 applications/mimeinfo.cache
 
 sandbox-dashboard/target/
+
+/dotconfig/herdr/.plugins.lock
+/dotconfig/herdr/session.json
+/dotconfig/herdr/*.log
+/dotconfig/herdr/*.sock

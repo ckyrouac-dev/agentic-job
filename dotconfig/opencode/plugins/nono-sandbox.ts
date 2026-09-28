@@ -1,0 +1,1 @@
+/var/home/chris/.config/nono/packages/nolabs-ai/opencode/plugin/nono-sandbox.ts
