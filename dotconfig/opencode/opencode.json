@@ -74,7 +74,6 @@
     "*": "allow",
     "bash": {
       "*": "ask",
-      "rtk": "allow",
       "git *": "allow",
       "git push*": "ask",
       "pytest*": "allow",
