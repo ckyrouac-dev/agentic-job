@@ -1,3 +1,4 @@
+onboarding = false
 # herdr configuration
 # Place this file at ~/.config/herdr/config.toml
 
@@ -84,8 +85,8 @@ prefix = "ctrl+a"
 # detach = "prefix+q"
 # reload_config = "prefix+shift+r"
 # open_notification_target = "prefix+o"
-workspace_picker = "prefix+p"
-# goto = "prefix+g"
+# workspace_picker = "prefix+p"
+goto = "prefix+p"
 # new_workspace = "prefix+shift+n"
 # new_worktree = "prefix+shift+g"
 # open_worktree = ""    # optional, unset by default
