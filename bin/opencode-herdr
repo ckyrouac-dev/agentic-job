@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -o pipefail
+
+session_id=$(opencode api post /api/session --data '{}' | python3 -c '
+import json
+import sys
+
+try:
+    session_id = json.load(sys.stdin)["data"]["id"]
+except (ValueError, KeyError, TypeError):
+    sys.exit("opencode-herdr: session creation did not return a session ID")
+if not isinstance(session_id, str) or not session_id.startswith("ses"):
+    sys.exit("opencode-herdr: invalid session ID in API response")
+print(session_id)
+') || exit 1
+
+exec env HERDR_AGENT=opencode nono run --profile opencode --allow-cwd \
+    --allow-unix-socket /var/home/chris/projects/dotfiles/dotconfig/herdr/herdr.sock \
+    -- opencode --session "$session_id" "$@"
