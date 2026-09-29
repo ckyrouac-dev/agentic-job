@@ -19,14 +19,15 @@ name = "catppuccin"
 
 # Override individual color tokens on top of the base theme.
 # Accepts: hex (#rrggbb), named colors, rgb(r,g,b), or panel_bg = "reset"
-# [theme.custom]
-# sidebar_bg = "#181825"
-# active_row_bg = "#1e1e2e"
-# selection_bg = "#313244"
-# panel_bg = "reset"
-# accent = "#f5c2e7"
-# red = "#ff6188"
-# green = "#a6e3a1"
+[theme.custom]
+panel_bg = "#16181a"
+sidebar_bg = "#1e2124"
+active_row_bg = "#3c4048"
+selection_bg = "#3c4048"
+accent = "#5ef1ff"
+text = "#ffffff"
+red = "#ff6e5e"
+green = "#5eff6c"
 
 # Layer appearance-specific overrides on top when auto_switch is enabled.
 # [theme.custom.light]
