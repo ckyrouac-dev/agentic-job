@@ -1,7 +1,7 @@
 // installed by herdr
 // managed by herdr; reinstalling or updating the integration overwrites this file.
 // HERDR_INTEGRATION_ID=opencode-tui
-// HERDR_INTEGRATION_VERSION=14
+// HERDR_INTEGRATION_VERSION=17
 
 import net from "node:net";
 
@@ -9,9 +9,11 @@ const SOURCE = "herdr:opencode";
 const AGENT = "opencode";
 const ROUTE_POLL_INTERVAL_MS = 100;
 const SELECTION_RETRY_DELAYS_MS = [100, 400, 1_000];
+const SESSION_SYNC_RETRY_DELAYS_MS = [250, 500, 1_000, 2_000];
 const DISPOSAL_CLEAR_ATTEMPTS = 3;
 const DISPOSAL_CLEAR_RETRY_DELAY_MS = 50;
 const SEQUENCE_KEY = Symbol.for("herdr.opencode.tui-session.sequence");
+const SETUP_OWNERS_KEY = Symbol.for("herdr.opencode.tui-session.setup-owners");
 
 function allocateSequence() {
   const lastAllocated = globalThis[SEQUENCE_KEY] ?? 0;
@@ -83,14 +85,15 @@ function requestOnce(sessionID, state, seq, isCurrent = () => true) {
   );
 }
 
-function clearAuthorityOnce(seq) {
-  return sendOnce("pane.clear_agent_authority", { source: SOURCE, seq });
+function clearAuthorityOnce(seq, isCurrent) {
+  return sendOnce("pane.clear_agent_authority", { source: SOURCE, seq }, isCurrent);
 }
 
-async function clearAuthorityWithRetry(seq) {
+async function clearAuthorityWithRetry(seq, isCurrent) {
   for (let attempt = 0; attempt < DISPOSAL_CLEAR_ATTEMPTS; attempt += 1) {
+    if (!isCurrent()) return false;
     try {
-      if (await clearAuthorityOnce(seq)) return true;
+      if (await clearAuthorityOnce(seq, isCurrent)) return true;
     } catch {
       // Disposal cleanup is best effort, but transient failures get a few tries.
     }
@@ -444,6 +447,14 @@ async function tui(api) {
 function setup(api) {
   if (process.env.HERDR_ENV !== "1" || !process.env.HERDR_SOCKET_PATH || !process.env.HERDR_PANE_ID) return;
 
+  const paneId = process.env.HERDR_PANE_ID;
+  const socketPath = process.env.HERDR_SOCKET_PATH;
+  const ownerKey = JSON.stringify([paneId, socketPath]);
+  const owners = globalThis[SETUP_OWNERS_KEY] ??= new Map();
+  const ownerToken = Symbol("herdr.opencode.tui-session.setup-owner");
+  owners.set(ownerKey, ownerToken);
+  const isOwner = () => owners.get(ownerKey) === ownerToken;
+
   let disposed = false;
   let selected;
   let generation = 0;
@@ -453,17 +464,57 @@ function setup(api) {
   let state = "idle";
   let retryTimer;
   const sessions = new Map();
+  const sessionSyncs = new Map();
+  const deletedSessions = new Set();
   let blockers = new Map();
   // Event callbacks may precede cache updates. Retain each delta until the
   // cache reflects it, so late hydration cannot undo a reply or lose an ask.
   const blockerChanges = new Map();
 
+  function syncMissingSession(id) {
+    if (!isOwner() || disposed || deletedSessions.has(id) || typeof api.data.session.sync !== "function") return;
+    let entry = sessionSyncs.get(id);
+    if (!entry) {
+      entry = { promise: undefined, retryAt: 0, retryIndex: 0 };
+      sessionSyncs.set(id, entry);
+    }
+    if (entry.promise || Date.now() < entry.retryAt) return;
+
+    const pending = Promise.resolve().then(() => {
+      if (disposed || !isOwner() || deletedSessions.has(id)) return;
+      return api.data.session.sync(id);
+    });
+    entry.promise = pending;
+    const finish = () => {
+      if (entry.promise !== pending) return;
+      entry.promise = undefined;
+      if (disposed || !isOwner()) return;
+      if (api.data.session.get(id) ?? sessions.get(id)) {
+        sessionSyncs.delete(id);
+      } else {
+        const delay = SESSION_SYNC_RETRY_DELAYS_MS[entry.retryIndex];
+        entry.retryIndex = Math.min(entry.retryIndex + 1, SESSION_SYNC_RETRY_DELAYS_MS.length - 1);
+        entry.retryAt = Date.now() + delay;
+      }
+      // Never retain the route that triggered the sync. Re-resolve the live
+      // route so a late cache fill cannot report a session that is no longer selected.
+      syncSelection();
+    };
+    pending.then(finish, finish).catch(() => {});
+  }
+
   function root(id) {
     const seen = new Set();
     while (typeof id === "string" && !seen.has(id)) {
       seen.add(id);
+      if (deletedSessions.has(id)) return;
       const session = api.data.session.get(id) ?? sessions.get(id);
-      if (!session) return;
+      if (!session) {
+        syncMissingSession(id);
+        return;
+      }
+      const sync = sessionSyncs.get(id);
+      if (sync && !sync.promise) sessionSyncs.delete(id);
       if (!session.parentID) return id;
       id = session.parentID;
     }
@@ -479,11 +530,18 @@ function setup(api) {
   function enqueue(value) {
     const sessionID = selected;
     const revision = generation;
-    const isCurrent = () => !disposed && revision === generation && !!sessionID && current() === sessionID;
+    const isCurrent = () => !disposed && isOwner() && revision === generation && !!sessionID && current() === sessionID;
     chain = chain.then(async () => {
       if (!isCurrent()) return;
       const delivered = await requestOnce(sessionID, value, allocateSequence(), isCurrent);
       if (!delivered) scheduleStateRetry();
+    }).catch(() => {});
+  }
+
+  function enqueueAuthorityClear() {
+    const isCurrent = () => !disposed && isOwner();
+    chain = chain.then(() => {
+      if (isCurrent()) return clearAuthorityWithRetry(allocateSequence(), isCurrent);
     }).catch(() => {});
   }
 
@@ -544,7 +602,7 @@ function setup(api) {
   }
 
   function syncSelection() {
-    if (disposed) return;
+    if (disposed || !isOwner()) return;
     const id = current();
     if (id !== selected) {
       selected = id;
@@ -570,14 +628,17 @@ function setup(api) {
   }
 
   function receive({ details: event }) {
-    if (disposed) return;
+    if (disposed || !isOwner()) return;
     const data = event.data;
     if (data == null) return;
     if (event.type === "session.created") {
+      deletedSessions.delete(data.sessionID);
       sessions.set(data.sessionID, { id: data.sessionID, parentID: data.parentID });
     }
     if (event.type === "session.deleted") {
-      const affected = data.sessionID === selected || [...blockers.values()].includes(data.sessionID);
+      const selectedDeleted = data.sessionID === selected;
+      const affected = selectedDeleted || [...blockers.values()].includes(data.sessionID);
+      deletedSessions.add(data.sessionID);
       sessions.delete(data.sessionID);
       // Deletion is delivered after the cache can remove the session. Use
       // stored ownership rather than looking up the deleted child's ancestry.
@@ -585,6 +646,9 @@ function setup(api) {
       for (const [key, change] of blockerChanges) {
         if (change.id === data.sessionID) blockerChanges.delete(key);
       }
+      // Clear the deleted root's published report before selection is re-resolved.
+      // This shares the report chain so any newly selected session follows it.
+      if (selectedDeleted) enqueueAuthorityClear();
       syncSelection();
       if (selected && affected) publish();
       return;
@@ -636,11 +700,15 @@ function setup(api) {
     clearInterval(poll);
     unsubscribe();
     sessions.clear();
+    sessionSyncs.clear();
     blockers.clear();
     blockerChanges.clear();
-    // Clear only when the plugin itself is disposed, not when selection changes.
-    // Queue behind all reports and allocate the sequence after they settle so
-    // this source-scoped clear supersedes every lifecycle report we accepted.
-    chain = chain.then(() => clearAuthorityWithRetry(allocateSequence())).catch(() => {});
+    // Clear only if this setup still owns the pane. Queue behind its reports and
+    // allocate after they settle; a replacement setup can claim ownership first.
+    chain = chain.then(() => {
+      if (isOwner()) return clearAuthorityWithRetry(allocateSequence(), isOwner);
+    }).catch(() => {}).finally(() => {
+      if (owners.get(ownerKey) === ownerToken) owners.delete(ownerKey);
+    });
   };
 }
