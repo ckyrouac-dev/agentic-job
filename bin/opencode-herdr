@@ -1,7 +1,14 @@
 #!/usr/bin/env bash
 set -o pipefail
 
-session_id=$(opencode api post /api/session --data '{}' | python3 -c '
+session_data=$(python3 -c '
+import json
+import sys
+
+print(json.dumps({"location": {"directory": sys.argv[1]}}))
+' "$PWD") || exit 1
+
+session_id=$(opencode api post /api/session --data "$session_data" | python3 -c '
 import json
 import sys
 
