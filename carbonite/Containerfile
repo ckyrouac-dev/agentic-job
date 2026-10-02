@@ -1,177 +1,160 @@
-# Build from repo root: podman build -t carbonite-custom:latest -f carbonite/Containerfile .
-
-# Build bcvk from source.
-# The upstream Fedora repo ships 0.16.0 which predates the --restrict-network
-# flag; clone the fork and build until the changes land upstream.
-# TODO: switch back to `dnf -y install bcvk` once 0.17+ is in the Fedora repo.
-FROM quay.io/fedora/fedora:43 AS bcvk-builder
-RUN dnf -y install cargo gcc git openssl-devel && dnf clean all
-RUN git clone https://github.com/ckyrouac/bcvk.git /bcvk && \
-    cargo build --release --manifest-path /bcvk/Cargo.toml && \
-    strip /bcvk/target/release/bcvk
-
+# Build from the dotfiles repo root:
+# podman build -f carbonite/Containerfile -t carbonite-custom:latest .
 FROM quay.io/aap/carbonite:latest
 
-COPY sandbox/packages /run/packages
+# The Carbonite base is UBI 10 minimal and runs as sandbox (UID/GID 1000).
+# Use only UBI repositories; the base also has inaccessible subscription repos.
+USER root
+RUN microdnf --disablerepo='rhel-*' install -y \
+        automake \
+        bash-completion \
+        cargo \
+        clang \
+        fontconfig-devel \
+        gcc \
+        gcc-c++ \
+        git-core \
+        git-lfs \
+        golang \
+        libffi-devel \
+        libxml2-devel \
+        lldb \
+        lua \
+        make \
+        openssl-devel \
+        python3-pip \
+        python3-devel \
+        rust \
+        sqlite-devel \
+        unzip \
+        zsh \
+    && microdnf clean all
 
-# Core system dependencies required by OpenShell runtime
-RUN dnf config-manager addrepo --from-repofile=https://acli.atlassian.com/linux/rpm/acli.repo \
-    && dnf -y install \
-        ca-certificates \
-        curl \
-        iproute \
-        iptables-nft \
-        iputils \
-        net-tools \
-        nmap-ncat \
-        openssh-server \
-        procps-ng \
-        traceroute \
-    && dnf -y install 'dnf5-command(copr)' \
-    && dnf -y copr enable atim/lazygit \
-    && xargs dnf -y install < /run/packages \
-    && dnf clean all \
-    && rm /run/packages
+# UBI repositories do not provide these interactive shell utilities. Install
+# architecture-matched upstream fzf/fd binaries; trash-cli is a pure Python
+# package installed with the UBI-provided Python toolchain.
+RUN case "$(uname -m)" in \
+        x86_64) fzf_arch=amd64; fd_arch=x86_64 ;; \
+        aarch64|arm64) fzf_arch=arm64; fd_arch=aarch64 ;; \
+        *) echo "Unsupported shell utility architecture: $(uname -m)" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL "https://github.com/junegunn/fzf/releases/download/v0.60.3/fzf-0.60.3-linux_${fzf_arch}.tar.gz" \
+        -o /tmp/fzf.tar.gz \
+    && tar -xzf /tmp/fzf.tar.gz -C /usr/local/bin fzf \
+    && curl -fsSL "https://github.com/sharkdp/fd/releases/download/v10.2.0/fd-v10.2.0-${fd_arch}-unknown-linux-gnu.tar.gz" \
+        -o /tmp/fd.tar.gz \
+    && mkdir /tmp/fd \
+    && tar -xzf /tmp/fd.tar.gz --strip-components=1 -C /tmp/fd "fd-v10.2.0-${fd_arch}-unknown-linux-gnu/fd" \
+    && install -m 0755 /tmp/fd/fd /usr/local/bin/fd \
+    && python3 -m pip install --no-cache-dir --prefix=/usr/local --break-system-packages \
+        trash-cli==0.24.5.26 \
+    && rm -rf /tmp/fzf.tar.gz /tmp/fd.tar.gz /tmp/fd
 
-# Create supervisor and sandbox users (required by OpenShell)
-RUN groupadd -r supervisor && useradd -r -g supervisor -s /usr/sbin/nologin supervisor && \
-    groupadd -r sandbox && useradd -r -g sandbox -d /sandbox -s /bin/zsh sandbox && \
-    usermod -aG libvirt,kvm sandbox && \
-    echo "sandbox:100000:65536" >> /etc/subuid && \
-    echo "sandbox:100000:65536" >> /etc/subgid && \
-    echo 'sandbox ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/sandbox
+# Mason's luacheck package uses LuaRocks. UBI provides the Lua runtime but not
+# LuaRocks or development headers, so install LuaRocks from its upstream source
+# and supply the matching Lua headers for native LuaRocks dependencies.
+RUN curl -fsSL https://www.lua.org/ftp/lua-5.4.6.tar.gz -o /tmp/lua.tar.gz \
+    && mkdir -p /usr/include/lua5.4 \
+    && for header in lua.h luaconf.h lauxlib.h lualib.h lua.hpp; do \
+        tar -xOf /tmp/lua.tar.gz "lua-5.4.6/src/${header}" > "/usr/include/lua5.4/${header}"; \
+    done \
+    && curl -fsSL https://luarocks.org/releases/luarocks-3.12.2.tar.gz -o /tmp/luarocks.tar.gz \
+    && tar -C /tmp -xzf /tmp/luarocks.tar.gz \
+    && cd /tmp/luarocks-3.12.2 \
+    && ./configure --prefix=/usr/local --with-lua=/usr \
+        --with-lua-include=/usr/include/lua5.4 --lua-version=5.4 \
+    && make bootstrap \
+    && command -v luarocks \
+    && rm -rf /tmp/lua.tar.gz /tmp/luarocks.tar.gz /tmp/luarocks-3.12.2
 
-# Install cargo-vendor-filterer for RPM builds
-RUN cargo install cargo-vendor-filterer && \
-    cp /root/.cargo/bin/cargo-vendor-filterer /usr/local/bin/ && \
-    chmod 755 /usr/local/bin/cargo-vendor-filterer
+# Tree-sitter's Neovim installer needs the CLI to compile parser grammars.
+RUN cargo install --locked --root /usr/local tree-sitter-cli \
+    && rm -rf /root/.cargo/registry /root/.cargo/git /root/.rustup
 
-# Install Claude Code system-wide
-RUN curl -fsSL https://claude.ai/install.sh | bash && \
-    cp /root/.local/bin/claude /usr/local/bin/claude && \
-    chmod 755 /usr/local/bin/claude
+# Neovim is newer than the version in the UBI repositories and is installed
+# system-wide so the sandbox user can use the personal configuration.
+RUN case "$(uname -m)" in \
+        x86_64) nvim_arch=x86_64 ;; \
+        aarch64|arm64) nvim_arch=arm64 ;; \
+        *) echo "Unsupported Neovim architecture: $(uname -m)" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL "https://github.com/neovim/neovim/releases/download/v0.12.3/nvim-linux-${nvim_arch}.tar.gz" \
+        -o /tmp/nvim.tar.gz \
+    && tar -C /usr/local --strip-components=1 -xzf /tmp/nvim.tar.gz \
+    && rm /tmp/nvim.tar.gz
 
-# Install OpenCode system-wide
-RUN curl -fsSL https://opencode.ai/install | bash && \
-    cp /root/.opencode/bin/opencode /usr/local/bin/opencode && \
-    chmod 755 /usr/local/bin/opencode
+# Keep the Carbonite-provided .bashrc and add the personal aliases/config as an
+# additional source, rather than replacing the base's startup configuration.
+COPY --chown=1000:1000 zshrc bashrc p10k.zsh zpreztorc fzf-key-bindings.zsh .stylelua.toml /sandbox/dotfiles/
+COPY --chown=1000:1000 sandbox/gitconfig /sandbox/.gitconfig
+COPY --chown=1000:1000 nvim/ /sandbox/.config/nvim/
+RUN mkdir -p /sandbox/.cache /sandbox/.local/share/nvim /sandbox/.local/state/nvim /sandbox/.npm \
+        /sandbox/.config/nvim \
+    && touch /sandbox/.local.rc \
+    && chown 1000:1000 /sandbox/.local.rc \
+    && chown -R 1000:1000 /sandbox/dotfiles /sandbox/.config/nvim /sandbox/.cache /sandbox/.local /sandbox/.npm \
+    && printf '\n# Personal dotfiles shell configuration\n[ -r "$HOME/dotfiles/bashrc" ] && source "$HOME/dotfiles/bashrc"\n' \
+        >> /sandbox/.bashrc
 
-# Install CodeGraph system-wide.
-# The install script bundles a vendored Node runtime inside CODEGRAPH_INSTALL_DIR;
-# the launcher in CODEGRAPH_BIN_DIR is a symlink into that bundle, so both must
-# live in permanent system paths rather than being copied out of /root.
-RUN export CODEGRAPH_INSTALL_DIR=/usr/local/lib/codegraph && \
-    export CODEGRAPH_BIN_DIR=/usr/local/bin && \
-    curl -fsSL https://raw.githubusercontent.com/colbymchenry/codegraph/main/install.sh | sh
+# Drop machine-specific paths and the host-only tmux sandbox completion from
+# the copied configs. Keep the corresponding optional features portable.
+RUN sed -i \
+        -e '\|^source ~/dotfiles/fzf-key-bindings\.zsh$|d' \
+        -e 's|^export GPG_TTY=$(tty)$|[ -t 0 ] \&\& export GPG_TTY=$(tty)|' \
+        -e '/^export SDKMAN_DIR=/d' \
+        -e '/sdkman-init\.sh/d' \
+        -e '/_tmux_sandbox/d' \
+        -e '\|^export PATH=/var/home/chris/\.opencode/bin:\$PATH$|d' \
+    /sandbox/dotfiles/zshrc /sandbox/dotfiles/bashrc \
+    && sed -i '/^source ~\/\.bashrc$/a source ~/dotfiles/fzf-key-bindings.zsh' \
+        /sandbox/dotfiles/zshrc \
+    && sed -i \
+        -e '/pager = diff-so-fancy/d' \
+        -e '/diffFilter = diff-so-fancy --patch/d' \
+    /sandbox/.gitconfig \
+    && sed -i \
+        -e 's|/home/chris/dotfiles/.stylelua.toml|/sandbox/dotfiles/.stylelua.toml|g' \
+        -e 's|/home/chris/.pyenv/shims/python|python3|g' \
+        -e 's|/home/chris/Insync/chriskyrouac@gmail.com/Google Drive/Sync/notes.nvim|/sandbox/notes|g' \
+    /sandbox/.config/nvim/lua/ckyrouac/plugins/formatter.lua \
+    /sandbox/.config/nvim/lua/ckyrouac/plugins/nvim-dap-python.lua \
+    /sandbox/.config/nvim/lua/ckyrouac/plugins/nfc.lua
 
-# Configure git for sandbox user
-COPY --chown=sandbox:sandbox sandbox/gitconfig /sandbox/.gitconfig
+USER sandbox
+WORKDIR /sandbox
+ENV HOME=/sandbox
 
-# MCP server configuration for Claude Code (service-gator on host)
-COPY --chown=sandbox:sandbox sandbox/mcp.json /sandbox/.mcp.json
+# Install Prezto and wire up the personal zsh/Powerlevel10k configuration.
+RUN git clone --recursive https://github.com/sorin-ionescu/prezto.git /sandbox/.zprezto \
+    && ln -s /sandbox/.zprezto/runcoms/zshenv /sandbox/.zshenv \
+    && ln -s /sandbox/.zprezto/runcoms/zprofile /sandbox/.zprofile \
+    && ln -s /sandbox/.zprezto/runcoms/zlogin /sandbox/.zlogin \
+    && ln -s /sandbox/.zprezto/runcoms/zlogout /sandbox/.zlogout \
+    && ln -s /sandbox/dotfiles/zshrc /sandbox/.zshrc \
+    && ln -s /sandbox/dotfiles/p10k.zsh /sandbox/.p10k.zsh \
+    && ln -s /sandbox/dotfiles/zpreztorc /sandbox/.zpreztorc
 
-# Install Neovim 0.12 from upstream release tarball (Fedora 43 repos only carry 0.11.x)
-RUN NVIM_VERSION=0.12.3 && \
-    curl -fsSL "https://github.com/neovim/neovim/releases/download/v${NVIM_VERSION}/nvim-linux-x86_64.tar.gz" \
-        -o /tmp/nvim.tar.gz && \
-    tar -C /usr/local --strip-components=1 -xzf /tmp/nvim.tar.gz && \
-    rm /tmp/nvim.tar.gz
+# Pre-install Powerlevel10k's gitstatus helper for network-restricted sessions.
+RUN case "$(uname -m)" in \
+        x86_64) gitstatus_arch=x86_64 ;; \
+        aarch64|arm64) gitstatus_arch=aarch64 ;; \
+        *) echo "Unsupported gitstatus architecture: $(uname -m)" >&2; exit 1 ;; \
+    esac \
+    && mkdir -p /sandbox/.cache/gitstatus \
+    && curl -fsSL "https://github.com/romkatv/gitstatus/releases/download/v1.5.4/gitstatusd-linux-${gitstatus_arch}.tar.gz" \
+        | tar -xz -C /sandbox/.cache/gitstatus
 
-# Install Neovim configuration and pre-install plugins
-COPY --chown=sandbox:sandbox nvim /sandbox/.config/nvim
-RUN mkdir -p /sandbox/.local/share/nvim /sandbox/.local/state/nvim /sandbox/.cache/nvim && \
-    chown -R sandbox:sandbox /sandbox/.local /sandbox/.cache
-RUN HOME=/sandbox su -s /bin/bash sandbox -c \
-    'nvim --headless "+Lazy! sync" +qa && \
-     cd /sandbox/.local/share/nvim/lazy/nvim-treesitter && \
-     nvim -l scripts/install-parsers.lua --update all'
+# Pre-install Neovim plugins and configured Tree-sitter parsers.
+RUN nvim --headless "+Lazy! sync" +qa \
+    && cd /sandbox/.local/share/nvim/lazy/nvim-treesitter \
+    && nvim -l scripts/install-parsers.lua \
+        c cpp go lua python rust tsx javascript typescript vimdoc vim bash markdown markdown_inline nu
 
-# Pre-install Mason language servers (avoids runtime downloads blocked by sandbox network policy)
-# GOTOOLCHAIN=auto lets Go download the toolchain version required by gopls.
-# gopls/goimports/delve are built via `go install`, which leaves the Go build
-# cache and module cache behind under $HOME; the compiled binaries land in
-# Mason's own bin dir, so these caches aren't needed at runtime. They're
-# removed in this same layer (~2.5GB, ~90k files) to keep the image's
-# /sandbox content small — OpenShell copies this into a fresh volume on a
-# sandbox's first start, and a bloated /sandbox makes that copy slow enough
-# to trip client-side start timeouts.
-RUN su -s /bin/bash -l sandbox -c \
-    'export GOTOOLCHAIN=auto && nvim --headless \
-      -c "lua vim.defer_fn(function() vim.cmd([[quitall]]) end, 90000)" \
-      -c "MasonInstall lua-language-server stylua gopls goimports delve jq clangd yaml-language-server pyright"' && \
-    rm -rf /sandbox/go/pkg /sandbox/.cache/go-build
+# Pre-install configured Mason tools to avoid requiring network access when
+# Neovim starts inside a restricted sandbox.
+RUN export GOTOOLCHAIN=auto \
+    && nvim --headless \
+        -c "lua vim.defer_fn(function() vim.cmd([[quitall]]) end, 90000)" \
+        -c "MasonInstall bash-language-server lua-language-server luacheck stylua gopls goimports delve jq clangd yaml-language-server pyright jsonlint xmlformatter"
 
-# Setup zsh for sandbox user
-COPY --chown=sandbox:sandbox . /sandbox/dotfiles/
-RUN HOME=/sandbox su -s /bin/bash sandbox -c '\
-    git clone --recursive https://github.com/sorin-ionescu/prezto.git /sandbox/.zprezto && \
-    ln -s /sandbox/.zprezto/runcoms/zshenv /sandbox/.zshenv && \
-    ln -s /sandbox/.zprezto/runcoms/zprofile /sandbox/.zprofile && \
-    ln -s /sandbox/.zprezto/runcoms/zlogin /sandbox/.zlogin && \
-    ln -s /sandbox/.zprezto/runcoms/zlogout /sandbox/.zlogout && \
-    ln -s /sandbox/dotfiles/zshrc /sandbox/.zshrc && \
-    ln -s /sandbox/dotfiles/p10k.zsh /sandbox/.p10k.zsh && \
-    ln -s /sandbox/dotfiles/zpreztorc /sandbox/.zpreztorc && \
-    touch /sandbox/.local.rc'
-
-# Pre-install gitstatusd for powerlevel10k (avoids runtime download blocked by sandbox network)
-RUN mkdir -p /sandbox/.cache/gitstatus && \
-    curl -fsSL https://github.com/romkatv/gitstatus/releases/download/v1.5.4/gitstatusd-linux-x86_64.tar.gz | \
-    tar -xz -C /sandbox/.cache/gitstatus && \
-    chown -R sandbox:sandbox /sandbox/.cache/gitstatus
-
-RUN dnf -y install podman && \
-    chmod u+s /usr/bin/newuidmap /usr/bin/newgidmap
-
-# Install the OpenShift CLI (oc). Not packaged in Fedora repos, so pull the
-# official static binary tarball (same pattern as the Neovim install below).
-RUN curl -fsSL "https://mirror.openshift.com/pub/openshift-v4/x86_64/clients/ocp/stable/openshift-client-linux.tar.gz" \
-        -o /tmp/oc.tar.gz && \
-    tar -C /usr/local/bin -xzf /tmp/oc.tar.gz oc kubectl && \
-    rm /tmp/oc.tar.gz && \
-    chmod 755 /usr/local/bin/oc /usr/local/bin/kubectl
-
-# Configure podman for rootless operation inside sandbox
-RUN mkdir -p /sandbox/.config/containers && \
-    echo '[storage]' > /sandbox/.config/containers/storage.conf && \
-    echo 'driver = "overlay"' >> /sandbox/.config/containers/storage.conf && \
-    echo 'graphroot = "/sandbox/.local/share/containers/storage"' >> /sandbox/.config/containers/storage.conf && \
-    echo 'runroot = "/tmp/containers-user"' >> /sandbox/.config/containers/storage.conf && \
-    chown -R sandbox:sandbox /sandbox/.config/containers
-
-# Install bcvk built from source in the builder stage above.
-COPY --from=bcvk-builder --chmod=755 /bcvk/target/release/bcvk /usr/bin/bcvk
-
-# OpenCode configuration (rewritten at sandbox creation by tmux-sandbox to
-# route through inference.local and auto-approve permissions).
-COPY --chown=sandbox:sandbox dotconfig/opencode/opencode.json /sandbox/.config/opencode/opencode.json
-
-# Wire CodeGraph into the sandbox agents (opencode, claude).
-# Runs after /sandbox and ~/.config/opencode/ exist so agent auto-detection works.
-# Note: opencode.json is overwritten at sandbox creation time by tmux-sandbox;
-# rewrite_config_for_sandbox in agent/opencode.rs preserves the mcp entry.
-RUN HOME=/sandbox su -s /bin/bash sandbox -c \
-    '/usr/local/bin/codegraph install --yes'
-
-# Install uv (fast Python package/tool manager) system-wide.
-RUN curl -fsSL https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
-
-# Install the Testing Farm CLI (tft-cli, provides the `testing-farm` command)
-# as a uv tool for the sandbox user. Lands in /sandbox/.local/bin/testing-farm.
-RUN HOME=/sandbox su -s /bin/bash sandbox -c \
-    'uv tool install tft-cli'
-
-# Install headroom-ai (context compression proxy) as a uv tool for the sandbox user.
-# [proxy] extra is sufficient for running `headroom proxy --port 8787`.
-RUN HOME=/sandbox su -s /bin/bash sandbox -c \
-    'uv tool install --python 3.13 "headroom-ai[proxy]"'
-
-# Exec zsh as default interactive shell (OpenShell overrides login shell to bash).
-# Use a wrapper bashrc (not a symlink) that sources the dotfiles bashrc and execs zsh.
-# This covers both login shells (.bash_profile sources .bashrc) and non-login shells.
-COPY --chown=sandbox:sandbox sandbox/bash_profile /sandbox/.bash_profile
-COPY --chown=sandbox:sandbox sandbox/bashrc /sandbox/.bashrc
-
-COPY --chmod=755 sandbox/entrypoint.sh /entrypoint.sh
-ENTRYPOINT ["/entrypoint.sh"]
-CMD ["sleep", "infinity"]
+USER sandbox
