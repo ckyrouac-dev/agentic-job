@@ -20,3 +20,6 @@ sandbox-dashboard/target/
 /dotconfig/herdr/session.json
 /dotconfig/herdr/*.log
 /dotconfig/herdr/*.sock
+
+dotconfig/herdr/session-snapshots
+dotconfig/herdr/herdr.sock.agent
