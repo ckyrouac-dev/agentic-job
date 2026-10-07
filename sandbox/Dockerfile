@@ -35,7 +35,7 @@ RUN dnf config-manager addrepo --from-repofile=https://acli.atlassian.com/linux/
 
 # Create supervisor and sandbox users (required by OpenShell)
 RUN groupadd -r supervisor && useradd -r -g supervisor -s /usr/sbin/nologin supervisor && \
-    groupadd -r sandbox && useradd -r -g sandbox -d /sandbox -s /bin/zsh sandbox && \
+    groupadd --gid 1000 sandbox && useradd --uid 1000 --gid 1000 --create-home --home-dir /sandbox -s /bin/zsh sandbox && \
     usermod -aG libvirt,kvm sandbox && \
     echo "sandbox:100000:65536" >> /etc/subuid && \
     echo "sandbox:100000:65536" >> /etc/subgid && \
@@ -120,7 +120,7 @@ RUN mkdir -p /sandbox/.cache/gitstatus && \
     tar -xz -C /sandbox/.cache/gitstatus && \
     chown -R sandbox:sandbox /sandbox/.cache/gitstatus
 
-RUN dnf -y install podman && \
+RUN dnf -y install podman fuse-overlayfs slirp4netns passt crun && \
     chmod u+s /usr/bin/newuidmap /usr/bin/newgidmap
 
 # Install the OpenShift CLI (oc). Not packaged in Fedora repos, so pull the
@@ -137,7 +137,15 @@ RUN mkdir -p /sandbox/.config/containers && \
     echo 'driver = "overlay"' >> /sandbox/.config/containers/storage.conf && \
     echo 'graphroot = "/sandbox/.local/share/containers/storage"' >> /sandbox/.config/containers/storage.conf && \
     echo 'runroot = "/tmp/containers-user"' >> /sandbox/.config/containers/storage.conf && \
+    echo '[storage.options.overlay]' >> /sandbox/.config/containers/storage.conf && \
+    echo 'mount_program = "/usr/bin/fuse-overlayfs"' >> /sandbox/.config/containers/storage.conf && \
     chown -R sandbox:sandbox /sandbox/.config/containers
+
+# The launcher bind-mounts only the host user-session libvirt socket here.
+RUN mkdir -p /sandbox/.local/run/libvirt && \
+    touch /sandbox/.local/run/libvirt/session.sock && \
+    chown -R sandbox:sandbox /sandbox/.local/run && \
+    chmod 700 /sandbox/.local/run
 
 # Install bcvk built from source in the builder stage above.
 COPY --from=bcvk-builder --chmod=755 /bcvk/target/release/bcvk /usr/bin/bcvk
@@ -173,5 +181,12 @@ COPY --chown=sandbox:sandbox sandbox/bash_profile /sandbox/.bash_profile
 COPY --chown=sandbox:sandbox sandbox/bashrc /sandbox/.bashrc
 
 COPY --chmod=755 sandbox/entrypoint.sh /entrypoint.sh
+
+COPY --from=infisical/agent-vault:latest /usr/local/bin/agent-vault /usr/local/bin/agent-vault
+
+ENV HOME=/sandbox USER=sandbox
+WORKDIR /sandbox
+USER sandbox
+
 ENTRYPOINT ["/entrypoint.sh"]
 CMD ["sleep", "infinity"]
