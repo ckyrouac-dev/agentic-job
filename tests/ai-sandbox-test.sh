@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd)
+REPO_DIR=$(cd -- "$SCRIPT_DIR/.." && pwd)
+SANDBOX_SCRIPT="$REPO_DIR/bin/ai-sandbox.sh"
+TEST_ROOT=$(mktemp -d)
+trap 'rm -rf -- "$TEST_ROOT"' EXIT
+
+HOME_TEST="$TEST_ROOT/home"
+MOCK_BIN="$TEST_ROOT/mock-bin"
+PODMAN_LOG="$TEST_ROOT/podman.log"
+mkdir -p "$HOME_TEST/projects/repo" "$HOME_TEST/.herdr/worktrees" \
+   "$HOME_TEST/.config/opencode" "$HOME_TEST/.local/run" "$MOCK_BIN" \
+   "$TEST_ROOT/runtime/libvirt"
+
+cat > "$MOCK_BIN/podman" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ -n ${AGENT_VAULT_TOKEN:-} ]]; then
+   echo 'unexpected Agent Vault token in Podman environment' >&2
+   exit 90
+fi
+printf '%s\n' "$*" >> "$PODMAN_LOG"
+MOCK
+chmod +x "$MOCK_BIN/podman"
+
+git -C "$HOME_TEST/projects/repo" init -q
+git -C "$HOME_TEST/projects/repo" config user.name Test
+git -C "$HOME_TEST/projects/repo" config user.email test@example.invalid
+printf 'seed\n' > "$HOME_TEST/projects/repo/seed"
+git -C "$HOME_TEST/projects/repo" add seed
+git -C "$HOME_TEST/projects/repo" commit -qm seed
+LINKED_WORKTREE="$HOME_TEST/.herdr/worktrees/repo/feature"
+mkdir -p "$(dirname -- "$LINKED_WORKTREE")"
+git -C "$HOME_TEST/projects/repo" worktree add -qb feature "$LINKED_WORKTREE"
+COMMON_GITDIR=$(realpath -e -- "$(git -C "$LINKED_WORKTREE" rev-parse --git-common-dir)")
+
+python3 - "$TEST_ROOT/runtime/libvirt/virtqemud-sock" <<'PY'
+import socket
+import sys
+
+sock = socket.socket(socket.AF_UNIX)
+sock.bind(sys.argv[1])
+sock.close()
+PY
+
+env -u AGENT_VAULT_TOKEN -u AI_SANDBOX_WORKTREE_ROOT \
+   HOME="$HOME_TEST" XDG_RUNTIME_DIR="$TEST_ROOT/runtime" \
+   PATH="$MOCK_BIN:$PATH" PODMAN_LOG="$PODMAN_LOG" \
+   "$SANDBOX_SCRIPT" feature "$LINKED_WORKTREE"
+
+grep -Fq -- "src=$LINKED_WORKTREE,dst=$LINKED_WORKTREE,rw=true" "$PODMAN_LOG"
+grep -Fq -- "src=$COMMON_GITDIR,dst=$COMMON_GITDIR,rw=true" "$PODMAN_LOG"
+if grep -Fq -- "src=$HOME_TEST/projects,dst=$HOME_TEST/projects" "$PODMAN_LOG"; then
+   echo 'unexpected broad projects-root mount' >&2
+   exit 1
+fi
+if grep -Fq -- "src=$HOME_TEST/projects/repo,dst=$HOME_TEST/projects/repo" "$PODMAN_LOG"; then
+   echo 'unexpected repository-parent mount' >&2
+   exit 1
+fi
+if grep -Fq -- 'agent-vault vault run' "$PODMAN_LOG"; then
+   echo 'prepare-only launcher unexpectedly started the agent' >&2
+   exit 1
+fi
+if grep -Fq -- 'AGENT_VAULT_TOKEN' "$PODMAN_LOG"; then
+   echo 'prepare-only launcher unexpectedly passed the token to Podman' >&2
+   exit 1
+fi
+
+CUSTOM_ROOT="$TEST_ROOT/custom-worktrees"
+CUSTOM_REPO="$CUSTOM_ROOT/project"
+mkdir -p "$CUSTOM_REPO"
+git -C "$CUSTOM_REPO" init -q
+git -C "$CUSTOM_REPO" config user.name Test
+git -C "$CUSTOM_REPO" config user.email test@example.invalid
+printf 'seed\n' > "$CUSTOM_REPO/seed"
+git -C "$CUSTOM_REPO" add seed
+git -C "$CUSTOM_REPO" commit -qm seed
+env -u AGENT_VAULT_TOKEN AI_SANDBOX_WORKTREE_ROOT="$CUSTOM_ROOT" \
+   HOME="$HOME_TEST" XDG_RUNTIME_DIR="$TEST_ROOT/runtime" \
+   PATH="$MOCK_BIN:$PATH" PODMAN_LOG="$PODMAN_LOG" \
+   "$SANDBOX_SCRIPT" custom "$CUSTOM_REPO"
+grep -Fq -- "src=$CUSTOM_REPO,dst=$CUSTOM_REPO,rw=true" "$PODMAN_LOG"
+
+OUTSIDE_REPO="$TEST_ROOT/outside"
+mkdir -p "$OUTSIDE_REPO"
+git -C "$OUTSIDE_REPO" init -q
+git -C "$OUTSIDE_REPO" config user.name Test
+git -C "$OUTSIDE_REPO" config user.email test@example.invalid
+printf 'seed\n' > "$OUTSIDE_REPO/seed"
+git -C "$OUTSIDE_REPO" add seed
+git -C "$OUTSIDE_REPO" commit -qm seed
+OUTSIDE_WORKTREE="$TEST_ROOT/outside-worktree"
+git -C "$OUTSIDE_REPO" worktree add -qb outside "$OUTSIDE_WORKTREE"
+before=$(wc -l < "$PODMAN_LOG")
+set +e
+output=$(env -u AGENT_VAULT_TOKEN -u AI_SANDBOX_WORKTREE_ROOT \
+   HOME="$HOME_TEST" XDG_RUNTIME_DIR="$TEST_ROOT/runtime" \
+   PATH="$MOCK_BIN:$PATH" PODMAN_LOG="$PODMAN_LOG" \
+   "$SANDBOX_SCRIPT" rejected "$OUTSIDE_WORKTREE" 2>&1)
+status=$?
+set -e
+if [[ $status -eq 0 || $output != *'outside the configured projects and Herdr worktree roots'* ]]; then
+   echo 'outside worktree was not rejected as expected' >&2
+   printf '%s\n' "$output" >&2
+   exit 1
+fi
+after=$(wc -l < "$PODMAN_LOG")
+if [[ $before != "$after" ]]; then
+   echo 'Podman was invoked for an unauthorized worktree' >&2
+   exit 1
+fi
+
+echo 'ai-sandbox tests passed'

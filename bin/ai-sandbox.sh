@@ -1,7 +1,6 @@
 #!/bin/bash
 
-# Never trace commands: the Agent Vault token is inherited from the host
-# environment and must not be printed by Bash xtrace.
+# Never trace commands: callers may have inherited secrets in the environment.
 set +x
 set -euo pipefail
 
@@ -9,12 +8,10 @@ usage() {
    cat >&2 <<'EOF'
 Usage: ai-sandbox.sh SANDBOX_NAME [WORKTREE_PATH ...]
 
-Set AGENT_VAULT_TOKEN in the host environment; it is passed only to the final
-container exec without putting the token value in the command line. The active
-agent-vault process and its child processes can read the token. Each optional
-worktree is mounted read-write at the same absolute path, so session libvirt can
-access VM disk images there. Session libvirt runs QEMU with the invoking host
-user's privileges.
+Create and configure a detached Podman container. It does not start an agent
+or require a terminal or AGENT_VAULT_TOKEN. Worktrees are mounted read-write at
+their absolute paths; linked worktrees also mount only their exact common Git
+directory. Session libvirt runs QEMU with the invoking host user's privileges.
 EOF
 }
 
@@ -31,30 +28,84 @@ if [[ ! $SANDBOX_NAME =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]]; then
    exit 2
 fi
 
-if [[ -z ${AGENT_VAULT_TOKEN:-} ]]; then
-   echo "AGENT_VAULT_TOKEN must be set in the host environment." >&2
-   exit 2
+WORKTREE_ROOT_INPUT=${AI_SANDBOX_WORKTREE_ROOT:-"$HOME/projects"}
+WORKTREE_ROOTS=()
+COMMON_GITDIR_ROOTS=()
+if (($# > 0)); then
+   if [[ -n ${AI_SANDBOX_WORKTREE_ROOT:-} ]]; then
+      if ! WORKTREE_ROOT=$(realpath -e -- "$WORKTREE_ROOT_INPUT") || [[ ! -d $WORKTREE_ROOT ]]; then
+         echo "Worktree root does not exist or is not a directory: $WORKTREE_ROOT_INPUT" >&2
+         exit 2
+      fi
+      if [[ $WORKTREE_ROOT == / ]]; then
+         echo "Worktree root must not be /: $WORKTREE_ROOT_INPUT" >&2
+         exit 2
+      fi
+      WORKTREE_ROOTS+=("$WORKTREE_ROOT")
+      COMMON_GITDIR_ROOTS+=("$WORKTREE_ROOT")
+   elif [[ -d $WORKTREE_ROOT_INPUT ]]; then
+      if ! WORKTREE_ROOT=$(realpath -e -- "$WORKTREE_ROOT_INPUT") || [[ ! -d $WORKTREE_ROOT ]]; then
+         echo "Cannot resolve worktree root: $WORKTREE_ROOT_INPUT" >&2
+         exit 2
+      fi
+      if [[ $WORKTREE_ROOT == / ]]; then
+         echo "Worktree root must not be /: $WORKTREE_ROOT_INPUT" >&2
+         exit 2
+      fi
+      WORKTREE_ROOTS+=("$WORKTREE_ROOT")
+      COMMON_GITDIR_ROOTS+=("$WORKTREE_ROOT")
+   fi
+
+   HERDR_WORKTREE_ROOT_INPUT="$HOME/.herdr/worktrees"
+   if [[ -d $HERDR_WORKTREE_ROOT_INPUT ]]; then
+      if ! HERDR_WORKTREE_ROOT=$(realpath -e -- "$HERDR_WORKTREE_ROOT_INPUT") || [[ ! -d $HERDR_WORKTREE_ROOT ]]; then
+         echo "Cannot resolve Herdr worktree root: $HERDR_WORKTREE_ROOT_INPUT" >&2
+         exit 2
+      fi
+      if [[ $HERDR_WORKTREE_ROOT == / ]]; then
+         echo "Herdr worktree root must not be /: $HERDR_WORKTREE_ROOT_INPUT" >&2
+         exit 2
+      fi
+      WORKTREE_ROOTS+=("$HERDR_WORKTREE_ROOT")
+   fi
+
+   if [[ -d $HOME/projects ]]; then
+      if ! PROJECTS_ROOT=$(realpath -e -- "$HOME/projects") || [[ ! -d $PROJECTS_ROOT ]]; then
+         echo "Cannot resolve projects directory: $HOME/projects" >&2
+         exit 2
+      fi
+      if [[ $PROJECTS_ROOT == / ]]; then
+         echo "Projects root must not be /: $HOME/projects" >&2
+         exit 2
+      fi
+      COMMON_GITDIR_ROOTS+=("$PROJECTS_ROOT")
+   fi
+
+   if ((${#WORKTREE_ROOTS[@]} == 0)); then
+      echo "No allowed worktree roots exist (expected $WORKTREE_ROOT_INPUT or $HERDR_WORKTREE_ROOT_INPUT)." >&2
+      exit 2
+   fi
 fi
 
-WORKTREE_ROOT_INPUT=${AI_SANDBOX_WORKTREE_ROOT:-"$HOME/projects"}
-WORKTREE_ROOT=
-if (($# > 0)); then
-   if ! WORKTREE_ROOT=$(realpath -e -- "$WORKTREE_ROOT_INPUT") || [[ ! -d $WORKTREE_ROOT ]]; then
-      echo "Worktree root does not exist or is not a directory: $WORKTREE_ROOT_INPUT" >&2
-      exit 2
-   fi
-   if [[ $WORKTREE_ROOT == / ]]; then
-      echo "Worktree root must not be /: $WORKTREE_ROOT_INPUT" >&2
-      exit 2
-   fi
-fi
+path_is_within_roots() {
+   local path=$1 root
+   shift
+   for root in "$@"; do
+      if [[ $root == / ]]; then
+         [[ $path == /* ]] && return 0
+      elif [[ $path == "$root" || $path == "$root/"* ]]; then
+         return 0
+      fi
+   done
+   return 1
+}
 
 path_is_within_worktree_root() {
-   if [[ $WORKTREE_ROOT == / ]]; then
-      [[ $1 == /* ]]
-   else
-      [[ $1 == "$WORKTREE_ROOT" || $1 == "$WORKTREE_ROOT/"* ]]
-   fi
+   path_is_within_roots "$1" "${WORKTREE_ROOTS[@]}"
+}
+
+path_is_within_gitdir_root() {
+   path_is_within_roots "$1" "${COMMON_GITDIR_ROOTS[@]}"
 }
 
 if [[ ! -c /dev/fuse || ! -r /dev/fuse || ! -w /dev/fuse ]]; then
@@ -125,7 +176,7 @@ for supplied_path in "$@"; do
       exit 2
    fi
    if ! path_is_within_worktree_root "$worktree"; then
-      echo "Worktree path is outside the allowed root ($WORKTREE_ROOT): $worktree" >&2
+      echo "Worktree path is outside the configured projects and Herdr worktree roots: $worktree" >&2
       exit 2
    fi
    if [[ $worktree == *,* ]]; then
@@ -155,8 +206,8 @@ for supplied_path in "$@"; do
       echo "Cannot resolve the common Git directory for: $worktree" >&2
       exit 2
    fi
-   if ! path_is_within_worktree_root "$common_gitdir"; then
-      echo "The common Git directory is outside the allowed root ($WORKTREE_ROOT): $common_gitdir" >&2
+   if ! path_is_within_gitdir_root "$common_gitdir"; then
+      echo "The common Git directory is outside the allowed projects/worktree roots: $common_gitdir" >&2
       exit 2
    fi
 
@@ -217,11 +268,6 @@ for common_gitdir in "${COMMON_GITDIRS[@]}"; do
    fi
 done
 
-if [[ ! -t 0 || ! -t 1 ]]; then
-   echo "Cannot start sandbox: an interactive terminal is required for the final agent session." >&2
-   exit 1
-fi
-
 env -u AGENT_VAULT_TOKEN podman "${PODMAN_ARGS[@]}" \
    quay.io/ckyrouac/ai-sandbox:latest \
    sleep infinity
@@ -232,5 +278,3 @@ env -u AGENT_VAULT_TOKEN podman cp "$HOME/.config/opencode" \
  "$FULL_SANDBOX_NAME:/sandbox/.config"
 env -u AGENT_VAULT_TOKEN podman exec --user 0 "$FULL_SANDBOX_NAME" \
    chown -R 1000:1000 /sandbox/.config/opencode
-podman exec --env AGENT_VAULT_TOKEN -it "$FULL_SANDBOX_NAME" \
-   agent-vault vault run -- opencode --auto
