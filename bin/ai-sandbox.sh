@@ -171,6 +171,10 @@ path_is_mounted() {
 }
 
 for supplied_path in "$@"; do
+   if [[ $supplied_path == *'"'* ]]; then
+      echo "Worktree paths containing double quotes cannot be passed safely through Podman's mount syntax: $supplied_path" >&2
+      exit 2
+   fi
    if ! worktree=$(realpath -e -- "$supplied_path") || [[ ! -d $worktree ]]; then
       echo "Invalid worktree path: $supplied_path" >&2
       exit 2
@@ -181,6 +185,10 @@ for supplied_path in "$@"; do
    fi
    if [[ $worktree == *,* ]]; then
       echo "Worktree paths containing commas cannot be passed to Podman's bind-mount syntax: $worktree" >&2
+      exit 2
+   fi
+   if [[ $worktree == *'"'* ]]; then
+      echo "Worktree paths containing double quotes cannot be passed safely through Podman's mount syntax: $worktree" >&2
       exit 2
    fi
    if path_is_mounted "$worktree"; then
@@ -204,6 +212,10 @@ for supplied_path in "$@"; do
    fi
    if ! common_gitdir=$(realpath -e -- "$common_gitdir") || [[ ! -d $common_gitdir ]]; then
       echo "Cannot resolve the common Git directory for: $worktree" >&2
+      exit 2
+   fi
+   if [[ $common_gitdir == *'"'* ]]; then
+      echo "The common Git directory contains a double quote and cannot be mounted safely: $common_gitdir" >&2
       exit 2
    fi
    if ! path_is_within_gitdir_root "$common_gitdir"; then

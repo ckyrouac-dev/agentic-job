@@ -90,6 +90,54 @@ env -u AGENT_VAULT_TOKEN AI_SANDBOX_WORKTREE_ROOT="$CUSTOM_ROOT" \
    "$SANDBOX_SCRIPT" custom "$CUSTOM_REPO"
 grep -Fq -- "src=$CUSTOM_REPO,dst=$CUSTOM_REPO,rw=true" "$PODMAN_LOG"
 
+assert_rejected_without_podman() {
+   local expected=$1
+   shift
+   local before output status after
+   before=$(wc -l < "$PODMAN_LOG")
+   set +e
+   output=$(env -u AGENT_VAULT_TOKEN -u AI_SANDBOX_WORKTREE_ROOT HOME="$HOME_TEST" \
+      XDG_RUNTIME_DIR="$TEST_ROOT/runtime" PATH="$MOCK_BIN:$PATH" \
+      PODMAN_LOG="$PODMAN_LOG" "$SANDBOX_SCRIPT" "$@" 2>&1)
+   status=$?
+   set -e
+   if [[ $status -eq 0 || $output != *"$expected"* ]]; then
+      echo "unsafe input was not rejected as expected: $expected" >&2
+      printf '%s\n' "$output" >&2
+      exit 1
+   fi
+   after=$(wc -l < "$PODMAN_LOG")
+   if [[ $before != "$after" ]]; then
+      echo 'Podman was invoked for rejected input' >&2
+      exit 1
+   fi
+}
+
+QUOTED_REPO="$HOME_TEST/projects/repo\"quoted"
+mkdir -p "$QUOTED_REPO"
+git -C "$QUOTED_REPO" init -q
+git -C "$QUOTED_REPO" config user.name Test
+git -C "$QUOTED_REPO" config user.email test@example.invalid
+printf 'seed\n' > "$QUOTED_REPO/seed"
+git -C "$QUOTED_REPO" add seed
+git -C "$QUOTED_REPO" commit -qm seed
+assert_rejected_without_podman 'Invalid sandbox name' 'quote"name'
+assert_rejected_without_podman 'double quotes' quoted "$QUOTED_REPO"
+
+# A linked worktree can have a quote-free worktree path while its shared Git
+# directory contains a quote. Reject that resolved mount source as well.
+QUOTED_COMMON_REPO="$HOME_TEST/projects/repo\"common"
+mkdir -p "$QUOTED_COMMON_REPO"
+git -C "$QUOTED_COMMON_REPO" init -q
+git -C "$QUOTED_COMMON_REPO" config user.name Test
+git -C "$QUOTED_COMMON_REPO" config user.email test@example.invalid
+printf 'seed\n' > "$QUOTED_COMMON_REPO/seed"
+git -C "$QUOTED_COMMON_REPO" add seed
+git -C "$QUOTED_COMMON_REPO" commit -qm seed
+QUOTED_COMMON_WORKTREE="$HOME_TEST/.herdr/worktrees/repo/quoted-common"
+git -C "$QUOTED_COMMON_REPO" worktree add -qb quoted-common "$QUOTED_COMMON_WORKTREE"
+assert_rejected_without_podman 'common Git directory contains a double quote' quoted "$QUOTED_COMMON_WORKTREE"
+
 OUTSIDE_REPO="$TEST_ROOT/outside"
 mkdir -p "$OUTSIDE_REPO"
 git -C "$OUTSIDE_REPO" init -q
