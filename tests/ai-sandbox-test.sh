@@ -46,10 +46,11 @@ sock.bind(sys.argv[1])
 sock.close()
 PY
 
-env -u AGENT_VAULT_TOKEN -u AI_SANDBOX_WORKTREE_ROOT \
+TOKEN_SENTINEL='test-agent-vault-token-must-not-leak-9f47c2'
+output=$(env -u AI_SANDBOX_WORKTREE_ROOT AGENT_VAULT_TOKEN="$TOKEN_SENTINEL" \
    HOME="$HOME_TEST" XDG_RUNTIME_DIR="$TEST_ROOT/runtime" \
    PATH="$MOCK_BIN:$PATH" PODMAN_LOG="$PODMAN_LOG" \
-   "$SANDBOX_SCRIPT" feature "$LINKED_WORKTREE"
+   "$SANDBOX_SCRIPT" feature "$LINKED_WORKTREE" 2>&1)
 
 grep -Fq -- "src=$LINKED_WORKTREE,dst=$LINKED_WORKTREE,rw=true" "$PODMAN_LOG"
 grep -Fq -- "src=$COMMON_GITDIR,dst=$COMMON_GITDIR,rw=true" "$PODMAN_LOG"
@@ -67,6 +68,10 @@ if grep -Fq -- 'agent-vault vault run' "$PODMAN_LOG"; then
 fi
 if grep -Fq -- 'AGENT_VAULT_TOKEN' "$PODMAN_LOG"; then
    echo 'prepare-only launcher unexpectedly passed the token to Podman' >&2
+   exit 1
+fi
+if [[ $output == *"$TOKEN_SENTINEL"* ]] || grep -Fq -- "$TOKEN_SENTINEL" "$PODMAN_LOG"; then
+   echo 'prepare-only launcher exposed the inherited token value' >&2
    exit 1
 fi
 
