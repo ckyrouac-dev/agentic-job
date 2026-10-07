@@ -97,7 +97,7 @@ assert_rejected_without_podman() {
    before=$(wc -l < "$PODMAN_LOG")
    set +e
    output=$(env -u AGENT_VAULT_TOKEN -u AI_SANDBOX_WORKTREE_ROOT HOME="$HOME_TEST" \
-      XDG_RUNTIME_DIR="$TEST_ROOT/runtime" PATH="$MOCK_BIN:$PATH" \
+      XDG_RUNTIME_DIR="${REJECT_RUNTIME_DIR:-$TEST_ROOT/runtime}" PATH="$MOCK_BIN:$PATH" \
       PODMAN_LOG="$PODMAN_LOG" "$SANDBOX_SCRIPT" "$@" 2>&1)
    status=$?
    set -e
@@ -112,6 +112,19 @@ assert_rejected_without_podman() {
       exit 1
    fi
 }
+
+QUOTED_RUNTIME="$TEST_ROOT/runtime\"quoted"
+mkdir -p "$QUOTED_RUNTIME/libvirt"
+python3 - "$QUOTED_RUNTIME/libvirt/virtqemud-sock" <<'PY'
+import socket
+import sys
+
+sock = socket.socket(socket.AF_UNIX)
+sock.bind(sys.argv[1])
+sock.close()
+PY
+REJECT_RUNTIME_DIR="$QUOTED_RUNTIME" \
+   assert_rejected_without_podman 'double quote' socket-quote
 
 QUOTED_REPO="$HOME_TEST/projects/repo\"quoted"
 mkdir -p "$QUOTED_REPO"

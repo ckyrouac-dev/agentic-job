@@ -154,6 +154,10 @@ if [[ $LIBVIRT_SOCKET == *,* ]]; then
    echo "The host libvirt socket path contains a comma and cannot be mounted safely by Podman: $LIBVIRT_SOCKET" >&2
    exit 1
 fi
+if [[ $LIBVIRT_SOCKET == *'"'* ]]; then
+   echo "The host libvirt socket path contains a double quote and cannot be mounted safely by Podman: $LIBVIRT_SOCKET" >&2
+   exit 1
+fi
 
 FULL_SANDBOX_NAME="ai-sandbox-$SANDBOX_NAME"
 LIBVIRT_CONTAINER_SOCKET=/sandbox/.local/run/libvirt/session.sock
