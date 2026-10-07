@@ -6,7 +6,9 @@ set -euo pipefail
 
 usage() {
    cat >&2 <<'EOF'
-Usage: ai-sandbox.sh SANDBOX_NAME [WORKTREE_PATH ...]
+Usage: ai-sandbox.sh SANDBOX_NAME [--herdr-primary-workspace-id ID]
+       [--herdr-primary-worktree-path PATH] [--herdr-worktree ID PATH ...]
+       [WORKTREE_PATH ...]
 
 Create and configure a detached Podman container. It does not start an agent
 or require a terminal or AGENT_VAULT_TOKEN. Worktrees are mounted read-write at
@@ -28,10 +30,75 @@ if [[ ! $SANDBOX_NAME =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]]; then
    exit 2
 fi
 
+SUPPLIED_WORKTREE_PATHS=()
+HERDR_WORKSPACE_IDS=()
+HERDR_WORKTREE_PATHS=()
+PRIMARY_WORKSPACE_ID=
+PRIMARY_WORKTREE_PATH=
+HERDR_METADATA_SEEN=false
+while (($# > 0)); do
+   case "$1" in
+      --herdr-primary-workspace-id)
+         (($# >= 2)) || { echo 'Missing value for --herdr-primary-workspace-id' >&2; exit 2; }
+         [[ -z $PRIMARY_WORKSPACE_ID ]] || { echo 'Duplicate --herdr-primary-workspace-id' >&2; exit 2; }
+         PRIMARY_WORKSPACE_ID=$2
+         HERDR_METADATA_SEEN=true
+         shift 2
+         ;;
+      --herdr-primary-worktree-path)
+         (($# >= 2)) || { echo 'Missing value for --herdr-primary-worktree-path' >&2; exit 2; }
+         [[ -z $PRIMARY_WORKTREE_PATH ]] || { echo 'Duplicate --herdr-primary-worktree-path' >&2; exit 2; }
+         PRIMARY_WORKTREE_PATH=$2
+         HERDR_METADATA_SEEN=true
+         shift 2
+         ;;
+      --herdr-worktree)
+         (($# >= 3)) || { echo 'Usage: --herdr-worktree WORKSPACE_ID PATH' >&2; exit 2; }
+         HERDR_WORKSPACE_IDS+=("$2")
+         HERDR_WORKTREE_PATHS+=("$3")
+         HERDR_METADATA_SEEN=true
+         shift 3
+         ;;
+      *)
+         SUPPLIED_WORKTREE_PATHS+=("$1")
+         shift
+         ;;
+   esac
+done
+
+if [[ $HERDR_METADATA_SEEN == true ]]; then
+   if [[ -z $PRIMARY_WORKSPACE_ID || -z $PRIMARY_WORKTREE_PATH || ${#HERDR_WORKSPACE_IDS[@]} -eq 0 ]]; then
+      echo 'Incomplete Herdr ownership metadata; primary ID, primary path, and associated worktrees are required.' >&2
+      exit 2
+   fi
+   primary_associations=0
+   for i in "${!HERDR_WORKSPACE_IDS[@]}"; do
+      workspace_id=${HERDR_WORKSPACE_IDS[$i]}
+      worktree_path=${HERDR_WORKTREE_PATHS[$i]}
+      if [[ -z $workspace_id || -z $worktree_path || $workspace_id == *[[:cntrl:]]* || $worktree_path == *[[:cntrl:]]* ]]; then
+         echo 'Herdr ownership metadata contains an empty value or control character.' >&2
+         exit 2
+      fi
+      if [[ $workspace_id == "$PRIMARY_WORKSPACE_ID" && $worktree_path == "$PRIMARY_WORKTREE_PATH" ]]; then
+         ((primary_associations += 1))
+      fi
+      for ((j = 0; j < i; j++)); do
+         if [[ ${HERDR_WORKSPACE_IDS[$j]} == "$workspace_id" ]]; then
+            echo "Duplicate Herdr workspace ID in ownership metadata: $workspace_id" >&2
+            exit 2
+         fi
+      done
+   done
+   if ((primary_associations != 1)); then
+      echo 'Herdr ownership metadata must include the exact primary workspace and path once.' >&2
+      exit 2
+   fi
+fi
+
 WORKTREE_ROOT_INPUT=${AI_SANDBOX_WORKTREE_ROOT:-"$HOME/projects"}
 WORKTREE_ROOTS=()
 COMMON_GITDIR_ROOTS=()
-if (($# > 0)); then
+if ((${#SUPPLIED_WORKTREE_PATHS[@]} > 0)); then
    if [[ -n ${AI_SANDBOX_WORKTREE_ROOT:-} ]]; then
       if ! WORKTREE_ROOT=$(realpath -e -- "$WORKTREE_ROOT_INPUT") || [[ ! -d $WORKTREE_ROOT ]]; then
          echo "Worktree root does not exist or is not a directory: $WORKTREE_ROOT_INPUT" >&2
@@ -174,7 +241,7 @@ path_is_mounted() {
    return 1
 }
 
-for supplied_path in "$@"; do
+for supplied_path in "${SUPPLIED_WORKTREE_PATHS[@]}"; do
    if [[ $supplied_path == *'"'* ]]; then
       echo "Worktree paths containing double quotes cannot be passed safely through Podman's mount syntax: $supplied_path" >&2
       exit 2
@@ -246,6 +313,21 @@ for supplied_path in "$@"; do
    esac
 done
 
+if [[ $HERDR_METADATA_SEEN == true ]]; then
+   for i in "${!HERDR_WORKTREE_PATHS[@]}"; do
+      metadata_path=${HERDR_WORKTREE_PATHS[$i]}
+      exact_worktree_mount=false
+      for worktree in "${WORKTREE_PATHS[@]}"; do
+         [[ $metadata_path == "$worktree" ]] && exact_worktree_mount=true
+      done
+      if [[ $metadata_path != /* ]] || ! canonical_metadata_path=$(realpath -e -- "$metadata_path") || \
+         [[ $canonical_metadata_path != "$metadata_path" || $exact_worktree_mount != true ]]; then
+         echo "Herdr ownership path is not an exact mounted worktree path: $metadata_path" >&2
+         exit 2
+      fi
+   done
+fi
+
 AGENT_VAULT_ADDR=http://host.containers.internal:14321
 PODMAN_ARGS=(
    run -d
@@ -264,7 +346,23 @@ PODMAN_ARGS=(
    # This read-only socket still grants the full qemu:///session API
    # privileges; the user explicitly chose this session-libvirt mode.
    --mount "type=bind,src=$LIBVIRT_SOCKET,dst=$LIBVIRT_CONTAINER_SOCKET,ro=true"
- )
+  )
+
+if [[ $HERDR_METADATA_SEEN == true ]]; then
+   PODMAN_ARGS+=(
+      --label 'io.herdr-sessionizer.owner=herdr-sessionizer'
+      --label "io.herdr-sessionizer.branch=$SANDBOX_NAME"
+      --label "io.herdr-sessionizer.primary-workspace-id=$PRIMARY_WORKSPACE_ID"
+      --label "io.herdr-sessionizer.primary-worktree-path=$PRIMARY_WORKTREE_PATH"
+      --label "io.herdr-sessionizer.worktree-count=${#HERDR_WORKSPACE_IDS[@]}"
+   )
+   for i in "${!HERDR_WORKSPACE_IDS[@]}"; do
+      PODMAN_ARGS+=(
+         --label "io.herdr-sessionizer.worktree.$i.workspace-id=${HERDR_WORKSPACE_IDS[$i]}"
+         --label "io.herdr-sessionizer.worktree.$i.path=${HERDR_WORKTREE_PATHS[$i]}"
+      )
+   done
+fi
 
 for worktree in "${WORKTREE_PATHS[@]}"; do
    PODMAN_ARGS+=(--mount "type=bind,src=$worktree,dst=$worktree,rw=true")

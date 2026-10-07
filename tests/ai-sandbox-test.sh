@@ -37,9 +37,11 @@ git -C "$HOME_TEST/projects/repo" config user.email test@example.invalid
 printf 'seed\n' > "$HOME_TEST/projects/repo/seed"
 git -C "$HOME_TEST/projects/repo" add seed
 git -C "$HOME_TEST/projects/repo" commit -qm seed
-LINKED_WORKTREE="$HOME_TEST/.herdr/worktrees/repo/feature"
+LINKED_WORKTREE="$HOME_TEST/.herdr/worktrees/repo/feature with space"
 mkdir -p "$(dirname -- "$LINKED_WORKTREE")"
 git -C "$HOME_TEST/projects/repo" worktree add -qb feature "$LINKED_WORKTREE"
+SIBLING_WORKTREE="$HOME_TEST/.herdr/worktrees/repo/feature-sibling"
+git -C "$HOME_TEST/projects/repo" worktree add -qb feature-sibling "$SIBLING_WORKTREE"
 COMMON_GITDIR=$(realpath -e -- "$(git -C "$LINKED_WORKTREE" rev-parse --git-common-dir)")
 
 python3 - "$TEST_ROOT/runtime/libvirt/virtqemud-sock" <<'PY'
@@ -55,10 +57,24 @@ TOKEN_SENTINEL='test-agent-vault-token-must-not-leak-9f47c2'
 output=$(env -u AI_SANDBOX_WORKTREE_ROOT AGENT_VAULT_TOKEN="$TOKEN_SENTINEL" \
    HOME="$HOME_TEST" XDG_RUNTIME_DIR="$TEST_ROOT/runtime" \
    PATH="$MOCK_BIN:$PATH" PODMAN_LOG="$PODMAN_LOG" \
-   "$SANDBOX_SCRIPT" feature "$LINKED_WORKTREE" 2>&1)
+   "$SANDBOX_SCRIPT" feature \
+   --herdr-primary-workspace-id ws-primary \
+   --herdr-primary-worktree-path "$LINKED_WORKTREE" \
+   --herdr-worktree ws-primary "$LINKED_WORKTREE" \
+   --herdr-worktree ws-sibling "$SIBLING_WORKTREE" \
+   "$LINKED_WORKTREE" "$SIBLING_WORKTREE" 2>&1)
 
 grep -Fq -- "src=$LINKED_WORKTREE,dst=$LINKED_WORKTREE,rw=true" "$PODMAN_LOG"
+grep -Fq -- "src=$SIBLING_WORKTREE,dst=$SIBLING_WORKTREE,rw=true" "$PODMAN_LOG"
 grep -Fq -- "src=$COMMON_GITDIR,dst=$COMMON_GITDIR,rw=true" "$PODMAN_LOG"
+grep -Fq -- 'io.herdr-sessionizer.owner=herdr-sessionizer' "$PODMAN_LOG"
+grep -Fq -- 'io.herdr-sessionizer.branch=feature' "$PODMAN_LOG"
+grep -Fq -- 'io.herdr-sessionizer.primary-workspace-id=ws-primary' "$PODMAN_LOG"
+grep -Fq -- "io.herdr-sessionizer.primary-worktree-path=$LINKED_WORKTREE" "$PODMAN_LOG"
+grep -Fq -- 'io.herdr-sessionizer.worktree-count=2' "$PODMAN_LOG"
+grep -Fq -- "io.herdr-sessionizer.worktree.0.path=$LINKED_WORKTREE" "$PODMAN_LOG"
+grep -Fq -- 'io.herdr-sessionizer.worktree.1.workspace-id=ws-sibling' "$PODMAN_LOG"
+grep -Fq -- "io.herdr-sessionizer.worktree.1.path=$SIBLING_WORKTREE" "$PODMAN_LOG"
 if grep -Fq -- "src=$HOME_TEST/projects,dst=$HOME_TEST/projects" "$PODMAN_LOG"; then
    echo 'unexpected broad projects-root mount' >&2
    exit 1
@@ -166,6 +182,12 @@ git -C "$OUTSIDE_REPO" add seed
 git -C "$OUTSIDE_REPO" commit -qm seed
 OUTSIDE_WORKTREE="$TEST_ROOT/outside-worktree"
 git -C "$OUTSIDE_REPO" worktree add -qb outside "$OUTSIDE_WORKTREE"
+# An ownership label cannot point at an unmounted or different checkout.
+assert_rejected_without_podman 'exact mounted worktree path' metadata-path \
+   --herdr-primary-workspace-id ws-primary \
+   --herdr-primary-worktree-path "$OUTSIDE_WORKTREE" \
+   --herdr-worktree ws-primary "$OUTSIDE_WORKTREE" \
+   "$LINKED_WORKTREE"
 before=$(wc -l < "$PODMAN_LOG")
 set +e
 output=$(env -u AGENT_VAULT_TOKEN -u AI_SANDBOX_WORKTREE_ROOT \
