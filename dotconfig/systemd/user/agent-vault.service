@@ -1,0 +1,13 @@
+[Unit]
+Description=Agent Vault server
+After=network.target
+
+[Service]
+Type=simple
+LoadCredential=master-password:%h/.config/agent-vault/master-password
+ExecStart=/bin/sh -c 'exec /usr/local/bin/agent-vault server --host 0.0.0.0 --password-stdin < "$${CREDENTIALS_DIRECTORY}/master-password"'
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target
