@@ -7,7 +7,7 @@ set -euo pipefail
 usage() {
    cat >&2 <<'EOF'
 Usage: ai-sandbox.sh SANDBOX_NAME [--herdr-primary-workspace-id ID]
-       [--herdr-primary-worktree-path PATH] [--herdr-worktree ID PATH ...]
+       [--herdr-primary-worktree-path PATH] [--herdr-worktree ID PATH SOURCE_REPO_ROOT ...]
        [WORKTREE_PATH ...]
 
 Create and configure a detached Podman container. It does not start an agent
@@ -33,6 +33,8 @@ fi
 SUPPLIED_WORKTREE_PATHS=()
 HERDR_WORKSPACE_IDS=()
 HERDR_WORKTREE_PATHS=()
+HERDR_SOURCE_REPO_ROOTS=()
+HERDR_MOUNT_PATHS=()
 PRIMARY_WORKSPACE_ID=
 PRIMARY_WORKTREE_PATH=
 HERDR_METADATA_SEEN=false
@@ -53,11 +55,12 @@ while (($# > 0)); do
          shift 2
          ;;
       --herdr-worktree)
-         (($# >= 3)) || { echo 'Usage: --herdr-worktree WORKSPACE_ID PATH' >&2; exit 2; }
+         (($# >= 4)) || { echo 'Usage: --herdr-worktree WORKSPACE_ID PATH SOURCE_REPO_ROOT' >&2; exit 2; }
          HERDR_WORKSPACE_IDS+=("$2")
          HERDR_WORKTREE_PATHS+=("$3")
+         HERDR_SOURCE_REPO_ROOTS+=("$4")
          HERDR_METADATA_SEEN=true
-         shift 3
+         shift 4
          ;;
       *)
          SUPPLIED_WORKTREE_PATHS+=("$1")
@@ -75,8 +78,14 @@ if [[ $HERDR_METADATA_SEEN == true ]]; then
    for i in "${!HERDR_WORKSPACE_IDS[@]}"; do
       workspace_id=${HERDR_WORKSPACE_IDS[$i]}
       worktree_path=${HERDR_WORKTREE_PATHS[$i]}
-      if [[ -z $workspace_id || -z $worktree_path || $workspace_id == *[[:cntrl:]]* || $worktree_path == *[[:cntrl:]]* ]]; then
+      source_repo_root=${HERDR_SOURCE_REPO_ROOTS[$i]}
+      if [[ -z $workspace_id || -z $worktree_path || -z $source_repo_root || $workspace_id == *[[:cntrl:]]* || $worktree_path == *[[:cntrl:]]* || $source_repo_root == *[[:cntrl:]]* ]]; then
          echo 'Herdr ownership metadata contains an empty value or control character.' >&2
+         exit 2
+      fi
+      if [[ $source_repo_root != /* ]] || ! canonical_source_root=$(realpath -e -- "$source_repo_root") || \
+         [[ ! -d $canonical_source_root || $canonical_source_root != "$source_repo_root" ]]; then
+         echo 'Herdr source repository root must be an existing canonical directory.' >&2
          exit 2
       fi
       if [[ $workspace_id == "$PRIMARY_WORKSPACE_ID" && $worktree_path == "$PRIMARY_WORKTREE_PATH" ]]; then
@@ -325,6 +334,7 @@ if [[ $HERDR_METADATA_SEEN == true ]]; then
          echo "Herdr ownership path is not an exact mounted worktree path: $metadata_path" >&2
          exit 2
       fi
+      HERDR_MOUNT_PATHS+=("$canonical_metadata_path")
    done
 fi
 
@@ -360,6 +370,8 @@ if [[ $HERDR_METADATA_SEEN == true ]]; then
       PODMAN_ARGS+=(
          --label "io.herdr-sessionizer.worktree.$i.workspace-id=${HERDR_WORKSPACE_IDS[$i]}"
          --label "io.herdr-sessionizer.worktree.$i.path=${HERDR_WORKTREE_PATHS[$i]}"
+         --label "io.herdr-sessionizer.worktree.$i.mount-path=${HERDR_MOUNT_PATHS[$i]}"
+         --label "io.herdr-sessionizer.worktree.$i.source-repo-root=${HERDR_SOURCE_REPO_ROOTS[$i]}"
       )
    done
 fi
