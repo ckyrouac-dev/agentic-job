@@ -70,7 +70,7 @@ export NVM_DIR="$HOME/.nvm"
 
 export LIBVA_DRIVER_NAME=iHD
 
-source ~/.local/share/zsh/site-functions/_tmux_sandbox
+# source ~/.local/share/zsh/site-functions/_tmux_sandbox
 
 # if [ -n "$TOOLBOX_PATH" ]; then
 #     alias podman='flatpak-spawn --host podman'
@@ -83,3 +83,16 @@ bindkey '' autosuggest-accept
 
 # opencode
 export PATH=/var/home/chris/.opencode/bin:$PATH
+
+# opencode
+export PATH=/home/ckyrouac/.opencode/bin:$PATH
+
+# carbonite
+export PATH=/home/ckyrouac/.local/bin:$PATH
+
+# bun completions
+[ -s "/home/ckyrouac/.bun/_bun" ] && source "/home/ckyrouac/.bun/_bun"
+
+# bun
+export BUN_INSTALL="$HOME/.bun"
+export PATH="$BUN_INSTALL/bin:$PATH"
