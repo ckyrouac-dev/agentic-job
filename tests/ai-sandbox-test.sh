@@ -5,6 +5,11 @@ set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd)
 REPO_DIR=$(cd -- "$SCRIPT_DIR/.." && pwd)
 SANDBOX_SCRIPT="$REPO_DIR/bin/ai-sandbox.sh"
+if [[ ! -c /dev/fuse || ! -r /dev/fuse || ! -w /dev/fuse ]]; then
+   echo 'SKIP: ai-sandbox integration tests require accessible /dev/fuse' >&2
+   exit 0
+fi
+
 TEST_ROOT=$(mktemp -d)
 trap 'rm -rf -- "$TEST_ROOT"' EXIT
 
