@@ -86,7 +86,7 @@ prefix = "ctrl+a"
 reload_config = "prefix+r"
 # open_notification_target = "prefix+o"
 workspace_picker = "prefix+w"
-goto = "prefix+p"
+# goto = "prefix+p"
 # new_workspace = "prefix+shift+n"
 # new_worktree = "prefix+shift+g"
 # open_worktree = ""    # optional, unset by default
@@ -121,7 +121,7 @@ rename_tab = "prefix+,"
 split_vertical = "prefix+|"
 split_horizontal = "prefix+-"
 close_pane = "prefix+x"
-zoom = "prefix+m"       # legacy alias: fullscreen
+zoom = "alt+m"
 resize_mode = "prefix+shift+r"
 resize_pane_left = "prefix+shift+h"
 resize_pane_down = "prefix+shift+j"
@@ -150,6 +150,28 @@ navigate_pane_right = "l"
 # command = "lazygit"
 # width = "80%"
 # height = "80%"
+
+[[keys.command]]
+key = "prefix+p"
+type = "popup"
+command = "~/.local/bin/herdr-sessionizer"
+width = "90%"
+height = "90%" 
+
+[[keys.command]]
+key = "alt+x"
+description = "Focus pane 1 and toggle zoom"
+type = "plugin_action"
+command = "local.toggle-panes.toggle-panes"
+#type = "shell"
+#command = "herdr focus --pane 1 && herdr pane zoom"
+
+# [[keys.command]]
+# key = "alt+x"
+# type = "popup"
+# command = "herdr-new-workspace ui"
+# width = 100
+# height = 30
 
 # Legacy indexed shortcut config is still parsed for compatibility.
 # Prefer switch_tab, switch_workspace, and focus_agent for new configs.

@@ -1,0 +1,31 @@
+[
+  {
+    "plugin_id": "local.toggle-panes",
+    "name": "Toggle Panes",
+    "version": "0.1.0",
+    "min_herdr_version": "0.7.0",
+    "description": "Toggle zoom for the top-left pane in the caller's tab",
+    "manifest_path": "/home/ckyrouac/.local/herdr/plugins/toggle-panes/herdr-plugin.toml",
+    "plugin_root": "/home/ckyrouac/.local/herdr/plugins/toggle-panes",
+    "enabled": true,
+    "platforms": [
+      "linux",
+      "macos"
+    ],
+    "actions": [
+      {
+        "id": "toggle-panes",
+        "title": "Toggle panes",
+        "contexts": [
+          "pane"
+        ],
+        "command": [
+          "./toggle-panes"
+        ]
+      }
+    ],
+    "source": {
+      "kind": "local"
+    }
+  }
+]

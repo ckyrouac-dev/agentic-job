@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+
+
+PANE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
+
+
+def fail(message):
+    print(f"toggle-panes: {message}", file=sys.stderr)
+    return 1
+
+
+def valid_id(value):
+    return isinstance(value, str) and PANE_ID.fullmatch(value) is not None
+
+
+def valid_coordinate(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value) and value >= 0
+    except OverflowError:
+        return False
+
+
+def main():
+    caller = os.environ.get("HERDR_PANE_ID")
+    if not valid_id(caller):
+        return fail("missing or invalid caller pane")
+
+    herdr = os.environ.get("HERDR_BIN_PATH") or "herdr"
+    try:
+        layout_result = subprocess.run(
+            [herdr, "pane", "layout", "--pane", caller],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError, ValueError):
+        return fail("pane layout command failed")
+    if layout_result.returncode != 0:
+        return fail("pane layout command failed")
+
+    try:
+        envelope = json.loads(layout_result.stdout)
+    except (json.JSONDecodeError, TypeError):
+        return fail("invalid pane layout response")
+
+    result = envelope.get("result") if isinstance(envelope, dict) else None
+    layout = result.get("layout") if isinstance(result, dict) else None
+    panes = layout.get("panes") if isinstance(layout, dict) else None
+    if not isinstance(panes, list) or not panes:
+        return fail("pane layout contains no panes")
+
+    zoomed = layout.get("zoomed") if isinstance(layout, dict) else None
+    if not isinstance(zoomed, bool):
+        return fail("pane layout contains an invalid zoom state")
+    focused_pane_id = layout.get("focused_pane_id")
+
+    candidates = []
+    seen_ids = set()
+    for pane in panes:
+        if not isinstance(pane, dict) or not valid_id(pane.get("pane_id")):
+            return fail("pane layout contains an invalid pane id")
+        pane_id = pane["pane_id"]
+        rect = pane.get("rect")
+        if pane_id in seen_ids or not isinstance(rect, dict):
+            return fail("pane layout contains invalid pane data")
+        seen_ids.add(pane_id)
+
+        x, y = rect.get("x"), rect.get("y")
+        if not valid_coordinate(x) or not valid_coordinate(y):
+            return fail("pane layout contains invalid coordinates")
+        candidates.append((y, x, pane_id))
+
+    if zoomed and (
+        not valid_id(focused_pane_id) or focused_pane_id not in seen_ids
+    ):
+        return fail("pane layout contains an invalid focused pane id")
+
+    selected = min(candidates)[2]
+    zoom_args = [herdr, "pane", "zoom", selected]
+    if zoomed and focused_pane_id != selected:
+        zoom_args.append("--on")
+    try:
+        zoom_result = subprocess.run(
+            zoom_args,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError, ValueError):
+        return fail("pane zoom command failed")
+    if zoom_result.returncode != 0:
+        return fail("pane zoom command failed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
