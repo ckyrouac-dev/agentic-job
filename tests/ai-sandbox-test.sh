@@ -45,6 +45,14 @@ ln -s -- "$LINKED_WORKTREE" "$LINKED_REPORTED_PATH"
 SIBLING_WORKTREE="$HOME_TEST/.herdr/worktrees/repo/feature-sibling"
 git -C "$HOME_TEST/projects/repo" worktree add -qb feature-sibling "$SIBLING_WORKTREE"
 COMMON_GITDIR=$(realpath -e -- "$(git -C "$LINKED_WORKTREE" rev-parse --git-common-dir)")
+LINKED_GITDIR=$(git -C "$LINKED_WORKTREE" rev-parse --absolute-git-dir)
+SIBLING_GITDIR=$(git -C "$SIBLING_WORKTREE" rev-parse --absolute-git-dir)
+LINKED_MARKER="$LINKED_GITDIR/.herdr-sessionizer-owner"
+SIBLING_MARKER="$SIBLING_GITDIR/.herdr-sessionizer-owner"
+LINKED_SESSION_ID=11111111111111111111111111111111
+SIBLING_SESSION_ID=22222222222222222222222222222222
+printf '%s\n' "$LINKED_SESSION_ID" > "$LINKED_MARKER"
+printf '%s\n' "$SIBLING_SESSION_ID" > "$SIBLING_MARKER"
 
 python3 - "$TEST_ROOT/runtime/libvirt/virtqemud-sock" <<'PY'
 import socket
@@ -61,9 +69,11 @@ output=$(env -u AI_SANDBOX_WORKTREE_ROOT AGENT_VAULT_TOKEN="$TOKEN_SENTINEL" \
    PATH="$MOCK_BIN:$PATH" PODMAN_LOG="$PODMAN_LOG" \
    "$SANDBOX_SCRIPT" feature \
     --herdr-primary-workspace-id ws-primary \
-    --herdr-primary-worktree-path "$LINKED_REPORTED_PATH" \
-    --herdr-worktree ws-primary "$LINKED_REPORTED_PATH" "$LINKED_WORKTREE" "$HOME_TEST/projects/repo" \
-    --herdr-worktree ws-sibling "$SIBLING_WORKTREE" "$SIBLING_WORKTREE" "$HOME_TEST/projects/repo" \
+     --herdr-primary-worktree-path "$LINKED_REPORTED_PATH" \
+     --herdr-worktree ws-primary "$LINKED_REPORTED_PATH" "$LINKED_WORKTREE" "$HOME_TEST/projects/repo" \
+     --herdr-owner-marker "$LINKED_MARKER" "$LINKED_SESSION_ID" \
+     --herdr-worktree ws-sibling "$SIBLING_WORKTREE" "$SIBLING_WORKTREE" "$HOME_TEST/projects/repo" \
+     --herdr-owner-marker "$SIBLING_MARKER" "$SIBLING_SESSION_ID" \
    "$LINKED_WORKTREE" "$SIBLING_WORKTREE" 2>&1)
 
 grep -Fq -- "src=$LINKED_WORKTREE,dst=$LINKED_WORKTREE,rw=true" "$PODMAN_LOG"
@@ -77,10 +87,14 @@ grep -Fq -- 'io.herdr-sessionizer.worktree-count=2' "$PODMAN_LOG"
 grep -Fq -- "io.herdr-sessionizer.worktree.0.path=$LINKED_REPORTED_PATH" "$PODMAN_LOG"
 grep -Fq -- "io.herdr-sessionizer.worktree.0.mount-path=$LINKED_WORKTREE" "$PODMAN_LOG"
 grep -Fq -- "io.herdr-sessionizer.worktree.0.source-repo-root=$HOME_TEST/projects/repo" "$PODMAN_LOG"
+grep -Fq -- "io.herdr-sessionizer.worktree.0.owner-marker-path=$LINKED_MARKER" "$PODMAN_LOG"
+grep -Fq -- "io.herdr-sessionizer.worktree.0.session-id=$LINKED_SESSION_ID" "$PODMAN_LOG"
 grep -Fq -- 'io.herdr-sessionizer.worktree.1.workspace-id=ws-sibling' "$PODMAN_LOG"
 grep -Fq -- "io.herdr-sessionizer.worktree.1.path=$SIBLING_WORKTREE" "$PODMAN_LOG"
 grep -Fq -- "io.herdr-sessionizer.worktree.1.mount-path=$SIBLING_WORKTREE" "$PODMAN_LOG"
 grep -Fq -- "io.herdr-sessionizer.worktree.1.source-repo-root=$HOME_TEST/projects/repo" "$PODMAN_LOG"
+grep -Fq -- "io.herdr-sessionizer.worktree.1.owner-marker-path=$SIBLING_MARKER" "$PODMAN_LOG"
+grep -Fq -- "io.herdr-sessionizer.worktree.1.session-id=$SIBLING_SESSION_ID" "$PODMAN_LOG"
 if grep -Fq -- "src=$HOME_TEST/projects,dst=$HOME_TEST/projects" "$PODMAN_LOG"; then
    echo 'unexpected broad projects-root mount' >&2
    exit 1
@@ -193,6 +207,13 @@ assert_rejected_without_podman 'exact mounted worktree path' metadata-path \
    --herdr-primary-workspace-id ws-primary \
    --herdr-primary-worktree-path "$OUTSIDE_WORKTREE" \
     --herdr-worktree ws-primary "$OUTSIDE_WORKTREE" "$OUTSIDE_WORKTREE" "$OUTSIDE_REPO" \
+    --herdr-owner-marker "$LINKED_MARKER" "$LINKED_SESSION_ID" \
+    "$LINKED_WORKTREE"
+assert_rejected_without_podman 'does not match the exact worktree Git administrative directory' metadata-marker \
+   --herdr-primary-workspace-id ws-primary \
+   --herdr-primary-worktree-path "$LINKED_REPORTED_PATH" \
+   --herdr-worktree ws-primary "$LINKED_REPORTED_PATH" "$LINKED_WORKTREE" "$HOME_TEST/projects/repo" \
+   --herdr-owner-marker "$SIBLING_MARKER" "$LINKED_SESSION_ID" \
    "$LINKED_WORKTREE"
 before=$(wc -l < "$PODMAN_LOG")
 set +e

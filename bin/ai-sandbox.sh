@@ -8,6 +8,7 @@ usage() {
    cat >&2 <<'EOF'
 Usage: ai-sandbox.sh SANDBOX_NAME [--herdr-primary-workspace-id ID]
        [--herdr-primary-worktree-path PATH] [--herdr-worktree ID REPORTED_PATH MOUNT_PATH SOURCE_REPO_ROOT ...]
+       [--herdr-owner-marker MARKER_PATH SESSION_ID]
        [WORKTREE_PATH ...]
 
 Create and configure a detached Podman container. It does not start an agent
@@ -35,6 +36,8 @@ HERDR_WORKSPACE_IDS=()
 HERDR_WORKTREE_PATHS=()
 HERDR_MOUNT_PATH_INPUTS=()
 HERDR_SOURCE_REPO_ROOTS=()
+HERDR_OWNER_MARKER_PATHS=()
+HERDR_SESSION_IDS=()
 HERDR_MOUNT_PATHS=()
 PRIMARY_WORKSPACE_ID=
 PRIMARY_WORKTREE_PATH=
@@ -61,9 +64,22 @@ while (($# > 0)); do
          HERDR_WORKTREE_PATHS+=("$3")
          HERDR_MOUNT_PATH_INPUTS+=("$4")
          HERDR_SOURCE_REPO_ROOTS+=("$5")
+         HERDR_OWNER_MARKER_PATHS+=("")
+         HERDR_SESSION_IDS+=("")
          HERDR_METADATA_SEEN=true
          shift 5
          ;;
+      --herdr-owner-marker)
+          (($# >= 3)) || { echo 'Usage: --herdr-owner-marker MARKER_PATH SESSION_ID' >&2; exit 2; }
+          ((${#HERDR_WORKSPACE_IDS[@]} > 0)) || { echo '--herdr-owner-marker must follow --herdr-worktree' >&2; exit 2; }
+          marker_index=$((${#HERDR_WORKSPACE_IDS[@]} - 1))
+          [[ -z ${HERDR_OWNER_MARKER_PATHS[$marker_index]} && -z ${HERDR_SESSION_IDS[$marker_index]} ]] || \
+             { echo 'Duplicate --herdr-owner-marker' >&2; exit 2; }
+          HERDR_OWNER_MARKER_PATHS[marker_index]=$2
+          HERDR_SESSION_IDS[marker_index]=$3
+          HERDR_METADATA_SEEN=true
+          shift 3
+          ;;
       *)
          SUPPLIED_WORKTREE_PATHS+=("$1")
          shift
@@ -89,6 +105,13 @@ if [[ $HERDR_METADATA_SEEN == true ]]; then
       if [[ $source_repo_root != /* ]] || ! canonical_source_root=$(realpath -e -- "$source_repo_root") || \
          [[ ! -d $canonical_source_root || $canonical_source_root != "$source_repo_root" ]]; then
          echo 'Herdr source repository root must be an existing canonical directory.' >&2
+         exit 2
+      fi
+      marker_path=${HERDR_OWNER_MARKER_PATHS[$i]}
+      session_id=${HERDR_SESSION_IDS[$i]}
+      if [[ -z $marker_path || -z $session_id || $marker_path != /* || \
+         $marker_path == *[[:cntrl:]]* || ! $session_id =~ ^[a-f0-9]{32}$ ]]; then
+         echo 'Each Herdr worktree requires a valid owner marker path and session ID.' >&2
          exit 2
       fi
       if [[ $workspace_id == "$PRIMARY_WORKSPACE_ID" && $worktree_path == "$PRIMARY_WORKTREE_PATH" ]]; then
@@ -338,6 +361,23 @@ if [[ $HERDR_METADATA_SEEN == true ]]; then
          echo "Herdr ownership path does not resolve to an exact mounted worktree path: $metadata_path" >&2
          exit 2
       fi
+      marker_path=${HERDR_OWNER_MARKER_PATHS[$i]}
+      session_id=${HERDR_SESSION_IDS[$i]}
+      if [[ -n $marker_path ]]; then
+         if ! worktree_gitdir=$(git -C "$mount_path" rev-parse --absolute-git-dir 2>/dev/null) || \
+            ! worktree_gitdir=$(realpath -e -- "$worktree_gitdir") || [[ ! -d $worktree_gitdir ]]; then
+            echo "Cannot resolve the Git administrative directory for Herdr worktree: $metadata_path" >&2
+            exit 2
+         fi
+         expected_marker="$worktree_gitdir/.herdr-sessionizer-owner"
+         if [[ $marker_path != "$expected_marker" || -L $marker_path || ! -f $marker_path ]] || \
+            ! marker_size=$(stat -c '%s' -- "$marker_path") || \
+            [[ ! $marker_size =~ ^[0-9]+$ || $marker_size -gt 64 ]] || \
+            ! IFS= read -r marker_contents < "$marker_path" || [[ $marker_contents != "$session_id" ]]; then
+            echo "Herdr owner marker does not match the exact worktree Git administrative directory: $metadata_path" >&2
+            exit 2
+         fi
+      fi
       HERDR_MOUNT_PATHS+=("$mount_path")
    done
 fi
@@ -377,6 +417,10 @@ if [[ $HERDR_METADATA_SEEN == true ]]; then
          --label "io.herdr-sessionizer.worktree.$i.mount-path=${HERDR_MOUNT_PATHS[$i]}"
          --label "io.herdr-sessionizer.worktree.$i.source-repo-root=${HERDR_SOURCE_REPO_ROOTS[$i]}"
       )
+       PODMAN_ARGS+=(
+          --label "io.herdr-sessionizer.worktree.$i.owner-marker-path=${HERDR_OWNER_MARKER_PATHS[$i]}"
+          --label "io.herdr-sessionizer.worktree.$i.session-id=${HERDR_SESSION_IDS[$i]}"
+       )
    done
 fi
 
