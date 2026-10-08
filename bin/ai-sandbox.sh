@@ -296,6 +296,56 @@ if [[ $LIBVIRT_SOCKET == *'"'* ]]; then
    exit 1
 fi
 
+# Keep every Podman command isolated from a caller's Agent Vault token.
+podman_without_secrets() {
+   env -u AGENT_VAULT_TOKEN podman "$@"
+}
+
+# Resolve the mutable tag once, then use the immutable local image ID for both
+# the identity preflight and the long-running container. Pull only when the
+# default image is not already present locally.
+SANDBOX_IMAGE=quay.io/ckyrouac/ai-sandbox:latest
+if podman_without_secrets image exists "$SANDBOX_IMAGE"; then
+   :
+else
+   image_exists_status=$?
+   if ((image_exists_status != 1)); then
+      echo "Cannot check whether the sandbox image is present locally: $SANDBOX_IMAGE" >&2
+      exit 1
+   fi
+   if ! podman_without_secrets pull "$SANDBOX_IMAGE"; then
+      echo "Cannot pull the sandbox image: $SANDBOX_IMAGE" >&2
+      exit 1
+   fi
+fi
+
+if ! SANDBOX_IMAGE_ID=$(podman_without_secrets image inspect --format '{{.Id}}' "$SANDBOX_IMAGE"); then
+   echo "Cannot resolve the sandbox image to a local image ID: $SANDBOX_IMAGE" >&2
+   exit 1
+fi
+if [[ $SANDBOX_IMAGE_ID =~ ^(sha256:)?([a-f0-9]{64})$ ]]; then
+   SANDBOX_IMAGE_ID=${BASH_REMATCH[2]}
+else
+   echo 'Podman returned an invalid immutable sandbox image ID.' >&2
+   exit 1
+fi
+
+if ! SANDBOX_IDENTITY=$(podman_without_secrets run --rm --entrypoint /bin/sh \
+   "$SANDBOX_IMAGE_ID" -c 'id -u sandbox && printf ":" && id -g sandbox'); then
+   echo 'Cannot determine the sandbox user numeric UID:GID from the resolved image.' >&2
+   exit 1
+fi
+if [[ ! $SANDBOX_IDENTITY =~ ^([0-9]+):([0-9]+)$ ]]; then
+   echo 'The resolved image returned an invalid numeric sandbox UID:GID.' >&2
+   exit 1
+fi
+SANDBOX_UID=${BASH_REMATCH[1]}
+SANDBOX_GID=${BASH_REMATCH[2]}
+if [[ $SANDBOX_UID =~ ^0+$ || $SANDBOX_GID =~ ^0+$ ]]; then
+   echo 'The sandbox UID and GID must both be non-root.' >&2
+   exit 1
+fi
+
 FULL_SANDBOX_NAME="ai-sandbox-$SESSION_NAME"
 LIBVIRT_CONTAINER_SOCKET=/sandbox/.local/run/libvirt/session.sock
 AGENT_VAULT_ADDR=http://host.containers.internal:14321
@@ -303,7 +353,7 @@ PODMAN_ARGS=(
    run -d
    --name "$FULL_SANDBOX_NAME"
    --user sandbox
-   "--userns=keep-id:uid=1000,gid=1000"
+   "--userns=keep-id:uid=$SANDBOX_UID,gid=$SANDBOX_GID"
    --tmpfs /tmp
    --workdir /sandbox
    --device /dev/fuse
@@ -335,20 +385,20 @@ for i in "${!WORKTREE_PROJECTS[@]}"; do
 done
 
 for i in "${!WORKTREE_PATHS[@]}"; do
-   PODMAN_ARGS+=(--mount "type=bind,src=${WORKTREE_PATHS[$i]},dst=/sandbox/${WORKTREE_PROJECTS[$i]},rw=true")
+   PODMAN_ARGS+=(--mount "type=bind,src=${WORKTREE_PATHS[$i]},dst=/sandbox/${WORKTREE_PROJECTS[$i]},rw=true,relabel=shared")
 done
 
 for gitdir in "${MOUNTED_GITDIRS[@]}"; do
-   PODMAN_ARGS+=(--mount "type=bind,src=$gitdir,dst=$gitdir,rw=true")
+   PODMAN_ARGS+=(--mount "type=bind,src=$gitdir,dst=$gitdir,rw=true,relabel=shared")
 done
 
-env -u AGENT_VAULT_TOKEN podman "${PODMAN_ARGS[@]}" \
-   quay.io/ckyrouac/ai-sandbox:latest \
+podman_without_secrets "${PODMAN_ARGS[@]}" \
+   "$SANDBOX_IMAGE_ID" \
    sleep infinity
 
-env -u AGENT_VAULT_TOKEN podman exec "$FULL_SANDBOX_NAME" mkdir -p /tmp/runtime-sandbox /sandbox/.config
-env -u AGENT_VAULT_TOKEN podman exec "$FULL_SANDBOX_NAME" chmod 700 /tmp/runtime-sandbox
-env -u AGENT_VAULT_TOKEN podman cp "$HOME/.config/opencode" \
+podman_without_secrets exec "$FULL_SANDBOX_NAME" mkdir -p /tmp/runtime-sandbox /sandbox/.config
+podman_without_secrets exec "$FULL_SANDBOX_NAME" chmod 700 /tmp/runtime-sandbox
+podman_without_secrets cp "$HOME/.config/opencode" \
    "$FULL_SANDBOX_NAME:/sandbox/.config"
-env -u AGENT_VAULT_TOKEN podman exec --user 0 "$FULL_SANDBOX_NAME" \
-   chown -R 1000:1000 /sandbox/.config/opencode
+podman_without_secrets exec --user 0 "$FULL_SANDBOX_NAME" \
+   chown -R "$SANDBOX_UID:$SANDBOX_GID" /sandbox/.config/opencode

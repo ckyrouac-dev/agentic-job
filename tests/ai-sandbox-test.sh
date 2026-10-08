@@ -46,6 +46,41 @@ rm -rf -- "$OVERLONG_TEST_ROOT"
 # tests below skip on hosts without accessible /dev/fuse.
 bash "$SCRIPT_DIR/worktree-sessionizer-guard-test.sh"
 
+# Check mount-labeling policy before the /dev/fuse integration-test skip.
+# These fixed-string checks cover the source contract even on hosts where
+# Podman cannot run the bind-mount integration assertions below.
+assert_sandbox_script_contains() {
+   local expected=$1 description=$2
+   if ! grep -Fq -- "$expected" "$SANDBOX_SCRIPT"; then
+      echo "ai-sandbox script is missing expected $description" >&2
+      exit 1
+   fi
+}
+
+assert_sandbox_script_contains \
+   "PODMAN_ARGS+=(--mount \"type=bind,src=\${WORKTREE_PATHS[\$i]},dst=/sandbox/\${WORKTREE_PROJECTS[\$i]},rw=true,relabel=shared\")" \
+   'shared relabeling for exact checkout mounts'
+assert_sandbox_script_contains \
+   "PODMAN_ARGS+=(--mount \"type=bind,src=\$gitdir,dst=\$gitdir,rw=true,relabel=shared\")" \
+   'shared relabeling for exact Git metadata mounts'
+assert_sandbox_script_contains \
+   "--mount \"type=bind,src=\$LIBVIRT_SOCKET,dst=\$LIBVIRT_CONTAINER_SOCKET,ro=true\"" \
+   'read-only libvirt mount without relabeling'
+assert_sandbox_script_contains \
+   "if [[ \$SANDBOX_IMAGE_ID =~ ^(sha256:)?([a-f0-9]{64})\$ ]]; then" \
+   'bare or prefixed immutable image ID validation'
+assert_sandbox_script_contains \
+   "SANDBOX_IMAGE_ID=\${BASH_REMATCH[2]}" \
+   'normalization of immutable image IDs to bare hexadecimal'
+assert_sandbox_script_contains \
+   "if [[ \$SANDBOX_UID =~ ^0+\$ || \$SANDBOX_GID =~ ^0+\$ ]]; then" \
+   'rejection of root sandbox UID and GID before container creation'
+if grep -Fq -- 'label=disable' "$SANDBOX_SCRIPT" || \
+   grep -Fq -- 'relabel=private' "$SANDBOX_SCRIPT"; then
+   echo 'ai-sandbox script must not disable SELinux labels or use private relabeling' >&2
+   exit 1
+fi
+
 if [[ ! -c /dev/fuse || ! -r /dev/fuse || ! -w /dev/fuse ]]; then
    echo 'SKIP: ai-sandbox integration tests require accessible /dev/fuse' >&2
    exit 0
@@ -74,6 +109,22 @@ if [[ -n ${AGENT_VAULT_TOKEN:-} ]]; then
    exit 90
 fi
 printf '%s\n' "$*" >> "$PODMAN_LOG"
+if [[ $1 == image && $2 == exists ]]; then
+   if [[ ${MOCK_IMAGE_PRESENT:-true} == true ]]; then
+      exit 0
+   fi
+   exit 1
+fi
+if [[ $1 == image && $2 == inspect ]]; then
+   printf '%s\n' "${MOCK_IMAGE_ID:-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}"
+   exit
+fi
+if [[ $1 == pull ]]; then
+   exit
+fi
+if [[ $1 == run && " $* " == *' --entrypoint '* ]]; then
+   printf '%s:%s' "${MOCK_SANDBOX_UID:-1000}" "${MOCK_SANDBOX_GID:-1000}"
+fi
 MOCK
 chmod +x "$MOCK_BIN/podman"
 
@@ -104,20 +155,37 @@ sock.close()
 PY
 
 TOKEN_SENTINEL='test-agent-vault-token-must-not-leak-9f47c2'
+MOCK_IMAGE_ID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 output=$(env -u AI_SANDBOX_WORKTREE_ROOT AGENT_VAULT_TOKEN="$TOKEN_SENTINEL" \
    HOME="$HOME_TEST" XDG_RUNTIME_DIR="$TEST_ROOT/runtime" \
    PATH="$MOCK_BIN:$PATH" PODMAN_LOG="$PODMAN_LOG" \
+   MOCK_IMAGE_ID="$MOCK_IMAGE_ID" MOCK_SANDBOX_UID=985 MOCK_SANDBOX_GID=985 \
    "$SANDBOX_SCRIPT" "$SESSION_NAME" \
    --session-id "$SESSION_ID" --workspace-id "$WORKSPACE_ID" \
    --worktree primary "$PRIMARY_WORKTREE" "$SOURCE_REPO" "$PRIMARY_MARKER" \
    --worktree sibling "$SIBLING_WORKTREE" "$SOURCE_REPO" "$SIBLING_MARKER" 2>&1)
 
-grep -Fq -- "src=$PRIMARY_WORKTREE,dst=/sandbox/primary,rw=true" "$PODMAN_LOG"
-grep -Fq -- "src=$SIBLING_WORKTREE,dst=/sandbox/sibling,rw=true" "$PODMAN_LOG"
+grep -Fq -- "src=$PRIMARY_WORKTREE,dst=/sandbox/primary,rw=true,relabel=shared" "$PODMAN_LOG"
+grep -Fq -- "src=$SIBLING_WORKTREE,dst=/sandbox/sibling,rw=true,relabel=shared" "$PODMAN_LOG"
 grep -Fq -- '--workdir /sandbox' "$PODMAN_LOG"
-grep -Fq -- "src=$PRIMARY_GITDIR,dst=$PRIMARY_GITDIR,rw=true" "$PODMAN_LOG"
-grep -Fq -- "src=$SIBLING_GITDIR,dst=$SIBLING_GITDIR,rw=true" "$PODMAN_LOG"
-grep -Fq -- "src=$COMMON_GITDIR,dst=$COMMON_GITDIR,rw=true" "$PODMAN_LOG"
+grep -Fq -- "src=$PRIMARY_GITDIR,dst=$PRIMARY_GITDIR,rw=true,relabel=shared" "$PODMAN_LOG"
+grep -Fq -- "src=$SIBLING_GITDIR,dst=$SIBLING_GITDIR,rw=true,relabel=shared" "$PODMAN_LOG"
+grep -Fq -- "src=$COMMON_GITDIR,dst=$COMMON_GITDIR,rw=true,relabel=shared" "$PODMAN_LOG"
+grep -Fq -- "--userns=keep-id:uid=985,gid=985" "$PODMAN_LOG"
+grep -Fq -- "chown -R 985:985 /sandbox/.config/opencode" "$PODMAN_LOG"
+grep -Fq -- "run --rm --entrypoint /bin/sh $MOCK_IMAGE_ID -c id -u sandbox && printf \":\" && id -g sandbox" "$PODMAN_LOG"
+if ! grep -F -- 'run -d ' "$PODMAN_LOG" | grep -Fq -- "$MOCK_IMAGE_ID"; then
+   echo 'main sandbox container did not use the resolved immutable image ID' >&2
+   exit 1
+fi
+if grep -Eq -- 'keep-id:uid=1000,gid=1000|chown -R 1000:1000' "$PODMAN_LOG"; then
+   echo 'sandbox UID/GID unexpectedly fell back to 1000' >&2
+   exit 1
+fi
+if grep -Fq -- 'pull quay.io/ckyrouac/ai-sandbox:latest' "$PODMAN_LOG"; then
+   echo 'sandbox image was pulled despite already being present locally' >&2
+   exit 1
+fi
 grep -Fq -- 'io.herdr-sessionizer.owner=herdr-sessionizer' "$PODMAN_LOG"
 grep -Fq -- 'io.herdr-sessionizer.schema=v2' "$PODMAN_LOG"
 grep -Fq -- "io.herdr-sessionizer.session-id=$SESSION_ID" "$PODMAN_LOG"
@@ -135,6 +203,11 @@ grep -Fq -- "io.herdr-sessionizer.worktree.1.source-repo-root=$SOURCE_REPO" "$PO
 grep -Fq -- "io.herdr-sessionizer.worktree.1.git-dir=$SIBLING_GITDIR" "$PODMAN_LOG"
 grep -Fq -- "io.herdr-sessionizer.worktree.1.git-common-dir=$COMMON_GITDIR" "$PODMAN_LOG"
 grep -Fq -- "io.herdr-sessionizer.worktree.1.owner-marker-path=$SIBLING_MARKER" "$PODMAN_LOG"
+
+if grep -Eq -- 'label=disable|relabel=private' "$PODMAN_LOG"; then
+   echo 'Podman mounts must retain SELinux labeling and use shared relabeling only' >&2
+   exit 1
+fi
 
 # The checkout mounts are the only project data mounts: never expose the
 # source checkout, a repository/home parent, or the full home directory.
@@ -160,6 +233,85 @@ if [[ $output == *"$TOKEN_SENTINEL"* ]] || grep -Fq -- "$TOKEN_SENTINEL" "$PODMA
    echo 'prepare-only launcher exposed the inherited token value' >&2
    exit 1
 fi
+
+# Podman may also report the same image ID with a sha256: prefix. It must be
+# normalized to the same immutable bare ID before either run invocation.
+PREFIXED_MOCK_IMAGE_ID="sha256:$MOCK_IMAGE_ID"
+prefix_log_start=$(wc -l < "$PODMAN_LOG")
+output=$(env -u AI_SANDBOX_WORKTREE_ROOT AGENT_VAULT_TOKEN="$TOKEN_SENTINEL" \
+   HOME="$HOME_TEST" XDG_RUNTIME_DIR="$TEST_ROOT/runtime" \
+   PATH="$MOCK_BIN:$PATH" PODMAN_LOG="$PODMAN_LOG" \
+   MOCK_IMAGE_ID="$PREFIXED_MOCK_IMAGE_ID" MOCK_SANDBOX_UID=985 MOCK_SANDBOX_GID=985 \
+   "$SANDBOX_SCRIPT" "$SESSION_NAME" \
+   --session-id "$SESSION_ID" --workspace-id "$WORKSPACE_ID" \
+   --worktree primary "$PRIMARY_WORKTREE" "$SOURCE_REPO" "$PRIMARY_MARKER" 2>&1)
+prefix_log=$(tail -n "+$((prefix_log_start + 1))" "$PODMAN_LOG")
+if ! grep -F -- 'run --rm --entrypoint /bin/sh ' <<<"$prefix_log" | \
+   grep -Fq -- " $MOCK_IMAGE_ID -c id -u sandbox"; then
+   echo 'prefixed Podman image ID was not normalized before identity preflight' >&2
+   exit 1
+fi
+if ! grep -F -- 'run -d ' <<<"$prefix_log" | grep -Fq -- "$MOCK_IMAGE_ID"; then
+   echo 'prefixed Podman image ID was not normalized before container creation' >&2
+   exit 1
+fi
+if [[ $output == *"$TOKEN_SENTINEL"* ]] || grep -Fq -- "$TOKEN_SENTINEL" "$PODMAN_LOG"; then
+   echo 'prepare-only launcher exposed the inherited token value' >&2
+   exit 1
+fi
+
+# An invalid identity discovered from the exact image must stop before the
+# long-running sandbox container is created.
+containers_before=$(grep -c '^run -d ' "$PODMAN_LOG" || true)
+set +e
+output=$(env -u AGENT_VAULT_TOKEN HOME="$HOME_TEST" \
+   XDG_RUNTIME_DIR="$TEST_ROOT/runtime" PATH="$MOCK_BIN:$PATH" \
+   PODMAN_LOG="$PODMAN_LOG" MOCK_IMAGE_ID="$MOCK_IMAGE_ID" MOCK_IMAGE_PRESENT=false \
+   MOCK_SANDBOX_UID=985x MOCK_SANDBOX_GID=985 \
+   "$SANDBOX_SCRIPT" "$SESSION_NAME" \
+   --session-id "$SESSION_ID" --workspace-id "$WORKSPACE_ID" \
+   --worktree primary "$PRIMARY_WORKTREE" "$SOURCE_REPO" "$PRIMARY_MARKER" 2>&1)
+rc=$?
+set -e
+if [[ $rc -eq 0 || $output != *'invalid numeric sandbox UID:GID'* ]]; then
+   echo 'invalid image sandbox identity was not rejected' >&2
+   printf '%s\n' "$output" >&2
+   exit 1
+fi
+grep -Fq -- 'pull quay.io/ckyrouac/ai-sandbox:latest' "$PODMAN_LOG"
+containers_after=$(grep -c '^run -d ' "$PODMAN_LOG" || true)
+if [[ $containers_before != "$containers_after" ]]; then
+   echo 'sandbox container was created before rejecting invalid image identity' >&2
+   exit 1
+fi
+
+assert_root_identity_rejected() {
+   local uid=$1 gid=$2 before after output rc
+   before=$(grep -c '^run -d ' "$PODMAN_LOG" || true)
+   set +e
+   output=$(env -u AGENT_VAULT_TOKEN HOME="$HOME_TEST" \
+      XDG_RUNTIME_DIR="$TEST_ROOT/runtime" PATH="$MOCK_BIN:$PATH" \
+      PODMAN_LOG="$PODMAN_LOG" MOCK_IMAGE_ID="$MOCK_IMAGE_ID" \
+      MOCK_SANDBOX_UID="$uid" MOCK_SANDBOX_GID="$gid" \
+      "$SANDBOX_SCRIPT" "$SESSION_NAME" \
+      --session-id "$SESSION_ID" --workspace-id "$WORKSPACE_ID" \
+      --worktree primary "$PRIMARY_WORKTREE" "$SOURCE_REPO" "$PRIMARY_MARKER" 2>&1)
+   rc=$?
+   set -e
+   if [[ $rc -eq 0 || $output != *'UID and GID must both be non-root'* ]]; then
+      echo "root sandbox identity was not rejected (uid=$uid gid=$gid)" >&2
+      printf '%s\n' "$output" >&2
+      exit 1
+   fi
+   after=$(grep -c '^run -d ' "$PODMAN_LOG" || true)
+   if [[ $before != "$after" ]]; then
+      echo 'sandbox container was created before rejecting a root identity' >&2
+      exit 1
+   fi
+}
+
+assert_root_identity_rejected 0 985
+assert_root_identity_rejected 985 0
 
 # Mimic Podman's checkout bind mount at a different path. The linked-worktree
 # .git pointer still resolves because the admin/common directories are mounted
