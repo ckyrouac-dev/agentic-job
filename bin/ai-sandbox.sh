@@ -7,7 +7,7 @@ set -euo pipefail
 usage() {
    cat >&2 <<'EOF'
 Usage: ai-sandbox.sh SANDBOX_NAME [--herdr-primary-workspace-id ID]
-       [--herdr-primary-worktree-path PATH] [--herdr-worktree ID PATH SOURCE_REPO_ROOT ...]
+       [--herdr-primary-worktree-path PATH] [--herdr-worktree ID REPORTED_PATH MOUNT_PATH SOURCE_REPO_ROOT ...]
        [WORKTREE_PATH ...]
 
 Create and configure a detached Podman container. It does not start an agent
@@ -33,6 +33,7 @@ fi
 SUPPLIED_WORKTREE_PATHS=()
 HERDR_WORKSPACE_IDS=()
 HERDR_WORKTREE_PATHS=()
+HERDR_MOUNT_PATH_INPUTS=()
 HERDR_SOURCE_REPO_ROOTS=()
 HERDR_MOUNT_PATHS=()
 PRIMARY_WORKSPACE_ID=
@@ -55,12 +56,13 @@ while (($# > 0)); do
          shift 2
          ;;
       --herdr-worktree)
-         (($# >= 4)) || { echo 'Usage: --herdr-worktree WORKSPACE_ID PATH SOURCE_REPO_ROOT' >&2; exit 2; }
+         (($# >= 5)) || { echo 'Usage: --herdr-worktree WORKSPACE_ID REPORTED_PATH MOUNT_PATH SOURCE_REPO_ROOT' >&2; exit 2; }
          HERDR_WORKSPACE_IDS+=("$2")
          HERDR_WORKTREE_PATHS+=("$3")
-         HERDR_SOURCE_REPO_ROOTS+=("$4")
+         HERDR_MOUNT_PATH_INPUTS+=("$4")
+         HERDR_SOURCE_REPO_ROOTS+=("$5")
          HERDR_METADATA_SEEN=true
-         shift 4
+         shift 5
          ;;
       *)
          SUPPLIED_WORKTREE_PATHS+=("$1")
@@ -78,8 +80,9 @@ if [[ $HERDR_METADATA_SEEN == true ]]; then
    for i in "${!HERDR_WORKSPACE_IDS[@]}"; do
       workspace_id=${HERDR_WORKSPACE_IDS[$i]}
       worktree_path=${HERDR_WORKTREE_PATHS[$i]}
+      mount_path=${HERDR_MOUNT_PATH_INPUTS[$i]}
       source_repo_root=${HERDR_SOURCE_REPO_ROOTS[$i]}
-      if [[ -z $workspace_id || -z $worktree_path || -z $source_repo_root || $workspace_id == *[[:cntrl:]]* || $worktree_path == *[[:cntrl:]]* || $source_repo_root == *[[:cntrl:]]* ]]; then
+      if [[ -z $workspace_id || -z $worktree_path || -z $mount_path || -z $source_repo_root || $workspace_id == *[[:cntrl:]]* || $worktree_path == *[[:cntrl:]]* || $mount_path == *[[:cntrl:]]* || $source_repo_root == *[[:cntrl:]]* ]]; then
          echo 'Herdr ownership metadata contains an empty value or control character.' >&2
          exit 2
       fi
@@ -325,16 +328,17 @@ done
 if [[ $HERDR_METADATA_SEEN == true ]]; then
    for i in "${!HERDR_WORKTREE_PATHS[@]}"; do
       metadata_path=${HERDR_WORKTREE_PATHS[$i]}
+      mount_path=${HERDR_MOUNT_PATH_INPUTS[$i]}
       exact_worktree_mount=false
       for worktree in "${WORKTREE_PATHS[@]}"; do
-         [[ $metadata_path == "$worktree" ]] && exact_worktree_mount=true
+         [[ $mount_path == "$worktree" ]] && exact_worktree_mount=true
       done
-      if [[ $metadata_path != /* ]] || ! canonical_metadata_path=$(realpath -e -- "$metadata_path") || \
-         [[ $canonical_metadata_path != "$metadata_path" || $exact_worktree_mount != true ]]; then
-         echo "Herdr ownership path is not an exact mounted worktree path: $metadata_path" >&2
+      if [[ $metadata_path != /* || $mount_path != /* ]] || ! canonical_metadata_path=$(realpath -e -- "$metadata_path") || \
+         [[ $canonical_metadata_path != "$mount_path" || $exact_worktree_mount != true ]]; then
+         echo "Herdr ownership path does not resolve to an exact mounted worktree path: $metadata_path" >&2
          exit 2
       fi
-      HERDR_MOUNT_PATHS+=("$canonical_metadata_path")
+      HERDR_MOUNT_PATHS+=("$mount_path")
    done
 fi
 
