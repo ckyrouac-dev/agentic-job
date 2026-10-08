@@ -75,6 +75,9 @@ assert_sandbox_script_contains \
 assert_sandbox_script_contains \
    "if [[ \$SANDBOX_UID =~ ^0+\$ || \$SANDBOX_GID =~ ^0+\$ ]]; then" \
    'rejection of root sandbox UID and GID before container creation'
+assert_sandbox_script_contains \
+   "-c \"printf '%s:%s\\\\n' \\\"\\\$(id -u sandbox)\\\" \\\"\\\$(id -g sandbox)\\\"\"); then" \
+   'compact sandbox UID:GID identity preflight'
 if grep -Fq -- 'label=disable' "$SANDBOX_SCRIPT" || \
    grep -Fq -- 'relabel=private' "$SANDBOX_SCRIPT"; then
    echo 'ai-sandbox script must not disable SELinux labels or use private relabeling' >&2
@@ -123,7 +126,7 @@ if [[ $1 == pull ]]; then
    exit
 fi
 if [[ $1 == run && " $* " == *' --entrypoint '* ]]; then
-   printf '%s:%s' "${MOCK_SANDBOX_UID:-1000}" "${MOCK_SANDBOX_GID:-1000}"
+   printf '%s:%s\n' "${MOCK_SANDBOX_UID:-1000}" "${MOCK_SANDBOX_GID:-1000}"
 fi
 MOCK
 chmod +x "$MOCK_BIN/podman"
@@ -173,7 +176,7 @@ grep -Fq -- "src=$SIBLING_GITDIR,dst=$SIBLING_GITDIR,rw=true,relabel=shared" "$P
 grep -Fq -- "src=$COMMON_GITDIR,dst=$COMMON_GITDIR,rw=true,relabel=shared" "$PODMAN_LOG"
 grep -Fq -- "--userns=keep-id:uid=985,gid=985" "$PODMAN_LOG"
 grep -Fq -- "chown -R 985:985 /sandbox/.config/opencode" "$PODMAN_LOG"
-grep -Fq -- "run --rm --entrypoint /bin/sh $MOCK_IMAGE_ID -c id -u sandbox && printf \":\" && id -g sandbox" "$PODMAN_LOG"
+grep -Fq -- "run --rm --entrypoint /bin/sh $MOCK_IMAGE_ID -c printf '%s:%s\\n' \"\$(id -u sandbox)\" \"\$(id -g sandbox)\"" "$PODMAN_LOG"
 if ! grep -F -- 'run -d ' "$PODMAN_LOG" | grep -Fq -- "$MOCK_IMAGE_ID"; then
    echo 'main sandbox container did not use the resolved immutable image ID' >&2
    exit 1
@@ -247,7 +250,7 @@ output=$(env -u AI_SANDBOX_WORKTREE_ROOT AGENT_VAULT_TOKEN="$TOKEN_SENTINEL" \
    --worktree primary "$PRIMARY_WORKTREE" "$SOURCE_REPO" "$PRIMARY_MARKER" 2>&1)
 prefix_log=$(tail -n "+$((prefix_log_start + 1))" "$PODMAN_LOG")
 if ! grep -F -- 'run --rm --entrypoint /bin/sh ' <<<"$prefix_log" | \
-   grep -Fq -- " $MOCK_IMAGE_ID -c id -u sandbox"; then
+   grep -Fq -- " $MOCK_IMAGE_ID -c printf '%s:%s\\n' \"\$(id -u sandbox)\" \"\$(id -g sandbox)\""; then
    echo 'prefixed Podman image ID was not normalized before identity preflight' >&2
    exit 1
 fi

@@ -331,7 +331,7 @@ else
 fi
 
 if ! SANDBOX_IDENTITY=$(podman_without_secrets run --rm --entrypoint /bin/sh \
-   "$SANDBOX_IMAGE_ID" -c 'id -u sandbox && printf ":" && id -g sandbox'); then
+   "$SANDBOX_IMAGE_ID" -c "printf '%s:%s\\n' \"\$(id -u sandbox)\" \"\$(id -g sandbox)\""); then
    echo 'Cannot determine the sandbox user numeric UID:GID from the resolved image.' >&2
    exit 1
 fi
