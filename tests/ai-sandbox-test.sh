@@ -213,8 +213,20 @@ assert_rejected_without_podman 'does not match the exact worktree Git administra
    --herdr-primary-workspace-id ws-primary \
    --herdr-primary-worktree-path "$LINKED_REPORTED_PATH" \
    --herdr-worktree ws-primary "$LINKED_REPORTED_PATH" "$LINKED_WORKTREE" "$HOME_TEST/projects/repo" \
-   --herdr-owner-marker "$SIBLING_MARKER" "$LINKED_SESSION_ID" \
+    --herdr-owner-marker "$SIBLING_MARKER" "$LINKED_SESSION_ID" \
+    "$LINKED_WORKTREE"
+
+# Marker contents must be exactly 32 lowercase hex bytes plus one newline.
+# A matching first line followed by extra bytes must not reach Podman.
+printf 'trailing-content' >> "$LINKED_MARKER"
+assert_rejected_without_podman 'does not match the exact worktree Git administrative directory' trailing-marker \
+   --herdr-primary-workspace-id ws-primary \
+   --herdr-primary-worktree-path "$LINKED_REPORTED_PATH" \
+   --herdr-worktree ws-primary "$LINKED_REPORTED_PATH" "$LINKED_WORKTREE" "$HOME_TEST/projects/repo" \
+   --herdr-owner-marker "$LINKED_MARKER" "$LINKED_SESSION_ID" \
    "$LINKED_WORKTREE"
+printf '%s\n' "$LINKED_SESSION_ID" > "$LINKED_MARKER"
+
 before=$(wc -l < "$PODMAN_LOG")
 set +e
 output=$(env -u AGENT_VAULT_TOKEN -u AI_SANDBOX_WORKTREE_ROOT \

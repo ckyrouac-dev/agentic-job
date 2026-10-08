@@ -371,9 +371,9 @@ if [[ $HERDR_METADATA_SEEN == true ]]; then
          fi
          expected_marker="$worktree_gitdir/.herdr-sessionizer-owner"
          if [[ $marker_path != "$expected_marker" || -L $marker_path || ! -f $marker_path ]] || \
-            ! marker_size=$(stat -c '%s' -- "$marker_path") || \
-            [[ ! $marker_size =~ ^[0-9]+$ || $marker_size -gt 64 ]] || \
-            ! IFS= read -r marker_contents < "$marker_path" || [[ $marker_contents != "$session_id" ]]; then
+             ! marker_size=$(stat -c '%s' -- "$marker_path") || \
+             [[ ! $marker_size =~ ^[0-9]+$ || $marker_size != 33 ]] || \
+             ! IFS= read -r marker_contents < "$marker_path" || [[ $marker_contents != "$session_id" ]]; then
             echo "Herdr owner marker does not match the exact worktree Git administrative directory: $metadata_path" >&2
             exit 2
          fi
