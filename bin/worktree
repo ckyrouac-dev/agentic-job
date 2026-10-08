@@ -165,14 +165,30 @@ if [ -z "$PROJECT" ]; then
 fi
 
 if [ "$DELETE" = true ]; then
+    worktree_path="$HOME/worktrees/$PROJECT/$WORKTREE"
+
+    # Sessionizer-managed checkouts use a different layout and must not be
+    # removed by this legacy helper, even if its path matches the old layout.
+    if [ -d "$worktree_path" ]; then
+        if ! worktree_gitdir=$(git -C "$worktree_path" rev-parse --absolute-git-dir 2>/dev/null); then
+            echo "Error: Refusing to remove '$worktree_path': could not verify its Git directory." >&2
+            exit 1
+        fi
+
+        if [[ -e "$worktree_gitdir/.herdr-sessionizer-owner" || -L "$worktree_gitdir/.herdr-sessionizer-owner" ]]; then
+            echo "Error: Refusing to remove '$worktree_path': it is owned by Herdr sessionizer (.herdr-sessionizer-owner marker found)." >&2
+            exit 1
+        fi
+    fi
+
     # Delete tmux session if it exists
     if tmux has-session -t "$PROJECT/$WORKTREE" 2>/dev/null; then
         tmux kill-session -t "$PROJECT/$WORKTREE"
     fi
     
     # Delete git worktree if it exists
-    if [ -d "$HOME/worktrees/$PROJECT/$WORKTREE" ]; then
-        git worktree remove --force "$HOME/worktrees/$PROJECT/$WORKTREE"
+    if [ -d "$worktree_path" ]; then
+        git worktree remove --force "$worktree_path"
     fi
 else
     # Create git worktree
