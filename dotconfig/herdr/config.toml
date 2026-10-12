@@ -159,6 +159,11 @@ width = "90%"
 height = "90%" 
 
 [[keys.command]]
+key = "prefix+n"
+type = "plugin_action"
+command = "herdr-sessionizer.new"
+
+[[keys.command]]
 key = "alt+x"
 description = "Focus pane 1 and toggle zoom"
 type = "plugin_action"

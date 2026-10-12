@@ -1,5 +1,95 @@
 [
   {
+    "plugin_id": "herdr-sessionizer",
+    "name": "Herdr Sessionizer",
+    "version": "0.1.0",
+    "min_herdr_version": "0.9.3",
+    "description": "Search and create local Herdr workspaces",
+    "manifest_path": "/home/ckyrouac/projects/herdr-sessionizer/herdr-plugin.toml",
+    "plugin_root": "/home/ckyrouac/projects/herdr-sessionizer",
+    "enabled": true,
+    "platforms": [
+      "linux"
+    ],
+    "build": [
+      {
+        "command": [
+          "cargo",
+          "build",
+          "--release"
+        ]
+      }
+    ],
+    "startup": [
+      {
+        "command": [
+          "./target/release/herdr-sessionizer",
+          "retry-cleanup"
+        ]
+      }
+    ],
+    "actions": [
+      {
+        "id": "new",
+        "title": "Create a new session",
+        "contexts": [
+          "workspace"
+        ],
+        "command": [
+          "./target/release/herdr-sessionizer",
+          "new-session"
+        ]
+      },
+      {
+        "id": "open",
+        "title": "Open workspace and agent picker",
+        "contexts": [
+          "workspace"
+        ],
+        "command": [
+          "./target/release/herdr-sessionizer",
+          "open"
+        ]
+      }
+    ],
+    "events": [
+      {
+        "on": "workspace.closed",
+        "command": [
+          "./target/release/herdr-sessionizer",
+          "cleanup-workspace-closed"
+        ]
+      }
+    ],
+    "panes": [
+      {
+        "id": "new-session",
+        "title": "New Herdr Session",
+        "placement": "popup",
+        "width": "80%",
+        "height": 24,
+        "command": [
+          "./target/release/herdr-sessionizer",
+          "new-session-ui"
+        ]
+      },
+      {
+        "id": "picker",
+        "title": "Herdr Sessionizer",
+        "placement": "popup",
+        "width": "80%",
+        "height": 24,
+        "command": [
+          "./target/release/herdr-sessionizer",
+          "ui"
+        ]
+      }
+    ],
+    "source": {
+      "kind": "local"
+    }
+  },
+  {
     "plugin_id": "local.toggle-panes",
     "name": "Toggle Panes",
     "version": "0.1.0",
