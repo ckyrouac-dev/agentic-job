@@ -127,15 +127,6 @@
     "summary": {
       "model": "openai/gpt-6-luna-fast"
     },
-    "reviewer": {
-      "description": "Code reviewer",
-      "mode": "subagent",
-      "model": "openai/gpt-6-luna-pro",
-      "permission": {
-        "edit": "deny",
-        "bash": "deny"
-      }
-    },
     "general": {
       "description": "General-purpose subagent",
       "mode": "subagent",
