@@ -53,8 +53,8 @@ vim.keymap.set("n", "q", smart_close, { silent = true, desc = "Smart close" })
 vim.keymap.set("n", "<M-w>", smart_close, { silent = true, desc = "Close current buffer" })
 
 -- Buffer navigation keybinds
-vim.keymap.set("n", "<C-M-[>", ":bp<cr>", { silent = true, desc = "Left buffer" })
-vim.keymap.set("n", "<C-M-]>", ":bn<cr>", { silent = true, desc = "Right buffer" })
+vim.keymap.set("n", "<M-{>", ":bp<cr>", { silent = true, desc = "Left buffer" })
+vim.keymap.set("n", "<M-}>", ":bn<cr>", { silent = true, desc = "Right buffer" })
 vim.keymap.set("n", "W", ":Bdelete other<cr>", { silent = true, desc = "Close other buffers" })
 vim.keymap.set("n", "<M-C-W>", ":SmartQCloseSplits<cr>", { silent = true, desc = "Close other splits" })
 
