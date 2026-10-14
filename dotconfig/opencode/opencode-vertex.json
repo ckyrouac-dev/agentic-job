@@ -1,0 +1,209 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "openai/gpt-6-luna",
+  "provider": {
+    "openai": {
+      "models": {
+        "gpt-6-luna": {
+          "limit": {
+            "context": 200000,
+            "output": 8192
+          }
+        },
+        "gpt-6-luna-fast": {
+          "limit": {
+            "context": 200000,
+            "output": 8192
+          }
+        },
+        "gpt-6-luna-pro": {
+          "limit": {
+            "context": 200000,
+            "output": 16384
+          }
+        },
+        "gpt-6-terra": {
+          "limit": {
+            "context": 200000,
+            "output": 16384
+          }
+        },
+        "gpt-6-terra-fast": {
+          "limit": {
+            "context": 200000,
+            "output": 16384
+          }
+        },
+        "gpt-6-terra-pro": {
+          "limit": {
+            "context": 200000,
+            "output": 32768
+          }
+        },
+        "gpt-6-sol": {
+          "limit": {
+            "context": 200000,
+            "output": 32768
+          }
+        },
+        "gpt-6-sol-fast": {
+          "limit": {
+            "context": 200000,
+            "output": 32768
+          }
+        },
+        "gpt-6-sol-pro": {
+          "limit": {
+            "context": 200000,
+            "output": 65536
+          }
+        }
+      }
+    },
+    "google-vertex": {
+      "models": {
+        "gemini-3.7-flash": {
+          "limit": {
+            "context": 200000,
+            "output": 32000
+          }
+        },
+        "gemini-3.5-flash-lite": {
+          "limit": {
+            "context": 200000,
+            "output": 32000
+          }
+        },
+        "gemini-3.1-pro-preview": {
+          "limit": {
+            "context": 500000,
+            "output": 32000
+          }
+        }
+      }
+    },
+    "google-vertex-anthropic": {
+      "npm": "@ai-sdk/google-vertex/anthropic",
+      "models": {
+        "claude-sonnet-5@default": {
+          "limit": {
+            "context": 200000,
+            "output": 8192
+          }
+        },
+        "claude-opus-4-8@default": {
+          "limit": {
+            "context": 200000,
+            "output": 4096
+          }
+        },
+        "claude-opus-4-6@default": {
+          "limit": {
+            "context": 200000,
+            "output": 4096
+          }
+        }
+      }
+    }
+  },
+  "agent": {
+    "build": {
+      "prompt": "For non-trivial tasks, first use @architect to draft an implementation plan or sketch, then dispatch @general subagents to implement and verify the result. If the task is extremely complex, use @architect-heavy. Only use @architect-heavy for very complex tasks. Have another @general subagent review the work before considering the task complete. Always use @explore when reading code."
+    },
+    "plan": {
+      "model": "openai/gpt-6-sol"
+    },
+    "explore": {
+      "description": "Fast read-only codebase exploration.",
+      "mode": "subagent",
+      "model": "openai/gpt-6-luna-fast"
+    },
+    "compaction": {
+      "model": "openai/gpt-6-luna"
+    },
+    "title": {
+      "model": "openai/gpt-6-luna-fast"
+    },
+    "summary": {
+      "model": "openai/gpt-6-luna-fast"
+    },
+    "general": {
+      "description": "General-purpose subagent",
+      "mode": "subagent",
+      "model": "openai/gpt-6-luna-pro"
+    },
+    "architect": {
+      "description": "Architect for hard problems: planning, design, complex debugging, architectural decisions, tricky refactors",
+      "mode": "subagent",
+      "model": "openai/gpt-6-sol",
+      "color": "warning"
+    },
+    "architect-heavy": {
+      "description": "Architect for extremely complex problems that cross multiple complex code bases, features, systems",
+      "mode": "subagent",
+      "model": "openai/gpt-6-sol-pro",
+      "color": "warning"
+    }
+  },
+  "permission": {
+    "*": "allow",
+    "bash": {
+      "*": "ask",
+      "git *": "allow",
+      "git push*": "ask",
+      "pytest*": "allow",
+      "cargo test*": "allow",
+      "npm test*": "allow"
+    },
+    "read": {
+      "*": "allow",
+      "*.env*": "deny",
+      "**/secrets/**": "deny",
+      "~/.ssh/**": "deny",
+      "~/.aws/**": "deny"
+    },
+    "websearch": "ask",
+    "webfetch": "ask",
+    "rm *": "ask",
+    "gh": "ask",
+    "glab": "ask"
+  },
+  "autoupdate": true,
+  "share": "disabled",
+  "mcp": {
+    "jira": {
+      "type": "remote",
+      "url": "https://mcp.atlassian.com/v1/mcp/authv2",
+      "enabled": true
+    }
+  },
+  "skills": {
+    "paths": [
+      "/sandbox/bootc-team-operations/agent-skills/skills",
+      "~/projects/bootc-team-operations/agent-skills/skills",
+      "~/.config/opencode/skills"
+    ]
+  },
+  "command": {
+    "backport": {
+      "description": "Backport upstream commits to CentOS Stream or RHEL dist-git packages",
+      "template": "Use the backport skill to backport an upstream commit or PR to a dist-git package. $ARGUMENTS"
+    },
+    "rebase": {
+      "description": "Rebase an upstream release into CentOS Stream or RHEL dist-git packages",
+      "template": "Use the rebase skill to perform a full end-to-end rebase of an upstream package release into CentOS Stream or RHEL dist-git. $ARGUMENTS"
+    },
+    "triage": {
+      "description": "Triage incoming Jira tickets - classify issue type, detect duplicates, recommend priority and metadata",
+      "template": "Use the intake-triage skill to classify and assess this Jira ticket for the Bootc team. $ARGUMENTS"
+    },
+    "jira-policy": {
+      "description": "Enforce Bootc team Jira policy for all ticket operations",
+      "template": "Use the jira-policy skill to enforce Bootc team standards for this Jira operation. $ARGUMENTS"
+    },
+    "jira-setup": {
+      "description": "Configure Atlassian Jira MCP tools for Red Hat Jira access",
+      "template": "Use the jira-setup skill to configure Jira MCP connectivity for Bootc team workflows."
+    }
+  }
+}
