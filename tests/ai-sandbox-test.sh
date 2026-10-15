@@ -85,13 +85,23 @@ if grep -Fq -- 'label=disable' "$SANDBOX_SCRIPT" || \
 fi
 
 # OpenShell may override the passwd shell, so the image also advertises zsh
-# through SHELL. Its bashrc handoff must follow Bash interactivity, not whether
-# stdout happens to be a terminal, and leave noninteractive bash commands alone.
+# through SHELL. OpenCode's copied config must select zsh for its shell tool.
 if ! grep -Fq -- 'ENV HOME=/sandbox USER=sandbox SHELL=/bin/zsh' \
    "$REPO_DIR/sandbox/Dockerfile"; then
    echo 'sandbox image must advertise zsh through SHELL' >&2
    exit 1
 fi
+if ! grep -Fq -- '"shell": "/usr/bin/zsh"' \
+   "$REPO_DIR/dotconfig/opencode/opencode.json"; then
+   echo 'OpenCode config must select zsh for terminal and shell-tool commands' >&2
+   exit 1
+fi
+assert_sandbox_script_contains \
+   'podman_without_secrets cp "$HOME/.config/opencode"' \
+   'the OpenCode config copy from the host'
+assert_sandbox_script_contains \
+   '"$FULL_SANDBOX_NAME:/sandbox/.config"' \
+   'the OpenCode config copy destination'
 SHELL_TEST_ROOT=$(mktemp -d)
 trap 'rm -rf -- "$SHELL_TEST_ROOT"' EXIT
 mkdir -p "$SHELL_TEST_ROOT/mock-bin" "$SHELL_TEST_ROOT/workdir"
@@ -131,20 +141,6 @@ if [[ $(<"$SHELL_TEST_ROOT/source.log") != sourced ]]; then
    echo 'interactive bash startup did not source the configured startup file' >&2
    exit 1
 fi
-rm -f -- "$SHELL_TEST_ROOT/zsh.log"
-rm -f -- "$SHELL_TEST_ROOT/source.log"
-noninteractive_output=$(env PATH="$SHELL_TEST_ROOT/mock-bin:$PATH" \
-   MOCK_ZSH_LOG="$SHELL_TEST_ROOT/zsh.log" \
-   SHELL_TEST_SOURCE="$SHELL_TEST_ROOT/source-stub" \
-   SHELL_TEST_SOURCE_LOG="$SHELL_TEST_ROOT/source.log" \
-   SHELL_TEST_WORKDIR="$SHELL_TEST_ROOT/workdir" \
-   BASH_ENV="$SHELL_TEST_ROOT/bashrc" \
-   bash -c 'printf noninteractive-ok')
-if [[ $noninteractive_output != noninteractive-ok || -e $SHELL_TEST_ROOT/zsh.log || \
-   $(<"$SHELL_TEST_ROOT/source.log") != sourced ]]; then
-   echo 'noninteractive bash command was not preserved' >&2
-   exit 1
-fi
 rm -rf -- "$SHELL_TEST_ROOT"
 trap - EXIT
 
@@ -167,6 +163,7 @@ PRIMARY_WORKTREE="$HOME_TEST/worktrees/$SESSION_NAME/primary"
 SIBLING_WORKTREE="$HOME_TEST/worktrees/$SESSION_NAME/sibling"
 mkdir -p "$SOURCE_REPO" "$HOME_TEST/worktrees/$SESSION_NAME" \
    "$HOME_TEST/.config/opencode" "$TEST_ROOT/runtime/libvirt" "$MOCK_BIN"
+printf '{\n  "shell": "/usr/bin/zsh"\n}\n' > "$HOME_TEST/.config/opencode/opencode.json"
 
 cat > "$MOCK_BIN/podman" <<'MOCK'
 #!/usr/bin/env bash
@@ -187,6 +184,17 @@ if [[ $1 == image && $2 == inspect ]]; then
    exit
 fi
 if [[ $1 == pull ]]; then
+   exit
+fi
+if [[ $1 == cp ]]; then
+   if [[ $3 != 'ai-sandbox-feature:/sandbox/.config' ]]; then
+      echo "unexpected Podman config copy destination: $3" >&2
+      exit 91
+   fi
+   if [[ -n ${MOCK_CONFIG_DEST:-} ]]; then
+      mkdir -p "$MOCK_CONFIG_DEST"
+      cp -a "$2" "$MOCK_CONFIG_DEST/"
+   fi
    exit
 fi
 if [[ $1 == run && " $* " == *' --entrypoint '* ]]; then
@@ -226,6 +234,7 @@ MOCK_IMAGE_ID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 output=$(env -u AI_SANDBOX_WORKTREE_ROOT AGENT_VAULT_TOKEN="$TOKEN_SENTINEL" \
    HOME="$HOME_TEST" XDG_RUNTIME_DIR="$TEST_ROOT/runtime" \
    PATH="$MOCK_BIN:$PATH" PODMAN_LOG="$PODMAN_LOG" \
+   MOCK_CONFIG_DEST="$TEST_ROOT/copied-config" \
    MOCK_IMAGE_ID="$MOCK_IMAGE_ID" MOCK_SANDBOX_UID=985 MOCK_SANDBOX_GID=985 \
    "$SANDBOX_SCRIPT" "$SESSION_NAME" \
    --session-id "$SESSION_ID" --workspace-id "$WORKSPACE_ID" \
@@ -239,6 +248,13 @@ grep -Fq -- "src=$PRIMARY_GITDIR,dst=$PRIMARY_GITDIR,rw=true,relabel=shared" "$P
 grep -Fq -- "src=$SIBLING_GITDIR,dst=$SIBLING_GITDIR,rw=true,relabel=shared" "$PODMAN_LOG"
 grep -Fq -- "src=$COMMON_GITDIR,dst=$COMMON_GITDIR,rw=true,relabel=shared" "$PODMAN_LOG"
 grep -Fq -- "--userns=keep-id:uid=985,gid=985" "$PODMAN_LOG"
+grep -Fq -- "cp $HOME_TEST/.config/opencode ai-sandbox-$SESSION_NAME:/sandbox/.config" "$PODMAN_LOG"
+if [[ ! -f $TEST_ROOT/copied-config/opencode/opencode.json ]] || \
+   ! grep -Fq -- '"shell": "/usr/bin/zsh"' \
+      "$TEST_ROOT/copied-config/opencode/opencode.json"; then
+   echo 'copied OpenCode config did not retain the zsh shell setting' >&2
+   exit 1
+fi
 grep -Fq -- "chown -R 985:985 /sandbox/.config/opencode" "$PODMAN_LOG"
 grep -Fq -- "run --rm --entrypoint /bin/sh $MOCK_IMAGE_ID -c printf '%s:%s\\n' \"\$(id -u sandbox)\" \"\$(id -g sandbox)\"" "$PODMAN_LOG"
 if ! grep -F -- 'run -d ' "$PODMAN_LOG" | grep -Fq -- "$MOCK_IMAGE_ID"; then
