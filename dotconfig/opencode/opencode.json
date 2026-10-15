@@ -1,115 +1,30 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "model": "openai/gpt-6-luna",
-  "provider": {
-    "enmaas": {
-      "settings": { "baseURL": "https://api.enmaas.devshift.net/v1" },
-      "env": ["ENMAAS_KEY"]
-    },
-    "openai": {
-      "models": {
-        "gpt-6-luna": {
-          "limit": {
-            "context": 200000,
-            "output": 8192
-          }
+  "model": "enmaas/rits/zai-org/glm-5-3",
+  "providers": {
+      "enmaas": {
+        "name": "EnMaaS",
+        "env": ["ENMAAS_KEY"],
+        "package": "@opencode/ai/providers/openai-compatible",
+        "settings": {
+          "baseURL": "https://api.enmaas.devshift.net/v1"
         },
-        "gpt-6-luna-fast": {
-          "limit": {
-            "context": 200000,
-            "output": 8192
-          }
-        },
-        "gpt-6-luna-pro": {
-          "limit": {
-            "context": 200000,
-            "output": 16384
-          }
-        },
-        "gpt-6-terra": {
-          "limit": {
-            "context": 200000,
-            "output": 16384
-          }
-        },
-        "gpt-6-terra-fast": {
-          "limit": {
-            "context": 200000,
-            "output": 16384
-          }
-        },
-        "gpt-6-terra-pro": {
-          "limit": {
-            "context": 200000,
-            "output": 32768
-          }
-        },
-        "gpt-6-sol": {
-          "limit": {
-            "context": 200000,
-            "output": 32768
-          }
-        },
-        "gpt-6-sol-fast": {
-          "limit": {
-            "context": 200000,
-            "output": 32768
-          }
-        },
-        "gpt-6-sol-pro": {
-          "limit": {
-            "context": 200000,
-            "output": 65536
+        "models": {
+          "rits/zai-org/glm-5-3": {
+            "name": "GLM 5.3",
+            "limit": { "context": 1000000, "output": 65536 }
           }
         }
+      },
+      "openai": {
+        "env": ["ENMAAS_KEY"],
+        "settings": { "baseURL": "https://api.enmaas.devshift.net/v1" }
+      },
+      "anthropic": {
+        "env": ["ENMAAS_KEY"],
+        "settings": { "baseURL": "https://api.enmaas.devshift.net/v1" }
       }
     },
-    "google-vertex": {
-      "models": {
-        "gemini-3.7-flash": {
-          "limit": {
-            "context": 200000,
-            "output": 32000
-          }
-        },
-        "gemini-3.5-flash-lite": {
-          "limit": {
-            "context": 200000,
-            "output": 32000
-          }
-        },
-        "gemini-3.1-pro-preview": {
-          "limit": {
-            "context": 500000,
-            "output": 32000
-          }
-        }
-      }
-    },
-    "google-vertex-anthropic": {
-      "npm": "@ai-sdk/google-vertex/anthropic",
-      "models": {
-        "claude-sonnet-5@default": {
-          "limit": {
-            "context": 200000,
-            "output": 8192
-          }
-        },
-        "claude-opus-4-8@default": {
-          "limit": {
-            "context": 200000,
-            "output": 4096
-          }
-        },
-        "claude-opus-4-6@default": {
-          "limit": {
-            "context": 200000,
-            "output": 4096
-          }
-        }
-      }
-    }
-  },
   "agent": {
     "build": {
       "prompt": "For non-trivial tasks, first use @architect to draft an implementation plan or sketch, then dispatch @general subagents to implement and verify the result. If the task is extremely complex, use @architect-heavy. Only use @architect-heavy for very complex tasks. Have another @general subagent review the work before considering the task complete. Always use @explore when reading code."
@@ -120,21 +35,21 @@
     "explore": {
       "description": "Fast read-only codebase exploration.",
       "mode": "subagent",
-      "model": "openai/gpt-6-luna-fast"
+      "model": "openai/gpt-6-luna"
     },
     "compaction": {
       "model": "openai/gpt-6-luna"
     },
     "title": {
-      "model": "openai/gpt-6-luna-fast"
+      "model": "openai/gpt-6-luna"
     },
     "summary": {
-      "model": "openai/gpt-6-luna-fast"
+      "model": "openai/gpt-6-luna"
     },
     "general": {
       "description": "General-purpose subagent",
       "mode": "subagent",
-      "model": "openai/gpt-6-luna-pro"
+      "model": "openai/gpt-6-luna"
     },
     "architect": {
       "description": "Architect for hard problems: planning, design, complex debugging, architectural decisions, tricky refactors",
@@ -145,7 +60,7 @@
     "architect-heavy": {
       "description": "Architect for extremely complex problems that cross multiple complex code bases, features, systems",
       "mode": "subagent",
-      "model": "openai/gpt-6-sol-pro",
+      "model": "openai/gpt-6-sol",
       "color": "warning"
     }
   },
