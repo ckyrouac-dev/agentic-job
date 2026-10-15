@@ -84,6 +84,70 @@ if grep -Fq -- 'label=disable' "$SANDBOX_SCRIPT" || \
    exit 1
 fi
 
+# OpenShell may override the passwd shell, so the image also advertises zsh
+# through SHELL. Its bashrc handoff must follow Bash interactivity, not whether
+# stdout happens to be a terminal, and leave noninteractive bash commands alone.
+if ! grep -Fq -- 'ENV HOME=/sandbox USER=sandbox SHELL=/bin/zsh' \
+   "$REPO_DIR/sandbox/Dockerfile"; then
+   echo 'sandbox image must advertise zsh through SHELL' >&2
+   exit 1
+fi
+SHELL_TEST_ROOT=$(mktemp -d)
+trap 'rm -rf -- "$SHELL_TEST_ROOT"' EXIT
+mkdir -p "$SHELL_TEST_ROOT/mock-bin" "$SHELL_TEST_ROOT/workdir"
+cat > "$SHELL_TEST_ROOT/mock-bin/zsh" <<'MOCK'
+#!/usr/bin/env bash
+printf '%s\n' "$*" > "$MOCK_ZSH_LOG"
+MOCK
+chmod +x "$SHELL_TEST_ROOT/mock-bin/zsh"
+cat > "$SHELL_TEST_ROOT/source-stub" <<'STUB'
+printf 'sourced\n' >> "$SHELL_TEST_SOURCE_LOG"
+STUB
+# Replace only the image-specific source and working-directory paths so this
+# test can exercise the checked-in startup logic on the host. Keep the source
+# command in place and point it at a temporary stub to exercise the full flow.
+sed \
+   -e 's|^source /sandbox/dotfiles/bashrc$|source "$SHELL_TEST_SOURCE"|' \
+   -e 's|cd /sandbox|cd "$SHELL_TEST_WORKDIR"|' \
+   "$REPO_DIR/sandbox/bashrc" > "$SHELL_TEST_ROOT/bashrc"
+if ! env PATH="$SHELL_TEST_ROOT/mock-bin:$PATH" \
+   MOCK_ZSH_LOG="$SHELL_TEST_ROOT/zsh.log" \
+   SHELL_TEST_SOURCE="$SHELL_TEST_ROOT/source-stub" \
+   SHELL_TEST_SOURCE_LOG="$SHELL_TEST_ROOT/source.log" \
+   SHELL_TEST_WORKDIR="$SHELL_TEST_ROOT/workdir" \
+   bash --noprofile --rcfile "$SHELL_TEST_ROOT/bashrc" -i -c true \
+   >"$SHELL_TEST_ROOT/interactive.stdout" \
+   2>"$SHELL_TEST_ROOT/interactive.stderr"; then
+   echo 'interactive bash startup failed' >&2
+   cat "$SHELL_TEST_ROOT/interactive.stderr" >&2
+   exit 1
+fi
+if [[ ! -f $SHELL_TEST_ROOT/zsh.log ]] || \
+   [[ $(<"$SHELL_TEST_ROOT/zsh.log") != '-l -i' ]]; then
+   echo 'interactive bash without a PTY did not hand off to interactive zsh' >&2
+   exit 1
+fi
+if [[ $(<"$SHELL_TEST_ROOT/source.log") != sourced ]]; then
+   echo 'interactive bash startup did not source the configured startup file' >&2
+   exit 1
+fi
+rm -f -- "$SHELL_TEST_ROOT/zsh.log"
+rm -f -- "$SHELL_TEST_ROOT/source.log"
+noninteractive_output=$(env PATH="$SHELL_TEST_ROOT/mock-bin:$PATH" \
+   MOCK_ZSH_LOG="$SHELL_TEST_ROOT/zsh.log" \
+   SHELL_TEST_SOURCE="$SHELL_TEST_ROOT/source-stub" \
+   SHELL_TEST_SOURCE_LOG="$SHELL_TEST_ROOT/source.log" \
+   SHELL_TEST_WORKDIR="$SHELL_TEST_ROOT/workdir" \
+   BASH_ENV="$SHELL_TEST_ROOT/bashrc" \
+   bash -c 'printf noninteractive-ok')
+if [[ $noninteractive_output != noninteractive-ok || -e $SHELL_TEST_ROOT/zsh.log || \
+   $(<"$SHELL_TEST_ROOT/source.log") != sourced ]]; then
+   echo 'noninteractive bash command was not preserved' >&2
+   exit 1
+fi
+rm -rf -- "$SHELL_TEST_ROOT"
+trap - EXIT
+
 if [[ ! -c /dev/fuse || ! -r /dev/fuse || ! -w /dev/fuse ]]; then
    echo 'SKIP: ai-sandbox integration tests require accessible /dev/fuse' >&2
    exit 0

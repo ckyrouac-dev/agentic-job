@@ -1,2 +1,2 @@
 source /sandbox/dotfiles/bashrc
-[ -z "$ZSH_VERSION" ] && [ -t 1 ] && cd /sandbox && exec zsh -l
+[ -z "$ZSH_VERSION" ] && [[ $- == *i* ]] && cd /sandbox && exec zsh -l -i

@@ -184,7 +184,7 @@ COPY --chmod=755 sandbox/entrypoint.sh /entrypoint.sh
 
 COPY --from=infisical/agent-vault:latest /usr/local/bin/agent-vault /usr/local/bin/agent-vault
 
-ENV HOME=/sandbox USER=sandbox
+ENV HOME=/sandbox USER=sandbox SHELL=/bin/zsh
 WORKDIR /sandbox
 USER sandbox
 
