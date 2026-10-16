@@ -106,10 +106,10 @@ COPY --chown=sandbox:sandbox . /sandbox/dotfiles/
 RUN HOME=/sandbox su -s /bin/bash sandbox -c '\
     git clone --recursive https://github.com/sorin-ionescu/prezto.git /sandbox/.zprezto && \
     ln -s /sandbox/.zprezto/runcoms/zshenv /sandbox/.zshenv && \
-    ln -s /sandbox/.zprezto/runcoms/zprofile /sandbox/.zprofile && \
+    ln -sf /sandbox/.zprezto/runcoms/zprofile /sandbox/.zprofile && \
     ln -s /sandbox/.zprezto/runcoms/zlogin /sandbox/.zlogin && \
     ln -s /sandbox/.zprezto/runcoms/zlogout /sandbox/.zlogout && \
-    ln -s /sandbox/dotfiles/zshrc /sandbox/.zshrc && \
+    ln -sf /sandbox/dotfiles/zshrc /sandbox/.zshrc && \
     ln -s /sandbox/dotfiles/p10k.zsh /sandbox/.p10k.zsh && \
     ln -s /sandbox/dotfiles/zpreztorc /sandbox/.zpreztorc && \
     touch /sandbox/.local.rc'
