@@ -15,8 +15,10 @@ contains the `ai-sandbox` tag; it exists only as a registry tag.
 `bin/ai-sandbox.sh` depends on specifics of this image:
 
 - `sandbox` user, uid/gid 1000, home `/sandbox`; container runs as it
-- `/sandbox/.local/run/libvirt/session.sock` — host user-session libvirt
-  socket is bind-mounted here
+- `/sandbox/.local/run/libvirt/session.sock` — when a safe host user-session
+  libvirt socket is available, it is bind-mounted here read-only and selected
+  with `LIBVIRT_DEFAULT_URI`. Libvirt is optional; without a safe socket, the
+  launcher creates and sets up the sandbox without the URI or mount.
 - `/usr/local/bin/agent-vault` — talks to `AGENT_VAULT_ADDR` on the host
 - nested rootless Podman: fuse-overlayfs storage, setuid newuidmap/newgidmap
 - `ENTRYPOINT /entrypoint.sh`, `CMD sleep infinity`

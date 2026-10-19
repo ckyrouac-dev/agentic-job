@@ -250,50 +250,44 @@ if [[ ! -c /dev/fuse || ! -r /dev/fuse || ! -w /dev/fuse ]]; then
    exit 1
 fi
 
-if [[ -z ${XDG_RUNTIME_DIR:-} ]]; then
-   echo "Cannot find the host user-session libvirt socket: XDG_RUNTIME_DIR is not set. Start user-session libvirt and retry." >&2
-   exit 1
-fi
+is_safe_libvirt_directory() {
+   local directory=$1 metadata owner mode
+   [[ -d $directory && ! -L $directory ]] || return 1
+   metadata=$(stat -c '%u %a' -- "$directory" 2>/dev/null) || return 1
+   read -r owner mode <<< "$metadata"
+   [[ $owner == "$HOST_UID" && $mode =~ ^[0-7]{1,4}$ ]] || return 1
+   (( (8#$mode & 0022) == 0 ))
+}
 
-if ! HOST_RUNTIME_DIR=$(realpath -e -- "$XDG_RUNTIME_DIR") || [[ ! -d $HOST_RUNTIME_DIR ]]; then
-   echo "Cannot resolve XDG_RUNTIME_DIR to a directory: $XDG_RUNTIME_DIR" >&2
-   exit 1
-fi
-LIBVIRT_DIR="$HOST_RUNTIME_DIR/libvirt"
-if ! canonical_libvirt_dir=$(realpath -e -- "$LIBVIRT_DIR") || \
-   [[ ! -d $canonical_libvirt_dir || $canonical_libvirt_dir != "$LIBVIRT_DIR" ]]; then
-   echo "Cannot use the user-session libvirt directory: $LIBVIRT_DIR (it must be a real directory, not a symlink)." >&2
-   exit 1
-fi
-
-HOST_UID=$(id -u)
 LIBVIRT_SOCKET=
-for socket_name in virtqemud-sock libvirt-sock; do
-   socket_candidate="$LIBVIRT_DIR/$socket_name"
-   if [[ -S $socket_candidate && ! -L $socket_candidate ]]; then
-      if ! socket_uid=$(stat -c '%u' -- "$socket_candidate") || [[ $socket_uid != "$HOST_UID" ]]; then
-         continue
-      fi
-      if ! canonical_socket=$(realpath -e -- "$socket_candidate") || \
-         [[ $canonical_socket != "$LIBVIRT_DIR/$socket_name" ]]; then
-         continue
-      fi
-      LIBVIRT_SOCKET=$canonical_socket
-      break
+if [[ -n ${XDG_RUNTIME_DIR:-} ]] && \
+   HOST_RUNTIME_DIR=$(realpath -e -- "$XDG_RUNTIME_DIR" 2>/dev/null) && \
+   HOST_UID=$(id -u 2>/dev/null) && is_safe_libvirt_directory "$HOST_RUNTIME_DIR"; then
+   LIBVIRT_DIR="$HOST_RUNTIME_DIR/libvirt"
+   if canonical_libvirt_dir=$(realpath -e -- "$LIBVIRT_DIR" 2>/dev/null) && \
+      [[ $canonical_libvirt_dir == "$LIBVIRT_DIR" ]] && \
+      is_safe_libvirt_directory "$canonical_libvirt_dir"; then
+      for socket_name in virtqemud-sock libvirt-sock; do
+         socket_candidate="$LIBVIRT_DIR/$socket_name"
+         if [[ -S $socket_candidate && ! -L $socket_candidate ]]; then
+            if ! socket_uid=$(stat -c '%u' -- "$socket_candidate" 2>/dev/null) || [[ $socket_uid != "$HOST_UID" ]]; then
+               continue
+            fi
+            if ! canonical_socket=$(realpath -e -- "$socket_candidate" 2>/dev/null) || \
+               [[ $canonical_socket != "$LIBVIRT_DIR/$socket_name" ]]; then
+               continue
+            fi
+            # Podman's mount syntax is comma-delimited and the URI/args are
+            # quoted for a shell, so reject paths that cannot be represented
+            # safely instead of trying to escape them.
+            if [[ $canonical_socket == *,* || $canonical_socket == *'"'* ]]; then
+               continue
+            fi
+            LIBVIRT_SOCKET=$canonical_socket
+            break
+         fi
+      done
    fi
-done
-
-if [[ -z $LIBVIRT_SOCKET ]]; then
-   echo "Cannot find a host user-session libvirt socket under $XDG_RUNTIME_DIR/libvirt (expected virtqemud-sock or libvirt-sock). Start your user-session libvirt daemon/socket and retry; this launcher does not use system libvirt." >&2
-   exit 1
-fi
-if [[ $LIBVIRT_SOCKET == *,* ]]; then
-   echo "The host libvirt socket path contains a comma and cannot be mounted safely by Podman: $LIBVIRT_SOCKET" >&2
-   exit 1
-fi
-if [[ $LIBVIRT_SOCKET == *'"'* ]]; then
-   echo "The host libvirt socket path contains a double quote and cannot be mounted safely by Podman: $LIBVIRT_SOCKET" >&2
-   exit 1
 fi
 
 # Keep every Podman command isolated from a caller's Agent Vault token.
@@ -362,16 +356,21 @@ PODMAN_ARGS=(
    --env OPENAI_API_KEY=dummy
    --env ATLASSIAN_MCP_TOKEN=dummy
    --env XDG_RUNTIME_DIR=/tmp/runtime-sandbox
-   --env "LIBVIRT_DEFAULT_URI=qemu+unix:///session?socket=$LIBVIRT_CONTAINER_SOCKET"
-   # This read-only socket still grants the full qemu:///session API
-   # privileges; the user explicitly chose this session-libvirt mode.
-   --mount "type=bind,src=$LIBVIRT_SOCKET,dst=$LIBVIRT_CONTAINER_SOCKET,ro=true"
    --label 'io.herdr-sessionizer.owner=herdr-sessionizer'
    --label 'io.herdr-sessionizer.schema=v2'
    --label "io.herdr-sessionizer.session-id=$SESSION_ID"
    --label "io.herdr-sessionizer.workspace-id=$WORKSPACE_ID"
    --label "io.herdr-sessionizer.worktree-count=${#WORKTREE_PROJECTS[@]}"
 )
+
+if [[ -n $LIBVIRT_SOCKET ]]; then
+   # This read-only socket still grants the full qemu:///session API
+   # privileges; only expose it when a safe user-session socket is available.
+   PODMAN_ARGS+=(
+      --env "LIBVIRT_DEFAULT_URI=qemu+unix:///session?socket=$LIBVIRT_CONTAINER_SOCKET"
+      --mount "type=bind,src=$LIBVIRT_SOCKET,dst=$LIBVIRT_CONTAINER_SOCKET,ro=true"
+   )
+fi
 
 for i in "${!WORKTREE_PROJECTS[@]}"; do
    PODMAN_ARGS+=(

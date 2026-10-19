@@ -15,3 +15,10 @@ device number.
 The default build omits Focusrite device activation. When a card number is
 provided, the image starts the matching `fcp-server` instance when its ALSA
 device unit appears.
+
+## Sessionizer sandbox
+
+`bin/ai-sandbox.sh` can optionally expose a safe host user-session libvirt
+socket to the sandbox. Sandbox creation and setup do not require libvirt; when
+no safe socket is available, the launcher omits the libvirt URI and mount. See
+[`sandbox/README.md`](sandbox/README.md) for the image and launcher contract.

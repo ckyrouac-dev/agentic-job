@@ -5,6 +5,7 @@ set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd)
 REPO_DIR=$(cd -- "$SCRIPT_DIR/.." && pwd)
 SANDBOX_SCRIPT="$REPO_DIR/bin/ai-sandbox.sh"
+TEST_LAUNCHER="$SANDBOX_SCRIPT"
 
 # Session-name validation must happen before resolving HOME or invoking Podman.
 OVERLONG_TEST_ROOT=$(mktemp -d)
@@ -133,13 +134,30 @@ fi
 rm -rf -- "$SHELL_TEST_ROOT"
 trap - EXIT
 
-if [[ ! -c /dev/fuse || ! -r /dev/fuse || ! -w /dev/fuse ]]; then
-   echo 'SKIP: ai-sandbox integration tests require accessible /dev/fuse' >&2
-   exit 0
-fi
-
 TEST_ROOT=$(mktemp -d)
 trap 'rm -rf -- "$TEST_ROOT"' EXIT
+if [[ ${AI_SANDBOX_TEST_FORCE_NO_FUSE:-} == 1 || \
+   ! -c /dev/fuse || ! -r /dev/fuse || ! -w /dev/fuse ]]; then
+   # The mocked Podman tests do not require FUSE. Change only the launcher's
+   # precondition in this private copy; preserve its --device /dev/fuse args.
+   TEST_LAUNCHER="$TEST_ROOT/ai-sandbox-test-launcher.sh"
+   python3 - "$SANDBOX_SCRIPT" "$TEST_LAUNCHER" <<'PY'
+import pathlib
+import sys
+
+source = pathlib.Path(sys.argv[1]).read_text()
+precondition = "if [[ ! -c /dev/fuse || ! -r /dev/fuse || ! -w /dev/fuse ]]; then"
+if source.count(precondition) != 1:
+    raise SystemExit("could not locate the launcher's unique /dev/fuse precondition")
+test_precondition = precondition.replace("/dev/fuse", "/dev/null")
+if test_precondition.count("/dev/null") != 3:
+    raise SystemExit("could not replace every /dev/fuse check in the precondition")
+pathlib.Path(sys.argv[2]).write_text(
+    source.replace(precondition, test_precondition, 1)
+)
+PY
+   chmod +x "$TEST_LAUNCHER"
+fi
 
 HOME_TEST="$TEST_ROOT/home with space"
 MOCK_BIN="$TEST_ROOT/mock-bin"
@@ -212,7 +230,7 @@ output=$(env -u AI_SANDBOX_WORKTREE_ROOT AGENT_VAULT_TOKEN="$TOKEN_SENTINEL" \
    HOME="$HOME_TEST" XDG_RUNTIME_DIR="$TEST_ROOT/runtime" \
    PATH="$MOCK_BIN:$PATH" PODMAN_LOG="$PODMAN_LOG" \
    MOCK_IMAGE_ID="$MOCK_IMAGE_ID" MOCK_SANDBOX_UID=985 MOCK_SANDBOX_GID=985 \
-   "$SANDBOX_SCRIPT" "$SESSION_NAME" \
+   "$TEST_LAUNCHER" "$SESSION_NAME" \
    --session-id "$SESSION_ID" --workspace-id "$WORKSPACE_ID" \
    --worktree primary "$PRIMARY_WORKTREE" "$SOURCE_REPO" "$PRIMARY_MARKER" \
    --worktree sibling "$SIBLING_WORKTREE" "$SOURCE_REPO" "$SIBLING_MARKER" 2>&1)
@@ -243,6 +261,8 @@ grep -Fq -- 'io.herdr-sessionizer.schema=v2' "$PODMAN_LOG"
 grep -Fq -- "io.herdr-sessionizer.session-id=$SESSION_ID" "$PODMAN_LOG"
 grep -Fq -- "io.herdr-sessionizer.workspace-id=$WORKSPACE_ID" "$PODMAN_LOG"
 grep -Fq -- 'io.herdr-sessionizer.worktree-count=2' "$PODMAN_LOG"
+grep -Fq -- "--env LIBVIRT_DEFAULT_URI=qemu+unix:///session?socket=/sandbox/.local/run/libvirt/session.sock" "$PODMAN_LOG"
+grep -Fq -- "--mount type=bind,src=$TEST_ROOT/runtime/libvirt/virtqemud-sock,dst=/sandbox/.local/run/libvirt/session.sock,ro=true" "$PODMAN_LOG"
 grep -Fq -- 'io.herdr-sessionizer.worktree.0.project-name=primary' "$PODMAN_LOG"
 grep -Fq -- "io.herdr-sessionizer.worktree.0.checkout-path=$PRIMARY_WORKTREE" "$PODMAN_LOG"
 grep -Fq -- "io.herdr-sessionizer.worktree.0.source-repo-root=$SOURCE_REPO" "$PODMAN_LOG"
@@ -294,7 +314,7 @@ output=$(env -u AI_SANDBOX_WORKTREE_ROOT AGENT_VAULT_TOKEN="$TOKEN_SENTINEL" \
    HOME="$HOME_TEST" XDG_RUNTIME_DIR="$TEST_ROOT/runtime" \
    PATH="$MOCK_BIN:$PATH" PODMAN_LOG="$PODMAN_LOG" \
    MOCK_IMAGE_ID="$PREFIXED_MOCK_IMAGE_ID" MOCK_SANDBOX_UID=985 MOCK_SANDBOX_GID=985 \
-   "$SANDBOX_SCRIPT" "$SESSION_NAME" \
+   "$TEST_LAUNCHER" "$SESSION_NAME" \
    --session-id "$SESSION_ID" --workspace-id "$WORKSPACE_ID" \
    --worktree primary "$PRIMARY_WORKTREE" "$SOURCE_REPO" "$PRIMARY_MARKER" 2>&1)
 prefix_log=$(tail -n "+$((prefix_log_start + 1))" "$PODMAN_LOG")
@@ -320,7 +340,7 @@ output=$(env -u AGENT_VAULT_TOKEN HOME="$HOME_TEST" \
    XDG_RUNTIME_DIR="$TEST_ROOT/runtime" PATH="$MOCK_BIN:$PATH" \
    PODMAN_LOG="$PODMAN_LOG" MOCK_IMAGE_ID="$MOCK_IMAGE_ID" MOCK_IMAGE_PRESENT=false \
    MOCK_SANDBOX_UID=985x MOCK_SANDBOX_GID=985 \
-   "$SANDBOX_SCRIPT" "$SESSION_NAME" \
+   "$TEST_LAUNCHER" "$SESSION_NAME" \
    --session-id "$SESSION_ID" --workspace-id "$WORKSPACE_ID" \
    --worktree primary "$PRIMARY_WORKTREE" "$SOURCE_REPO" "$PRIMARY_MARKER" 2>&1)
 rc=$?
@@ -345,7 +365,7 @@ assert_root_identity_rejected() {
       XDG_RUNTIME_DIR="$TEST_ROOT/runtime" PATH="$MOCK_BIN:$PATH" \
       PODMAN_LOG="$PODMAN_LOG" MOCK_IMAGE_ID="$MOCK_IMAGE_ID" \
       MOCK_SANDBOX_UID="$uid" MOCK_SANDBOX_GID="$gid" \
-      "$SANDBOX_SCRIPT" "$SESSION_NAME" \
+      "$TEST_LAUNCHER" "$SESSION_NAME" \
       --session-id "$SESSION_ID" --workspace-id "$WORKSPACE_ID" \
       --worktree primary "$PRIMARY_WORKTREE" "$SOURCE_REPO" "$PRIMARY_MARKER" 2>&1)
    rc=$?
@@ -386,7 +406,7 @@ assert_rejected_without_podman() {
    set +e
    output=$(env -u AGENT_VAULT_TOKEN HOME="$HOME_TEST" \
       XDG_RUNTIME_DIR="$TEST_ROOT/runtime" PATH="$MOCK_BIN:$PATH" \
-      PODMAN_LOG="$PODMAN_LOG" "$SANDBOX_SCRIPT" "$@" 2>&1)
+      PODMAN_LOG="$PODMAN_LOG" "$TEST_LAUNCHER" "$@" 2>&1)
    rc=$?
    set -e
    if [[ $rc -eq 0 || $output != *"$expected"* ]]; then
@@ -403,6 +423,51 @@ assert_rejected_without_podman() {
 
 valid_record=(--session-id "$SESSION_ID" --workspace-id "$WORKSPACE_ID" \
    --worktree primary "$PRIMARY_WORKTREE" "$SOURCE_REPO" "$PRIMARY_MARKER")
+
+assert_libvirt_optional() {
+   local description=$1
+   shift
+   local before after scenario_log output
+   before=$(wc -l < "$PODMAN_LOG")
+   output=$(env -u AGENT_VAULT_TOKEN "$@" HOME="$HOME_TEST" \
+      PATH="$MOCK_BIN:$PATH" PODMAN_LOG="$PODMAN_LOG" \
+      MOCK_IMAGE_ID="$MOCK_IMAGE_ID" MOCK_SANDBOX_UID=985 MOCK_SANDBOX_GID=985 \
+      "$TEST_LAUNCHER" "$SESSION_NAME" "${valid_record[@]}" 2>&1) || {
+      echo "launcher failed without optional libvirt ($description)" >&2
+      printf '%s\n' "$output" >&2
+      exit 1
+   }
+   after=$(wc -l < "$PODMAN_LOG")
+   scenario_log=$(tail -n "+$((before + 1))" "$PODMAN_LOG")
+   if ! grep -Fq -- 'run -d ' <<<"$scenario_log" || \
+      ! grep -Fq -- 'exec ai-sandbox-feature mkdir -p /tmp/runtime-sandbox /sandbox/.config' <<<"$scenario_log"; then
+      echo "launcher did not reach container creation and setup without libvirt ($description)" >&2
+      exit 1
+   fi
+   if grep -Fq -- 'LIBVIRT_DEFAULT_URI=' <<<"$scenario_log" || \
+      grep -Fq -- 'dst=/sandbox/.local/run/libvirt/session.sock' <<<"$scenario_log"; then
+      echo "launcher passed libvirt Podman args without a safe socket ($description)" >&2
+      exit 1
+   fi
+}
+
+NO_LIBVIRT_RUNTIME="$TEST_ROOT/runtime-without-libvirt"
+mkdir -p "$NO_LIBVIRT_RUNTIME"
+assert_libvirt_optional 'XDG_RUNTIME_DIR unset' env -u XDG_RUNTIME_DIR
+assert_libvirt_optional 'socket missing' XDG_RUNTIME_DIR="$NO_LIBVIRT_RUNTIME"
+
+# An otherwise-valid, owned socket is still optional when either directory
+# that contains it is writable by group/others.
+runtime_mode=$(stat -c '%a' -- "$TEST_ROOT/runtime")
+chmod 0777 "$TEST_ROOT/runtime"
+assert_libvirt_optional 'permissive XDG_RUNTIME_DIR' XDG_RUNTIME_DIR="$TEST_ROOT/runtime"
+chmod "$runtime_mode" "$TEST_ROOT/runtime"
+
+libvirt_mode=$(stat -c '%a' -- "$TEST_ROOT/runtime/libvirt")
+chmod 0777 "$TEST_ROOT/runtime/libvirt"
+assert_libvirt_optional 'permissive libvirt directory' XDG_RUNTIME_DIR="$TEST_ROOT/runtime"
+chmod "$libvirt_mode" "$TEST_ROOT/runtime/libvirt"
+
 assert_rejected_without_podman 'Invalid session name' 'bad/name' "${valid_record[@]}"
 assert_rejected_without_podman 'exactly 32 lowercase hexadecimal' "$SESSION_NAME" \
    --session-id invalid --workspace-id "$WORKSPACE_ID" \
@@ -466,22 +531,6 @@ sock = socket.socket(socket.AF_UNIX)
 sock.bind(sys.argv[1])
 sock.close()
 PY
-before=$(wc -l < "$PODMAN_LOG")
-set +e
-output=$(env -u AGENT_VAULT_TOKEN HOME="$HOME_TEST" XDG_RUNTIME_DIR="$QUOTED_RUNTIME" \
-   PATH="$MOCK_BIN:$PATH" PODMAN_LOG="$PODMAN_LOG" \
-   "$SANDBOX_SCRIPT" "$SESSION_NAME" "${valid_record[@]}" 2>&1)
-rc=$?
-set -e
-if [[ $rc -eq 0 || $output != *'double quote'* ]]; then
-   echo 'quoted libvirt socket path was not rejected as expected' >&2
-   printf '%s\n' "$output" >&2
-   exit 1
-fi
-after=$(wc -l < "$PODMAN_LOG")
-[[ $before == "$after" ]] || {
-   echo 'Podman was invoked for an unsafe libvirt socket path' >&2
-   exit 1
-}
+assert_libvirt_optional 'socket path contains a double quote' XDG_RUNTIME_DIR="$QUOTED_RUNTIME"
 
 echo 'ai-sandbox tests passed'
