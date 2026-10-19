@@ -18,3 +18,5 @@ Always use the `glab` cli tool when communicating with gitlab. Stop processing i
 Always use a reviewer subagent to review any changes.
 
 Always commit your changes following the repo's commit guidelines. If the repo lacks commit guidelines, follow the linux kernel's commit standards.
+
+At the end of a reasonable long session, review the session and determine if there are any skills that can be derived from the session. Summarize the suggested skills and propose them before applying them to the opencode configs.
