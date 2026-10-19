@@ -4,13 +4,13 @@
 # The upstream Fedora repo ships 0.16.0 which predates the --restrict-network
 # flag; clone the fork and build until the changes land upstream.
 # TODO: switch back to `dnf -y install bcvk` once 0.17+ is in the Fedora repo.
-FROM quay.io/fedora/fedora:43 AS bcvk-builder
+FROM quay.io/fedora/fedora:44 AS bcvk-builder
 RUN dnf -y install cargo gcc git openssl-devel && dnf clean all
 RUN git clone https://github.com/ckyrouac/bcvk.git /bcvk && \
     cargo build --release --manifest-path /bcvk/Cargo.toml && \
     strip /bcvk/target/release/bcvk
 
-FROM quay.io/fedora/fedora:43
+FROM quay.io/fedora/fedora:44
 
 COPY sandbox/packages /run/packages
 
@@ -28,7 +28,7 @@ RUN dnf config-manager addrepo --from-repofile=https://acli.atlassian.com/linux/
         procps-ng \
         traceroute \
     && dnf -y install 'dnf5-command(copr)' \
-    && dnf -y copr enable atim/lazygit \
+    && dnf -y copr enable dejan/lazygit \
     && xargs dnf -y install < /run/packages \
     && dnf clean all \
     && rm /run/packages
