@@ -9,6 +9,8 @@ In repositories indexed by CodeGraph (a `.codegraph/` directory exists at the re
 If there is no `.codegraph/` directory, skip CodeGraph entirely — indexing is the user's decision.
 <!-- CODEGRAPH_END -->
 
+Invoke the `herdr-sessionizer-sandbox` skill before diagnosing, changing, or fixing the Herdr Sessionizer sandbox workflow.
+
 Always use the `gh` cli tool when communicating with github. Stop processing if `gh` is not logged in. Prompt me to manually login.
 
 Always use the `glab` cli tool when communicating with gitlab. Stop processing if `glab` is not logged in. Prompt me to manually login.
