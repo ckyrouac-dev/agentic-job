@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodically back up OpenCode state for Herdr sessions
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+AccuracySec=1min
+Unit=herdr-sessionizer-backup.service
+
+[Install]
+WantedBy=timers.target

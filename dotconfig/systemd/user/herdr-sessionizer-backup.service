@@ -1,0 +1,7 @@
+[Unit]
+Description=Back up OpenCode state for Herdr sessions
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=%h/.local/bin/herdr-sessionizer backup-all
