@@ -19,6 +19,11 @@ contains the `ai-sandbox` tag; it exists only as a registry tag.
   libvirt socket is available, it is bind-mounted here read-only and selected
   with `LIBVIRT_DEFAULT_URI`. Libvirt is optional; without a safe socket, the
   launcher creates and sets up the sandbox without the URI or mount.
+- `/sandbox/AGENTS.md` — created during preparation of a new container by the
+  launcher, with the selected `/sandbox/<project>` checkout paths in picker
+  order. It is written as the `sandbox` user via a temporary file and atomic
+  rename; an error creating it fails container preparation. Reusing an existing
+  container does not rewrite this file.
 - `/usr/local/bin/agent-vault` — talks to `AGENT_VAULT_ADDR` on the host
 - nested rootless Podman: fuse-overlayfs storage, setuid newuidmap/newgidmap
 - `ENTRYPOINT /entrypoint.sh`, `CMD sleep infinity`

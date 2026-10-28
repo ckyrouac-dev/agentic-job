@@ -195,6 +195,12 @@ fi
 if [[ $1 == run && " $* " == *' --entrypoint '* ]]; then
    printf '%s:%s\n' "${MOCK_SANDBOX_UID:-1000}" "${MOCK_SANDBOX_GID:-1000}"
 fi
+if [[ $1 == exec && ${2:-} == --user && ${3:-} == sandbox && ${4:-} == -i ]]; then
+   if [[ ${MOCK_AGENTS_FAIL:-false} == true ]]; then
+      exit 1
+   fi
+   cat > "${AGENTS_INPUT_LOG:-/dev/null}"
+fi
 MOCK
 chmod +x "$MOCK_BIN/podman"
 
@@ -229,11 +235,26 @@ MOCK_IMAGE_ID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 output=$(env -u AI_SANDBOX_WORKTREE_ROOT AGENT_VAULT_TOKEN="$TOKEN_SENTINEL" \
    HOME="$HOME_TEST" XDG_RUNTIME_DIR="$TEST_ROOT/runtime" \
    PATH="$MOCK_BIN:$PATH" PODMAN_LOG="$PODMAN_LOG" \
+   AGENTS_INPUT_LOG="$TEST_ROOT/agents-multiple.md" \
    MOCK_IMAGE_ID="$MOCK_IMAGE_ID" MOCK_SANDBOX_UID=985 MOCK_SANDBOX_GID=985 \
    "$TEST_LAUNCHER" "$SESSION_NAME" \
    --session-id "$SESSION_ID" --workspace-id "$WORKSPACE_ID" \
    --worktree primary "$PRIMARY_WORKTREE" "$SOURCE_REPO" "$PRIMARY_MARKER" \
    --worktree sibling "$SIBLING_WORKTREE" "$SOURCE_REPO" "$SIBLING_MARKER" 2>&1)
+
+cat > "$TEST_ROOT/agents-multiple.expected" <<'EXPECTED'
+# Sandbox projects
+
+Selected project checkouts:
+
+- `/sandbox/primary`
+- `/sandbox/sibling`
+EXPECTED
+if ! cmp -s -- "$TEST_ROOT/agents-multiple.expected" "$TEST_ROOT/agents-multiple.md"; then
+   echo 'generated AGENTS.md did not list all selected projects in picker order' >&2
+   cat "$TEST_ROOT/agents-multiple.md" >&2
+   exit 1
+fi
 
 grep -Fq -- "src=$PRIMARY_WORKTREE,dst=/sandbox/primary,rw=true,relabel=shared" "$PODMAN_LOG"
 grep -Fq -- "src=$SIBLING_WORKTREE,dst=/sandbox/sibling,rw=true,relabel=shared" "$PODMAN_LOG"
@@ -313,10 +334,40 @@ prefix_log_start=$(wc -l < "$PODMAN_LOG")
 output=$(env -u AI_SANDBOX_WORKTREE_ROOT AGENT_VAULT_TOKEN="$TOKEN_SENTINEL" \
    HOME="$HOME_TEST" XDG_RUNTIME_DIR="$TEST_ROOT/runtime" \
    PATH="$MOCK_BIN:$PATH" PODMAN_LOG="$PODMAN_LOG" \
+   AGENTS_INPUT_LOG="$TEST_ROOT/agents-single.md" \
    MOCK_IMAGE_ID="$PREFIXED_MOCK_IMAGE_ID" MOCK_SANDBOX_UID=985 MOCK_SANDBOX_GID=985 \
    "$TEST_LAUNCHER" "$SESSION_NAME" \
    --session-id "$SESSION_ID" --workspace-id "$WORKSPACE_ID" \
    --worktree primary "$PRIMARY_WORKTREE" "$SOURCE_REPO" "$PRIMARY_MARKER" 2>&1)
+cat > "$TEST_ROOT/agents-single.expected" <<'EXPECTED'
+# Sandbox projects
+
+Selected project checkouts:
+
+- `/sandbox/primary`
+EXPECTED
+if ! cmp -s -- "$TEST_ROOT/agents-single.expected" "$TEST_ROOT/agents-single.md"; then
+   echo 'generated AGENTS.md did not restrict paths to the one selected project' >&2
+   cat "$TEST_ROOT/agents-single.md" >&2
+   exit 1
+fi
+
+set +e
+failure_output=$(env -u AGENT_VAULT_TOKEN HOME="$HOME_TEST" \
+   XDG_RUNTIME_DIR="$TEST_ROOT/runtime" PATH="$MOCK_BIN:$PATH" \
+   PODMAN_LOG="$PODMAN_LOG" AGENTS_INPUT_LOG=/dev/null \
+   MOCK_IMAGE_ID="$MOCK_IMAGE_ID" MOCK_SANDBOX_UID=985 MOCK_SANDBOX_GID=985 \
+   MOCK_AGENTS_FAIL=true "$TEST_LAUNCHER" "$SESSION_NAME" \
+   --session-id "$SESSION_ID" --workspace-id "$WORKSPACE_ID" \
+   --worktree primary "$PRIMARY_WORKTREE" "$SOURCE_REPO" "$PRIMARY_MARKER" 2>&1)
+failure_rc=$?
+set -e
+if [[ $failure_rc -eq 0 || $failure_output != *'Failed to create /sandbox/AGENTS.md'* ]]; then
+   echo 'failure to create AGENTS.md was not reported during container preparation' >&2
+   printf '%s\n' "$failure_output" >&2
+   exit 1
+fi
+
 prefix_log=$(tail -n "+$((prefix_log_start + 1))" "$PODMAN_LOG")
 if ! grep -F -- 'run --rm --entrypoint /bin/sh ' <<<"$prefix_log" | \
    grep -Fq -- " $MOCK_IMAGE_ID -c printf '%s:%s\\n' \"\$(id -u sandbox)\" \"\$(id -g sandbox)\""; then
@@ -481,6 +532,9 @@ assert_rejected_without_podman 'non-empty Herdr workspace ID without control cha
 assert_rejected_without_podman 'Invalid project name' "$SESSION_NAME" \
    --session-id "$SESSION_ID" --workspace-id "$WORKSPACE_ID" \
    --worktree '../primary' "$PRIMARY_WORKTREE" "$SOURCE_REPO" "$PRIMARY_MARKER"
+assert_rejected_without_podman 'Reserved project name: AGENTS.md' "$SESSION_NAME" \
+   --session-id "$SESSION_ID" --workspace-id "$WORKSPACE_ID" \
+   --worktree 'AGENTS.md' "$PRIMARY_WORKTREE" "$SOURCE_REPO" "$PRIMARY_MARKER"
 assert_rejected_without_podman 'Duplicate project name' "$SESSION_NAME" \
    --session-id "$SESSION_ID" --workspace-id "$WORKSPACE_ID" \
    --worktree primary "$PRIMARY_WORKTREE" "$SOURCE_REPO" "$PRIMARY_MARKER" \

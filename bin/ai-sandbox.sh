@@ -132,6 +132,10 @@ for i in "${!PROJECT_NAMES[@]}"; do
       echo "Invalid project name: $project" >&2
       exit 2
    fi
+   if [[ $project == AGENTS.md ]]; then
+      echo 'Reserved project name: AGENTS.md conflicts with the generated /sandbox/AGENTS.md file.' >&2
+      exit 2
+   fi
    for ((j = 0; j < i; j++)); do
       if [[ ${PROJECT_NAMES[$j]} == "$project" ]]; then
          echo "Duplicate project name: $project" >&2
@@ -401,3 +405,25 @@ podman_without_secrets cp "$HOME/.config/opencode" \
    "$FULL_SANDBOX_NAME:/sandbox/.config"
 podman_without_secrets exec --user 0 "$FULL_SANDBOX_NAME" \
    chown -R "$SANDBOX_UID:$SANDBOX_GID" /sandbox/.config/opencode
+
+# Make the selected worktrees discoverable to agents. Project names have been
+# validated above, and are emitted as data on stdin rather than interpolated
+# into a shell command. Write in /sandbox as the sandbox user, then rename the
+# same-directory temporary file so readers never observe a partial document.
+if ! {
+   printf '# Sandbox projects\n\nSelected project checkouts:\n\n'
+   for project in "${WORKTREE_PROJECTS[@]}"; do
+      printf -- '- `/sandbox/%s`\n' "$project"
+   done
+} | podman_without_secrets exec --user sandbox -i "$FULL_SANDBOX_NAME" sh -c '
+   set -eu
+   umask 077
+   tmp=$(mktemp /sandbox/.AGENTS.md.XXXXXX)
+   trap '\''rm -f -- "$tmp"'\'' EXIT
+   cat > "$tmp"
+   mv -fT -- "$tmp" /sandbox/AGENTS.md
+   trap - EXIT
+'; then
+   echo 'Failed to create /sandbox/AGENTS.md in the new sandbox container.' >&2
+   exit 1
+fi
