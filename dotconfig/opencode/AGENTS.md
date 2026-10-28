@@ -9,6 +9,10 @@ In repositories indexed by CodeGraph (a `.codegraph/` directory exists at the re
 If there is no `.codegraph/` directory, skip CodeGraph entirely — indexing is the user's decision.
 <!-- CODEGRAPH_END -->
 
+## Branch and worktree policy
+
+- Use a branch in the existing repository checkout for task isolation and commit consolidation. Do not create a separate git worktree unless the user explicitly requests one.
+
 Invoke the `herdr-sessionizer-sandbox` skill before diagnosing, changing, or fixing the Herdr Sessionizer sandbox workflow.
 
 Always use the `gh` cli tool when communicating with github. Stop processing if `gh` is not logged in. Prompt me to manually login.
