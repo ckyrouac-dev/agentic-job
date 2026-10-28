@@ -357,6 +357,11 @@ PODMAN_ARGS=(
    --device /dev/fuse
    --env AGENT_VAULT_ADDR="$AGENT_VAULT_ADDR"
    --env AGENT_VAULT_VAULT=default
+   --env GIT_CONFIG_COUNT=2
+   --env GIT_CONFIG_KEY_0=url.https://github.com/.insteadOf
+   --env GIT_CONFIG_VALUE_0=git@github.com:
+   --env GIT_CONFIG_KEY_1=url.https://github.com/.insteadOf
+   --env GIT_CONFIG_VALUE_1=ssh://git@github.com/
    --env OPENAI_API_KEY=dummy
    --env ATLASSIAN_MCP_TOKEN=dummy
    --env XDG_RUNTIME_DIR=/tmp/runtime-sandbox

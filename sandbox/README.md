@@ -25,5 +25,9 @@ contains the `ai-sandbox` tag; it exists only as a registry tag.
   rename; an error creating it fails container preparation. Reusing an existing
   container does not rewrite this file.
 - `/usr/local/bin/agent-vault` — talks to `AGENT_VAULT_ADDR` on the host
+- GitHub SSH-style remotes (`git@github.com:` and `ssh://git@github.com/`) are
+  rewritten to `https://github.com/` through container-only `GIT_CONFIG_*`
+  environment variables. These settings contain no credentials; the launcher
+  does not pass a GitHub token, credential, or HTTP proxy environment variable.
 - nested rootless Podman: fuse-overlayfs storage, setuid newuidmap/newgidmap
 - `ENTRYPOINT /entrypoint.sh`, `CMD sleep infinity`

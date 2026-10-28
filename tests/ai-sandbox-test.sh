@@ -210,6 +210,8 @@ git -C "$SOURCE_REPO" config user.email test@example.invalid
 printf 'seed\n' > "$SOURCE_REPO/seed"
 git -C "$SOURCE_REPO" add seed
 git -C "$SOURCE_REPO" commit -qm seed
+git -C "$SOURCE_REPO" remote add github-scp git@github.com:example/scp.git
+git -C "$SOURCE_REPO" remote add github-ssh ssh://git@github.com/example/ssh.git
 git -C "$SOURCE_REPO" worktree add -qb feature-primary "$PRIMARY_WORKTREE"
 git -C "$SOURCE_REPO" worktree add -qb feature-sibling "$SIBLING_WORKTREE"
 
@@ -265,6 +267,38 @@ grep -Fq -- "src=$COMMON_GITDIR,dst=$COMMON_GITDIR,rw=true,relabel=shared" "$POD
 grep -Fq -- "--userns=keep-id:uid=985,gid=985" "$PODMAN_LOG"
 grep -Fq -- "chown -R 985:985 /sandbox/.config/opencode" "$PODMAN_LOG"
 grep -Fq -- "run --rm --entrypoint /bin/sh $MOCK_IMAGE_ID -c printf '%s:%s\\n' \"\$(id -u sandbox)\" \"\$(id -g sandbox)\"" "$PODMAN_LOG"
+container_run=$(grep -F -- 'run -d ' "$PODMAN_LOG")
+for expected in \
+   '--env GIT_CONFIG_COUNT=2' \
+   '--env GIT_CONFIG_KEY_0=url.https://github.com/.insteadOf' \
+   '--env GIT_CONFIG_VALUE_0=git@github.com:' \
+   '--env GIT_CONFIG_KEY_1=url.https://github.com/.insteadOf' \
+   '--env GIT_CONFIG_VALUE_1=ssh://git@github.com/'; do
+   if ! grep -Fq -- "$expected" <<<"$container_run"; then
+      echo "container did not receive the expected non-secret Git URL rewrite config: $expected" >&2
+      exit 1
+   fi
+done
+if grep -Eq -- '--env (GITHUB_TOKEN|GH_TOKEN|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY)(=| )' <<<"$container_run"; then
+   echo 'sandbox container must not receive a GitHub credential or proxy environment variable' >&2
+   exit 1
+fi
+git_with_github_url_rewrites() {
+   env \
+      GIT_CONFIG_COUNT=2 \
+      GIT_CONFIG_KEY_0=url.https://github.com/.insteadOf \
+      GIT_CONFIG_VALUE_0=git@github.com: \
+      GIT_CONFIG_KEY_1=url.https://github.com/.insteadOf \
+      GIT_CONFIG_VALUE_1=ssh://git@github.com/ \
+      git -C "$SOURCE_REPO" "$@"
+}
+if [[ $(git_with_github_url_rewrites remote get-url github-scp) != \
+   'https://github.com/example/scp.git' || \
+   $(git_with_github_url_rewrites remote get-url github-ssh) != \
+   'https://github.com/example/ssh.git' ]]; then
+   echo 'Git did not rewrite both GitHub SSH URL forms to HTTPS' >&2
+   exit 1
+fi
 if ! grep -F -- 'run -d ' "$PODMAN_LOG" | grep -Fq -- "$MOCK_IMAGE_ID"; then
    echo 'main sandbox container did not use the resolved immutable image ID' >&2
    exit 1
