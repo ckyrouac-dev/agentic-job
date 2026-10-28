@@ -52,7 +52,7 @@ RUN curl -fsSL https://claude.ai/install.sh | bash && \
     chmod 755 /usr/local/bin/claude
 
 # Install OpenCode system-wide
-RUN curl -fsSL https://opencode.ai/install | bash && \
+RUN curl -fsSL https://opencode.ai/v2/install | bash && \
     cp /root/.opencode/bin/opencode /usr/local/bin/opencode && \
     chmod 755 /usr/local/bin/opencode
 
