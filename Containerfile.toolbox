@@ -1,3 +1,5 @@
 FROM quay.io/ckyrouac/toolbox-dev
 
 USER root
+
+COPY toolbox/podman-remote.conf /etc/containers/containers.conf.d/99-toolbox-remote.conf
