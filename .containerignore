@@ -9,6 +9,7 @@ CLAUDE.md
 README.md
 LICENSE
 *.md
-toolbox
+toolbox/*
+!toolbox/podman-remote.conf
 **/target
 **/node_modules
