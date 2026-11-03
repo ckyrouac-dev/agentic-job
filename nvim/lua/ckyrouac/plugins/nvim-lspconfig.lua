@@ -79,22 +79,6 @@ return {
         ensure_installed = { "lua_ls", "gopls", "pyright", "yamlls", "clangd" },
       })
 
-      -- rustaceanvim handles rust_analyzer; configure it before the plugin loads
-      vim.g.rustaceanvim = {
-        server = {
-          capabilities = capabilities,
-          status_notify_level = "warn",
-          settings = {
-            ["rust-analyzer"] = {
-              check = { workspace = false },
-            },
-          },
-        },
-        tools = {
-          float_win_config = { border = "rounded" },
-        },
-      }
-
       -- LSP keymaps via LspAttach autocmd
       vim.api.nvim_create_autocmd("LspAttach", {
         group = vim.api.nvim_create_augroup("UserLspConfig", {}),
