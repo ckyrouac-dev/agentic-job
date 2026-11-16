@@ -63,6 +63,12 @@
       "mode": "subagent",
       "model": "openai/gpt-6-sol",
       "color": "warning"
+    },
+    "architect-extra-heavy": {
+      "description": "Architect for extremely complex problems that cross multiple complex code bases, features, systems. This is only manually selected.",
+      "mode": "subagent",
+      "model": "anthropic/claude-opus-5",
+      "color": "warning"
     }
   },
   "permission": {
