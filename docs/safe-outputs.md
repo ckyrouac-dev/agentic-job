@@ -353,7 +353,7 @@ independently pinned commit serves the same role for a caller that
 pins one. A failed tag lookup or attestation verification aborts the
 install: the `set -e` above stops before the digest is even read. This
 publishes this workspace's copy of the CLI; it does not satisfy
-[#2398](https://github.com/cgwalters-forge/agentic-job/issues/2398)'s
+[#2398](https://github.com/ckyrouac/agentic-job/issues/2398)'s
 adoption requirement, which is to take an operator-provided external
 revision of the extracted crate rather than this copy.
 

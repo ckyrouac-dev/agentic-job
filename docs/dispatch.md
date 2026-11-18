@@ -266,7 +266,7 @@ download that fails its digest check is never run:
 
 ```sh
 mkdir agentic-job-check && cd agentic-job-check &&
-curl -fLO https://github.com/cgwalters-forge/agentic-job/releases/download/v0.6.18/agentic-job-x86_64-unknown-linux-musl &&
+curl -fLO https://github.com/ckyrouac/agentic-job/releases/download/v0.6.18/agentic-job-x86_64-unknown-linux-musl &&
 echo 'dac057ebc2c246e675312c5ade48b8edf4460ed375a3c772fea1ef399f6e3f39  agentic-job-x86_64-unknown-linux-musl' | sha256sum --check &&
 chmod +x agentic-job-x86_64-unknown-linux-musl &&
 ./agentic-job-x86_64-unknown-linux-musl policy --allow /etc/agentic-job/bounds.toml --repo example/target --base main \

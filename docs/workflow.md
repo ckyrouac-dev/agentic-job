@@ -52,7 +52,7 @@ separate jobs on separate machines. The apply job's additional checks are
    depend on its success; removal failure starts neither. Runs not started
    by a command label pass through without writing.
 2. **agent**, on the caller's runner. [The step that secures a host for
-   any job](secure-host.md), `cgwalters-forge/actions/secure-host` through
+   any job](secure-host.md), `ckyrouac/actions/secure-host` through
    the `secure-host/` forwarder, removes general root access and probes
    the configured restrictions (`agentic-job sandbox setup` and
    `sandbox check`, in its image); `run --runner-home` clones the target,
@@ -66,8 +66,8 @@ separate jobs on separate machines. The apply job's additional checks are
    writes still wait for check and apply
    ([session runs](../specs/session.md)).
    `agent-user: sandbox`, superseded by
-   [#2989](https://github.com/cgwalters-forge/agentic-job/issues/2989),
-   was removed in [#2991](https://github.com/cgwalters-forge/agentic-job/pull/2991)
+   [#2989](https://github.com/ckyrouac/agentic-job/issues/2989),
+   was removed in [#2991](https://github.com/ckyrouac/agentic-job/pull/2991)
    and is refused. See the
    [runner-mode refusals](interface.md#removed-keys-and-runner-mode-refusals).
 3. **check**, on a machine the agent never touched. `agentic-job collect`
@@ -116,13 +116,13 @@ step's credentials within the same rule.
 `github-reads: false` stops forwarding the job token to the agent, not the
 runner's access to same-UID CI processes. Endpoint-only inference and a
 fail-closed readiness gate remain open in
-[#2999](https://github.com/cgwalters-forge/agentic-job/issues/2999) and
-[#3000](https://github.com/cgwalters-forge/agentic-job/issues/3000).
+[#2999](https://github.com/ckyrouac/agentic-job/issues/2999) and
+[#3000](https://github.com/ckyrouac/agentic-job/issues/3000).
 
 | Where | What it holds |
 | --- | --- |
 | The agent | the agent job's own `GITHUB_TOKEN` as `GH_TOKEN`, with `contents`, `issues`, `pull-requests` and `actions` **read** only, expiring with the job, unless `github-reads: false` ([GitHub reads](#github-reads-from-the-agent)); the inference proxy's token for this one run. Not the identity-token request credential, not a model key, not an MCP server's credential, not `SAFE_OUTPUTS_PAT` |
-| The runner's user in the agent job | the agent itself: so the reusable workflow's agent job passes on no model key or MCP credential, and `run --runner-home` refuses `api-key` and MCP servers ([the agent job](#running-it-on-github)); the same read-only job token; under `github-oidc`, the run token the register job before it got, in the `run` step only (the agent job has no `id-token`: [the run token](#the-run-token)); `ACTIONS_RUNTIME_TOKEN` in JavaScript actions; whatever the caller's own steps add, such as a network join. Losing root does not separate a step from these ([what a later step can still do](https://github.com/cgwalters-forge/actions/blob/main/secure-host/docs/threat-model.md#one-trust-level-for-the-rest-of-the-job)) |
+| The runner's user in the agent job | the agent itself: so the reusable workflow's agent job passes on no model key or MCP credential, and `run --runner-home` refuses `api-key` and MCP servers ([the agent job](#running-it-on-github)); the same read-only job token; under `github-oidc`, the run token the register job before it got, in the `run` step only (the agent job has no `id-token`: [the run token](#the-run-token)); `ACTIONS_RUNTIME_TOKEN` in JavaScript actions; whatever the caller's own steps add, such as a network join. Losing root does not separate a step from these ([what a later step can still do](https://github.com/ckyrouac/actions/blob/main/secure-host/docs/threat-model.md#one-trust-level-for-the-rest-of-the-job)) |
 | `policy`, `check` | the job token with `contents` and `actions` read; no secret. With `require-safe-outputs-pat`, the policy call's `apply-token` job reads with `SAFE_OUTPUTS_PAT` in one step, in the apply environment |
 | `apply` | `SAFE_OUTPUTS_PAT` when the call passes a nonempty one, else the job token with what the call granted ([the apply job and its token](#the-apply-job-and-its-token)) |
 | `activate`, `notify`, `conclude` | the job token with what the call granted, for labels, reactions and status comments; notify and conclude prefer `SAFE_OUTPUTS_PAT` for status comments whenever supplied, including same-repository items |
@@ -151,7 +151,7 @@ proxy using the policy's configuration (`github-oidc` or `plain`, not
 `token-file` or `api-key`, which fail). That proxy must be reachable from the hosted detector runner.
 With `github-oidc`, the detector registers as `check.yml`, not `agentic-job.yml`.
 A `called_workflows` entry for the main register job does not cover it. With
-that policy, also admit `cgwalters-forge/agentic-job/.github/workflows/check.yml`
+that policy, also admit `ckyrouac/agentic-job/.github/workflows/check.yml`
 at the exact pinned commit for the calling repository's numeric ID.
 The detector sends the task, checked outputs and patches as untrusted evidence to one
 OpenAI-compatible chat-completions request, capped at 2 MiB of evidence, 256
@@ -312,7 +312,7 @@ inference broker with the job's identity token. With `id-token: write`
 any step of a job, and anything that becomes the runner's user, can
 mint identity tokens for any audience, not only the broker's: a cloud
 whose trust policy admits this repository would take them
-([one trust level for the rest of the job](https://github.com/cgwalters-forge/actions/blob/main/secure-host/docs/threat-model.md#one-trust-level-for-the-rest-of-the-job)).
+([one trust level for the rest of the job](https://github.com/ckyrouac/actions/blob/main/secure-host/docs/threat-model.md#one-trust-level-for-the-rest-of-the-job)).
 So `agentic-job.yml` registers in a job of its own, `register`, before
 the agent's. It has `id-token: write` and no other permission, checks
 out nothing, and runs only the policy job's binary
@@ -463,7 +463,7 @@ through a reusable workflow's call: such a caller calls
 ```yaml
 jobs:
   policy:
-    uses: cgwalters-forge/agentic-job/.github/workflows/policy.yml@COMMIT
+    uses: ckyrouac/agentic-job/.github/workflows/policy.yml@COMMIT
     permissions:
       contents: read
       actions: read
@@ -559,7 +559,7 @@ jobs:
       contents: read
       actions: read
       id-token: write
-    uses: cgwalters-forge/agentic-job/.github/workflows/check.yml@COMMIT
+    uses: ckyrouac/agentic-job/.github/workflows/check.yml@COMMIT
     with:
       policy: ${{ toJSON(needs.policy.outputs) }}
       safe-outputs-artifact-id: ${{ needs.agent.outputs.safe-outputs-artifact-id }}
@@ -569,7 +569,7 @@ jobs:
   apply:
     needs: [policy, agent, check]
     if: ${{ always() && needs.policy.result == 'success' }}
-    uses: cgwalters-forge/agentic-job/.github/workflows/apply.yml@COMMIT
+    uses: ckyrouac/agentic-job/.github/workflows/apply.yml@COMMIT
     permissions:
       contents: read
       issues: write
@@ -639,7 +639,7 @@ Leave alone what `prepare` wrote: `.agentic-job`, `.agentic-job-source`
 and `/usr/local/bin/agentic-job`. Leave no credential on the machine:
 the agent is the runner's user and can read whatever that user can. A step that has to undo
 itself at the end of the job can do so only without sudo
-([what a job has to know](https://github.com/cgwalters-forge/actions/blob/main/secure-host/docs/setup.md#what-a-job-has-to-know)).
+([what a job has to know](https://github.com/ckyrouac/actions/blob/main/secure-host/docs/setup.md#what-a-job-has-to-know)).
 
 **Your later steps** go after `run`. They run as the runner's user, the
 agent's, without sudo, after the agent's outputs were uploaded. They can
@@ -686,7 +686,7 @@ after its network join and before secure-host, as
 `session-endpoint` from the run action's step instead.
 
 Its secure-host step names `./.agentic-job-source/secure-host`, which
-forwards to `cgwalters-forge/actions/secure-host` and refuses `binary`;
+forwards to `ckyrouac/actions/secure-host` and refuses `binary`;
 the old action with a second user is gone. Give it the policy job's
 configuration through `agentic-job config --host --no-script`, run the
 configuration's setup script after it with `workflow/runner-setup.py
@@ -721,9 +721,9 @@ and no longer needs `contents: write`, which only pushed the branch.
 
 `push_to_pull_request_branch` went the same way: only to a pull request
 apply opened from its fork
-([#430](https://github.com/cgwalters-forge/agentic-job/issues/430)); it
+([#430](https://github.com/ckyrouac/agentic-job/issues/430)); it
 now goes to any open pull request's branch apply may push to
-([#553](https://github.com/cgwalters-forge/agentic-job/issues/553)). Its
+([#553](https://github.com/ckyrouac/agentic-job/issues/553)). Its
 bounds lose `repos`, which a bounds file that still names it is refused
 for: drop it. A call that pushes needs `apply-environment`, and no call
 needs `contents: write` for it any more.
@@ -737,7 +737,7 @@ of the reusable workflow and of `run`, which job makes it, what it
 depends on, and whether the policy job could have made it from what it
 already had: the call's inputs, the bounds, the `config.toml`,
 `policy.json`, `run.json` and `task.md` it writes. Functions are named,
-not lines, which move. The pinned `cgwalters-forge/actions/secure-host`
+not lines, which move. The pinned `ckyrouac/actions/secure-host`
 action's own refusals are its documentation's.
 
 | Job / step | Depends on | Where | Refuses | At policy time? |
@@ -800,10 +800,10 @@ No caller-specific repository, account or network is required by agentic-job.
   and [37588497422](https://github.com/cgwalters-bot/agentic-job-trial/actions/runs/37588497422)
   opened pull requests [#1](https://github.com/cgwalters-bot/agentic-job-trial/pull/1)
   and [#2](https://github.com/cgwalters-bot/agentic-job-trial/pull/2) there.
-  [Issue #59](https://github.com/cgwalters-forge/agentic-job/issues/59)
+  [Issue #59](https://github.com/ckyrouac/agentic-job/issues/59)
   records these deployments. The operator's runner repository,
   `bootc-dev/cgwalters-devspace-sandbox`, calls the reusable workflow
-  through `cgwalters-forge/actions`' `cgwalters-agentic-job.yml` wrapper,
+  through `ckyrouac/actions`' `cgwalters-agentic-job.yml` wrapper,
   choosing the agent job's runner among bootc-dev's RHEL 10 runners with a
   `cores` input (4, 16 or 64). Claude Code ran in both runs below, with all 105 sandbox checks
   passing; each run registered with the inference proxy and ended its
@@ -821,21 +821,21 @@ No caller-specific repository, account or network is required by agentic-job.
   [specified, not built](dispatch.md#external-runs).
   Claude Code and opencode have also run through the reusable workflow on
   GitHub-hosted runners using its old built-in `tailscale-*` inputs, including
-  agent configuration and analysis runs (the [retest record](https://github.com/cgwalters-forge/agentic-job/issues/186#issuecomment-6081817294)).
+  agent configuration and analysis runs (the [retest record](https://github.com/ckyrouac/agentic-job/issues/186#issuecomment-6081817294)).
   Those inputs have since been removed; see
   [Migrating from the Tailscale inputs](#migrating-from-the-tailscale-inputs).
   A caller-owned network join has run a real agent on hosted
   `ubuntu-26.04` only in this repository's [`review.yml`](review.md#configuration),
   which composes the pieces itself and joins this deployment's tailnet, then
   inline and now in its network step
-  (opencode, [run 38666714558](https://github.com/cgwalters-forge/agentic-job/actions/runs/38666714558)); no other caller has.
+  (opencode, [run 38666714558](https://github.com/ckyrouac/agentic-job/actions/runs/38666714558)); no other caller has.
 - This repository's CI opens no pull request: apply opens one only from
   a fork, which takes a PAT that CI does not hold. `apply.test.cjs` runs
   the fork step, the handlers' configuration and the guard against a
   stand-in for the forge. Those local tests do not prove live fork
   creation or Actions disabling; a live run opened a pull request from the
   fork (apply refuses to push unless Actions read back as off there), as recorded in
-  [#426](https://github.com/cgwalters-forge/agentic-job/issues/426).
+  [#426](https://github.com/ckyrouac/agentic-job/issues/426).
   That [run, 38068331946](https://github.com/cgwalters-forge/tracker/actions/runs/38068331946),
   called from `cgwalters-forge/tracker`, used an `output-repo` other than the
   caller: it opened [board-test#45](https://github.com/cgwalters-forge-stage/board-test/pull/45).
@@ -850,7 +850,7 @@ No caller-specific repository, account or network is required by agentic-job.
   refused on a push. With a merge queue, PRs skip these callers and merge
   groups exercise refusal only: event admission, the review verdict and
   dispatch's review profile are not covered there. Restoring that coverage is
-  follow-up to [#464](https://github.com/cgwalters-forge/agentic-job/issues/464). The slash-command, label and schedule examples are
+  follow-up to [#464](https://github.com/ckyrouac/agentic-job/issues/464). The slash-command, label and schedule examples are
   live here with the scripted agent.
 - With a merge queue configured, pull requests (including forks) skip CI's
   write-capable end-to-end jobs; the queue runs them before landing. Without
@@ -859,11 +859,11 @@ No caller-specific repository, account or network is required by agentic-job.
 - Not yet verified: `apply-environment` (the live caller passes a variable,
   but its resolved value is not confirmed by the cited evidence).
 - This repository has a merge queue: successful `merge_group` run
-  [41239144677](https://github.com/cgwalters-forge/agentic-job/actions/runs/41239144677)
+  [41239144677](https://github.com/ckyrouac/agentic-job/actions/runs/41239144677)
   ran the write-capable E2E jobs and passed `required-checks` and `ci`.
   It skipped `e2e-review`, ran dispatch's research profile only, and stopped
   `e2e-event` at policy refusal; it does not prove the remaining
-  admission paths ([#464](https://github.com/cgwalters-forge/agentic-job/issues/464)).
+  admission paths ([#464](https://github.com/ckyrouac/agentic-job/issues/464)).
 - Not tried at all: a network join in a composed caller other than
   `review.yml`, and applying a `create_issue`:
   that type is checked through `collect` and `check` in CI (the
@@ -874,7 +874,7 @@ No caller-specific repository, account or network is required by agentic-job.
 
 Runner labels are kept current by Renovate, through
 [`.github/renovate.json`](../.github/renovate.json) and the shared
-[runner preset](https://github.com/cgwalters-forge/actions/blob/main/renovate/README.md):
+[runner preset](https://github.com/ckyrouac/actions/blob/main/renovate/README.md):
 it proposes moving a literal GitHub-hosted Ubuntu label in `runs-on` to the
 newest one and nothing else; Dependabot keeps the action pins, and nothing
 updates the digest-pinned forgejo image. It does nothing until an
@@ -1003,7 +1003,7 @@ not deleted: GitHub coalesces it across runs, so deleting it would race another
 run's assertion. Live concurrent merge-group execution remains a forge CI check.
 
 For a recent successful same-repository PR run,
-[37870929248](https://github.com/cgwalters-forge/agentic-job/actions/runs/37870929248),
+[37870929248](https://github.com/ckyrouac/agentic-job/actions/runs/37870929248),
 the sum of each caller's non-skipped job durations was:
 
 | Caller | Runner-minutes | Jobs that ran | Distinct coverage |
@@ -1016,7 +1016,7 @@ the sum of each caller's non-skipped job durations was:
 
 These are elapsed runner-minutes, excluding queue waits, not billing-rounded
 minutes or six minutes multiplied by every job. On main run
-[37871861845](https://github.com/cgwalters-forge/agentic-job/actions/runs/37871861845),
+[37871861845](https://github.com/ckyrouac/agentic-job/actions/runs/37871861845),
 event and review each ran only policy to prove refusal (2.22 and 2.08 minutes).
 `e2e-analysis` and `e2e-analysis-refused` are not present in those samples, so
 their costs remain unmeasured: the former exercises fixed-destination topic
@@ -1074,7 +1074,7 @@ jobs:
           if-no-files-found: error
   apply:
     needs: proposals # uploads outputs.jsonl as board-proposals
-    uses: cgwalters-forge/agentic-job/.github/workflows/agentic-job.yml@COMMIT
+    uses: ckyrouac/agentic-job/.github/workflows/agentic-job.yml@COMMIT
     permissions:
       contents: read
       issues: write # apply may post the allowed comments
@@ -1128,7 +1128,7 @@ disposable self-hosted runner. Inputs are declared in the
 ```yaml
 jobs:
   run:
-    uses: cgwalters-forge/agentic-job/.github/workflows/agentic-job.yml@COMMIT
+    uses: ckyrouac/agentic-job/.github/workflows/agentic-job.yml@COMMIT
     permissions:
       contents: read
       issues: read
@@ -1190,7 +1190,7 @@ instead of copying the custom caller above. The broker must implement the
   [network step](review.md#configuration) mints a single-use join key in
   register and passes it as a secret to the agent job.
 - **Broker admission:** the broker operator must enable a `called_workflows`
-  policy entry for `cgwalters-forge/agentic-job/.github/workflows/agentic-job.yml`,
+  policy entry for `ckyrouac/agentic-job/.github/workflows/agentic-job.yml`,
   the exact commit pinned by the caller (`job_workflow_sha`), and the calling
   repository's numeric id (not just its name). If detection is enabled,
   `check.yml` needs its own entry at the same SHA and caller repository ID.
@@ -1220,7 +1220,7 @@ instead of copying the custom caller above. The broker must implement the
     `max-tasks` and `max-worker-tasks`, and the run kills the agent's process
     group when the session ends, before a delayed child can return. The
     migration is tracked in
-    [#4292](https://github.com/cgwalters-forge/agentic-job/issues/4292).
+    [#4292](https://github.com/ckyrouac/agentic-job/issues/4292).
 
     `agent: vibe` installs `mistral-vibe==2.26.1` into a root-owned Python
     virtual environment before hardening; it does not use the `npm` input.
@@ -1319,7 +1319,7 @@ systemd 257 or later (for `run0`), and `apt-get` or `dnf`. `sandbox
 setup` refuses a machine it has set up before, and ends by taking root
 away from the runner's user: every step after it, this workflow's and
 the actions' cleanup steps, runs without it
-([the lock](https://github.com/cgwalters-forge/actions/blob/main/secure-host/docs/setup.md#the-lock)),
+([the lock](https://github.com/ckyrouac/actions/blob/main/secure-host/docs/setup.md#the-lock)),
 which is one more reason the machine must not be one that runs another
 job afterwards. `runner` is for the other
 three jobs and defaults to `ubuntu-26.04`; where no release fits the
@@ -1490,7 +1490,7 @@ your repository:
   [another repository](review.md#another-repository).
 
 In each other caller, replace `uses: ./.github/workflows/agentic-job.yml` with
-`uses: cgwalters-forge/agentic-job/.github/workflows/agentic-job.yml@COMMIT`,
+`uses: ckyrouac/agentic-job/.github/workflows/agentic-job.yml@COMMIT`,
 using a reviewed commit. In its bounds file, set `repos` to your public
 repository and `bases` to the base branches you allow. Keep the caller's
 permissions and commit all its companion files to your default branch.
@@ -1710,7 +1710,7 @@ bot account with `repo` scope, which the Actions setting needs even
 for a public repository. Give it the `workflow` scope too: the fork is
 never synced, so a push to it brings in whatever workflow-file commits
 the output repository gained since, which was tried live only with that
-scope ([#426](https://github.com/cgwalters-forge/agentic-job/issues/426)).
+scope ([#426](https://github.com/ckyrouac/agentic-job/issues/426)).
 That is wider than the fine-grained PAT
 restricted to the exact target repositories this page used to
 recommend: a classic PAT writes to every repository its account can
@@ -1729,7 +1729,7 @@ an account cannot read it, and so cannot fork it. A
 fine-grained PAT of such an account, for "All repositories" with
 Contents, Pull requests and Administration write, would narrow it to
 the account's own repositories; which permissions GitHub asks of each
-step has not been tried here ([#426](https://github.com/cgwalters-forge/agentic-job/issues/426)). Policy refuses `create_pull_request` and
+step has not been tried here ([#426](https://github.com/ckyrouac/agentic-job/issues/426)). Policy refuses `create_pull_request` and
 `push_to_pull_request_branch` to a call without `apply-environment`, as
 it refuses `update_project`: the job token names
 nobody and has no account to fork into. Apply fails before it pushes
@@ -1790,7 +1790,7 @@ queue rule; `required-checks` permits only the corresponding gated skips and
 the required `ci` sentinel demands its success. Without a queue, a fork's
 non-documentation pull request fails that gate and needs same-repository
 branch testing instead. No PAT is forwarded to fork PRs. Queued execution is
-not proof of [event/review admission coverage](https://github.com/cgwalters-forge/agentic-job/issues/464), nor a
+not proof of [event/review admission coverage](https://github.com/ckyrouac/agentic-job/issues/464), nor a
 substitute for [human approval before enqueueing](#ci-runner-use).
 The event callers and the review caller refuse a
 fork's pull request unless their bounds say `forks = true`
@@ -1836,7 +1836,7 @@ To set it up:
     ```yaml
     jobs:
       apply:
-        uses: cgwalters-forge/agentic-job/.github/workflows/agentic-job.yml@COMMIT
+        uses: ckyrouac/agentic-job/.github/workflows/agentic-job.yml@COMMIT
         permissions:
           contents: read
           issues: read
@@ -2375,7 +2375,7 @@ are configured, and audit does not send artifact data anywhere.
 
 `check` reads a patch's text on a machine without the repository. Three
 things only the job that applies it can settle
-([#17](https://github.com/cgwalters-forge/agentic-job/issues/17)):
+([#17](https://github.com/ckyrouac/agentic-job/issues/17)):
 
 - **The base.** The commit a patch says it starts from is the
   hand-back's own claim. The job fetches the target's base branch
@@ -2439,7 +2439,7 @@ tables: organization trigger admission must be checked separately with
 `event`. Fetch organization bounds from a trusted pinned ref before
 policy evaluation. Merely wrapping `policy.yml` and fetching a file does
 not make it consume that file; reusable-workflow wiring remains part of
-[#118](https://github.com/cgwalters-forge/agentic-job/issues/118).
+[#118](https://github.com/ckyrouac/agentic-job/issues/118).
 
 ## Things a caller should know
 
@@ -2491,7 +2491,7 @@ load, so the next pull request here would show it.
 The fetch retries transient curl failures up to three times, with a
 60-second retry window, a 20-second timeout per attempt and a 5-second
 connect timeout. Transfers averaging below 1,024 bytes/second for
-5 seconds time out too. The [observed stall](https://github.com/cgwalters-forge/agentic-job/actions/runs/41888399363/job/126779024830)
+5 seconds time out too. The [observed stall](https://github.com/ckyrouac/agentic-job/actions/runs/41888399363/job/126779024830)
 exhausted the old retry window in one attempt. The last attempt can
 finish after the retry window, giving up to 80 seconds of transfer and
 backoff time, plus process scheduling. A successful download still
@@ -2528,10 +2528,10 @@ until reviewed and merged, and the feed is supplementary hardening, not an
 exfiltration boundary.
 
 The retry and requirements-file regression tests already address part of
-[#108](https://github.com/cgwalters-forge/agentic-job/issues/108). That issue
+[#108](https://github.com/ckyrouac/agentic-job/issues/108). That issue
 still tracks a CI embedded-source scan that handles `concat!` and multiline macros. The
 world-write walk it also tracked is gone, replaced by the access-time
-policy ([world-write](https://github.com/cgwalters-forge/actions/blob/main/secure-host/docs/world-write.md#access-time-world-write-policy)).
+policy ([world-write](https://github.com/ckyrouac/actions/blob/main/secure-host/docs/world-write.md#access-time-world-write-policy)).
 Source-attested prebuilt releases now replace manual release pins;
 their trust model is described below.
 
@@ -2817,7 +2817,7 @@ releases also predate the [prepare/image split](secure-host.md#the-agent-job);
 do not pass `--prepared` to an older image without that split.
 
 ```yaml
-    uses: cgwalters-forge/agentic-job/.github/workflows/agentic-job.yml@v0.6.4
+    uses: ckyrouac/agentic-job/.github/workflows/agentic-job.yml@v0.6.4
 ```
 
 and has Dependabot propose newer versions, daily:
@@ -2834,7 +2834,7 @@ updates:
       default-days: 7
     groups: # every piece on one version, in one pull request
       agentic-job:
-        patterns: ["cgwalters-forge/agentic-job*"]
+        patterns: ["ckyrouac/agentic-job*"]
 ```
 
 A tag can be moved or deleted by anyone who can push tags unless the
@@ -2863,7 +2863,7 @@ and the request, and write the rest in the caller's file.
 
 **Issues a run opens.** Issue-label bounds tighten the existing
 `create_issue` output; they do not add new output types or complete
-[#113](https://github.com/cgwalters-forge/agentic-job/issues/113).
+[#113](https://github.com/ckyrouac/agentic-job/issues/113).
 Additional output types, target-specific bounds, computed apply
 permissions and fake-agent CI coverage remain separate work for that
 issue. Where the bounds list `create_issue`, the issue's
@@ -2888,7 +2888,7 @@ publisher adds a pull request's labels only from that list, refusing the
 run before any write without it.
 Assignees remain the agent's, sanitized by gh-aw's collector, as gh-aw
 allows by default; a bounds rule for them is not written yet
-([#113](https://github.com/cgwalters-forge/agentic-job/issues/113)). A
+([#113](https://github.com/ckyrouac/agentic-job/issues/113)). A
 request that names other issues (`parent`, `blocked_by`) is refused by
 `check`, since nothing bounds which; gh-aw's handler still makes the new
 issue a sub-issue of the issue an event-triggered run was started from,

@@ -11,7 +11,7 @@ check fails the step if a probe fails; a pass is evidence for the case
 probed, not proof that the runner image meets that prerequisite.
 
 On GitHub, the step is the action
-[`cgwalters-forge/actions/secure-host`](https://github.com/cgwalters-forge/actions/blob/main/secure-host/README.md),
+[`ckyrouac/actions/secure-host`](https://github.com/ckyrouac/actions/blob/main/secure-host/README.md),
 which runs the attested, digest-pinned image this repository builds. Its
 documents are the reference for what setup does to the host
 ([further reading](#further-reading)). This page covers using it, and
@@ -34,7 +34,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: cgwalters-forge/actions/secure-host@COMMIT
+      - uses: ckyrouac/actions/secure-host@COMMIT
         with:
           egress: write-policy
       - run: make check
@@ -80,7 +80,7 @@ that one.
 
 Every later step shares one uid and one trust level, so each can read
 what another left in the workspace, the environment or the job's tokens
-([threat model](https://github.com/cgwalters-forge/actions/blob/main/secure-host/docs/threat-model.md#what-a-later-step-can-count-on-and-what-it-cannot)).
+([threat model](https://github.com/ckyrouac/actions/blob/main/secure-host/docs/threat-model.md#what-a-later-step-can-count-on-and-what-it-cannot)).
 
 ## Inputs and outputs
 
@@ -121,7 +121,7 @@ The forwarder gets these changes only with the next pinned image:
 | Change | Effect |
 | --- | --- |
 | CentOS Stream 10 admitted | Uses `rhel-cloud.toml`, which also stops cockpit, sssd-kcm, gssproxy and sshd |
-| Core dumps discarded under `host.deny-runner-reads` | Stops a step forcing a dump of another runner process to read its memory ([#1618](https://github.com/cgwalters-forge/agentic-job/issues/1618)). Every job on the host loses its core dumps; set `host.deny-runner-reads = false` if you need them |
+| Core dumps discarded under `host.deny-runner-reads` | Stops a step forcing a dump of another runner process to read its memory ([#1618](https://github.com/ckyrouac/agentic-job/issues/1618)). Every job on the host loses its core dumps; set `host.deny-runner-reads = false` if you need them |
 | Ubuntu package downloads share a 10-minute deadline, then up to 5 seconds to stop apt | After the `apt` stage, a stalled connection still fails sooner on apt's own timeout; the failure names the stage that timed out |
 
 ## On a host without a GitHub Actions runner
@@ -134,7 +134,7 @@ Follow the [release manifest verification recipe](gitlab.md#pinned-release-binar
 then check `secure-host-x86_64-unknown-linux-musl` against `.sha256["secure-host"]`
 and `world_write.bpf.o` against `.sha256["world_write.bpf.o"]` from the same
 verified manifest before installing either asset. Check the
-[loader prerequisites](https://github.com/cgwalters-forge/actions/blob/main/secure-host/docs/world-write.md#loading).
+[loader prerequisites](https://github.com/ckyrouac/actions/blob/main/secure-host/docs/world-write.md#loading).
 
 Save this as `host.toml`, replacing `runner` with the existing non-root job user:
 
@@ -184,12 +184,12 @@ checks what the agent hands back ([safe outputs](safe-outputs.md)).
 With an image built from this source (`image-archive`), the job first runs
 `sudo agentic-job sandbox prepare` to install the agents; the pinned image
 rejects the prepared configuration until
-[#2656](https://github.com/cgwalters-forge/agentic-job/issues/2656).
+[#2656](https://github.com/ckyrouac/agentic-job/issues/2656).
 
 ### The egress write policy for an agent job
 
 Without the
-[egress write policy](https://github.com/cgwalters-forge/actions/blob/main/secure-host/docs/egress.md#egress-write-policy-opt-in),
+[egress write policy](https://github.com/ckyrouac/actions/blob/main/secure-host/docs/egress.md#egress-write-policy-opt-in),
 the runner's user can write anywhere but the metadata service. An agent
 run with the egress proxy on requires it: `agentic-job config` turns it on
 when unset and refuses an explicit `false`. The workflow's
@@ -259,11 +259,11 @@ The action's documents describe the host in full:
 
 | Topic | Document |
 | --- | --- |
-| The contract and its caveats | [README](https://github.com/cgwalters-forge/actions/blob/main/secure-host/README.md) |
-| What a later step can count on | [threat model](https://github.com/cgwalters-forge/actions/blob/main/secure-host/docs/threat-model.md) |
-| What setup changes, the lock, containers | [setup](https://github.com/cgwalters-forge/actions/blob/main/secure-host/docs/setup.md) |
-| The egress proxy and write policy | [egress](https://github.com/cgwalters-forge/actions/blob/main/secure-host/docs/egress.md) |
-| The world-write policy and its loader | [world-write](https://github.com/cgwalters-forge/actions/blob/main/secure-host/docs/world-write.md) |
-| Reads between the runner's processes | [runner reads](https://github.com/cgwalters-forge/actions/blob/main/secure-host/docs/runner-reads.md) |
-| What `sandbox check` proves | [probes](https://github.com/cgwalters-forge/actions/blob/main/secure-host/docs/probes.md) |
-| Where each probe has been seen to fail, timings | [evidence](https://github.com/cgwalters-forge/actions/blob/main/secure-host/docs/evidence.md) |
+| The contract and its caveats | [README](https://github.com/ckyrouac/actions/blob/main/secure-host/README.md) |
+| What a later step can count on | [threat model](https://github.com/ckyrouac/actions/blob/main/secure-host/docs/threat-model.md) |
+| What setup changes, the lock, containers | [setup](https://github.com/ckyrouac/actions/blob/main/secure-host/docs/setup.md) |
+| The egress proxy and write policy | [egress](https://github.com/ckyrouac/actions/blob/main/secure-host/docs/egress.md) |
+| The world-write policy and its loader | [world-write](https://github.com/ckyrouac/actions/blob/main/secure-host/docs/world-write.md) |
+| Reads between the runner's processes | [runner reads](https://github.com/ckyrouac/actions/blob/main/secure-host/docs/runner-reads.md) |
+| What `sandbox check` proves | [probes](https://github.com/ckyrouac/actions/blob/main/secure-host/docs/probes.md) |
+| Where each probe has been seen to fail, timings | [evidence](https://github.com/ckyrouac/actions/blob/main/secure-host/docs/evidence.md) |

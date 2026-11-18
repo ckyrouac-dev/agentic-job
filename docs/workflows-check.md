@@ -187,7 +187,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          repository: cgwalters-forge/agentic-job
+          repository: ckyrouac/agentic-job
           ref: 6531014325c39dfa58571053ceed6b2da07edd79
           path: checker
           persist-credentials: false
