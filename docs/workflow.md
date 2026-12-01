@@ -300,8 +300,9 @@ mint identity tokens for any audience, not only the broker's: a cloud
 whose trust policy admits this repository would take them
 ([one trust level for the rest of the job](https://github.com/ckyrouac/actions/blob/main/secure-host/docs/threat-model.md#one-trust-level-for-the-rest-of-the-job)).
 So `agentic-job.yml` registers in a job of its own, `register`, before
-the agent's. It has `id-token: write` and no other permission, checks
-out nothing, and runs only the policy job's binary
+the agent's. It has `id-token: write` and `contents: read` solely for an
+optional trusted caller network action; when networking is off it checks
+out no caller code. It runs the policy job's binary
 (`agentic-job register`), on the agent's runner, which is on the
 broker's network as the agent must be. What leaves it is the broker's
 run token: narrow (inference for this run), capped by the broker,
@@ -1192,6 +1193,41 @@ cannot reach a private proxy.
   token; the agent job must join without one. For example, `review.yml`'s
   [network step](review.md#configuration) mints a single-use join key in
   register and passes it as a secret to the agent job.
+- **Reusable-workflow Tailnet opt-in:** `agentic-job.yml` defaults
+  `network` to `false`, so existing callers (including fake/manual runs)
+  keep their current network behavior. To opt in, the trusted caller must
+  also provide `.github/agentic-job/network/action.yml`; it is checked out
+  from the policy-selected caller ref, never from an event's pull-request
+  head. This repository's
+  [network action](../.github/agentic-job/network/action.yml) is an example
+  of the required register-to-agent handoff. Set these trusted repository
+  variables, without substituting guessed values:
+  `TAILSCALE_OAUTH_CLIENT_ID`, `TAILSCALE_AUDIENCE`, and `TAILSCALE_TAGS`.
+  Pass them explicitly:
+
+  ```yaml
+  with:
+    network: true
+    inference-url: ${{ vars.INFERENCE_URL }}
+    inference-audience: ${{ vars.INFERENCE_AUDIENCE }}
+    network-oauth-client-id: ${{ vars.TAILSCALE_OAUTH_CLIENT_ID }}
+    network-audience: ${{ vars.TAILSCALE_AUDIENCE }}
+    network-tags: ${{ vars.TAILSCALE_TAGS }}
+  ```
+
+  Missing Tailnet settings, a missing runtime `inference-url`, or the
+  caller action fail before joining or minting a key.
+  The trusted register job uses its OIDC identity to join and mint one
+  single-use, ephemeral key; the agent receives it only as `NETWORK_SECRET`,
+  joins before secure-host, and consumes it there. The agent has no OIDC
+  permission and never receives the Tailnet OAuth credential. Configure
+  Tailscale federation to admit only the intended trusted workflow/caller,
+  and keep the tags least-privilege. The broker URL and inference audience
+  remain the runtime-configurable `inference-url` and `inference-audience`
+  settings above; no broker address is embedded in the workflow. The pinned
+  Tailnet action disables Tailnet DNS acceptance, so use the broker's
+  hostname only if the runner can resolve it independently; otherwise set
+  `inference-url` to its Tailnet IP once the deployment supplies that value.
 - **Broker admission:** the broker operator must enable a `called_workflows`
   policy entry for `ckyrouac/agentic-job/.github/workflows/agentic-job.yml`,
   the exact commit pinned by the caller (`job_workflow_sha`), and the calling
