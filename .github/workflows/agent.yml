@@ -36,6 +36,18 @@ on:
           commit, as root before secure-host: review.yml's step for reaching the inference proxy
         type: boolean
         default: false
+      network-oauth-client-id:
+        description: Explicit Tailscale OAuth client ID for the caller's network action
+        type: string
+        default: ""
+      network-audience:
+        description: Explicit Tailscale OIDC audience for the caller's network action
+        type: string
+        default: ""
+      network-tags:
+        description: Comma-separated Tailscale tags for the caller's network action
+        type: string
+        default: ""
       review-history:
         description: >-
           For review.yml: the pull request whose earlier reviews by the review job `run` puts in
@@ -180,16 +192,24 @@ jobs:
           CALLER_PRIVATE: ${{ toJSON(github.event.repository.private) }}
           AGENT_USER: ${{ inputs.agent-user }}
         run: python3 .agentic-job-source/workflow/runner-setup.py admit
+      - name: Require the caller's network action
+        if: ${{ inputs.network }}
+        run: |
+          test -f .github/agentic-job/network/action.yml ||
+            { echo '::error::network requires .github/agentic-job/network/action.yml in the trusted caller checkout'; exit 1; }
       # With `network`: the deployment's step for reaching the inference
       # proxy (a VPN or tailnet join), as root before anything of the
       # agent's is on the machine. It is the caller's, from the policy
       # job's commit (review.yml's base, never a pull request's head);
       # absent, nothing runs.
       - name: The caller's network step
-        if: ${{ inputs.network && hashFiles('.github/agentic-job/network/action.yml') != '' }}
+        if: ${{ inputs.network }}
         uses: ./.github/agentic-job/network # zizmor: ignore[self-repository] The caller's own action at the policy-decided commit.
         with:
           secret: ${{ secrets.NETWORK_SECRET }}
+          oauth-client-id: ${{ inputs.network-oauth-client-id }}
+          audience: ${{ inputs.network-audience }}
+          tags: ${{ inputs.network-tags }}
       # Where the configuration names an inference proxy: a TCP connection
       # to it as the runner's user, before setup, so that a runner off the
       # proxy's network fails here and says so rather than in a probe of

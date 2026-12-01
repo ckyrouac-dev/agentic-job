@@ -266,6 +266,7 @@ the live pull request again before using the result.
 | `AGENT_CONFIG_REPO`, `AGENT_CONFIG_PATH` | optional, opencode's or Vibe's configuration |
 | `REVIEW_BOT_IDS` | optional, [bots reviewed automatically](#when-a-review-runs) |
 | `REVIEW_POOLS` | for [dispatched reviews](#dispatched-reviews) |
+| `TAILSCALE_OAUTH_CLIENT_ID`, `TAILSCALE_AUDIENCE`, `TAILSCALE_TAGS` | required by this repository's network action for an explicit federated Tailnet join with least-privilege node tags |
 
 [Optional features](#optional-features) add their own variables. The secret
 `SAFE_OUTPUTS_PAT` optionally lets apply post as a user. The broker must

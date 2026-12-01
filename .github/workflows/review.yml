@@ -369,6 +369,10 @@ jobs:
         id: network
         if: ${{ hashFiles('.github/agentic-job/network/action.yml') != '' }}
         uses: ./.github/agentic-job/network # zizmor: ignore[self-repository] The caller's own action at the policy-decided base commit, not the head.
+        with:
+          oauth-client-id: ${{ vars.TAILSCALE_OAUTH_CLIENT_ID }}
+          audience: ${{ vars.TAILSCALE_AUDIENCE }}
+          tags: ${{ vars.TAILSCALE_TAGS }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.policy.outputs.binary-artifact-id }},${{ needs.policy.outputs.policy-artifact-id }}
@@ -412,6 +416,9 @@ jobs:
       runner: ${{ vars.AGENT_RUNNER || '"ubuntu-26.04"' }}
       github-reads: true
       network: true
+      network-oauth-client-id: ${{ vars.TAILSCALE_OAUTH_CLIENT_ID }}
+      network-audience: ${{ vars.TAILSCALE_AUDIENCE }}
+      network-tags: ${{ vars.TAILSCALE_TAGS }}
       # With the variable REVIEW_HISTORY, the agent is given this pull
       # request's earlier reviews by this job, as untrusted data, to settle
       # their findings before raising new ones (docs/review.md#review-history).
