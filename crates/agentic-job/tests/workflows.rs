@@ -2626,31 +2626,33 @@ open('writer-finished', 'w').close()
 }
 
 #[test]
-fn network_refuses_debug_logging_before_minting() {
+fn network_uses_the_pinned_action_for_join_and_mint() {
     let file = ".github/agentic-job/network/action.yml";
     let doc = definition(file);
     let steps = steps(&doc);
-    assert_eq!(steps[0]["name"].as_str(), Some("Refuse step debug logging"));
-    assert_eq!(steps[0]["if"].as_str(), Some("${{ inputs.secret == '' }}"));
-    assert!(
-        steps
-            .iter()
-            .position(|s| s["name"].as_str() == Some("Mint the agent job's key"))
-            .unwrap()
-            > 0
+    let join = named_step(&doc, "Join the caller's Tailnet");
+    assert_eq!(
+        join["uses"].as_str(),
+        Some("ckyrouac/actions/tailscale@9dbbb0df96fee81f5f25ef530ff244c202bee078")
     );
-    for value in [None, Some(""), Some("0"), Some("1")] {
-        let dir = tempfile::tempdir().unwrap();
-        let env: Vec<_> = value.map(|v| ("RUNNER_DEBUG", v)).into_iter().collect();
-        let result = run_step(file, "Refuse step debug logging", dir.path(), &env);
-        let ok = value.is_none_or(str::is_empty);
-        assert_eq!(result.status.success(), ok, "{value:?}: {result:?}");
-        if !ok {
-            assert!(
-                String::from_utf8_lossy(&result.stdout).starts_with("::error::Refusing to mint")
-            );
-        }
-    }
+    assert_eq!(
+        join["with"]["authkey"].as_str(),
+        Some("${{ inputs.secret }}")
+    );
+    assert_eq!(
+        join["with"]["mint"].as_str(),
+        Some("${{ inputs.secret == '' && 'true' || 'false' }}")
+    );
+    assert_eq!(
+        doc["outputs"]["secret"]["value"].as_str(),
+        Some("${{ steps.tailscale.outputs.key }}")
+    );
+    assert!(
+        steps[0]["run"]
+            .as_str()
+            .unwrap()
+            .contains("must be explicitly configured")
+    );
     let pinned = Regex::new(r"^[\w-]+/[\w./-]+@[0-9a-f]{40}$").unwrap();
     for step in steps {
         if let Some(action) = step["uses"].as_str() {
@@ -2994,7 +2996,10 @@ fn agent_credentials_stay_in_their_deterministic_jobs_and_steps() {
             .lines()
             .filter(|l| l.contains("needs.register.outputs"))
             .collect::<Vec<_>>(),
-        ["      INFERENCE_RUN_TOKEN: ${{ needs.register.outputs.run-token }}"]
+        [
+            "      INFERENCE_RUN_TOKEN: ${{ needs.register.outputs.run-token }}",
+            "      NETWORK_SECRET: ${{ needs.register.outputs.network-secret }}"
+        ]
     );
     assert_eq!(
         agent
@@ -3005,11 +3010,12 @@ fn agent_credentials_stay_in_their_deterministic_jobs_and_steps() {
     );
     let doc = definition("agentic-job.yml");
     let register = &doc["jobs"]["register"];
-    assert_eq!(register["permissions"].as_hash().unwrap().len(), 1);
+    assert_eq!(register["permissions"].as_hash().unwrap().len(), 2);
+    assert_eq!(register["permissions"]["contents"].as_str(), Some("read"));
     assert_eq!(register["permissions"]["id-token"].as_str(), Some("write"));
     let register_text = job(&wrapper, "register");
     assert!(
-        !Regex::new(r"secrets\.|checkout|github\.token")
+        !Regex::new(r"secrets\.|github\.token")
             .unwrap()
             .is_match(register_text)
     );
@@ -3029,7 +3035,11 @@ fn agent_credentials_stay_in_their_deterministic_jobs_and_steps() {
         .collect();
     assert_eq!(
         uses,
-        ["actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333"]
+        [
+            "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+            "./.github/agentic-job/network",
+            "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333"
+        ]
     );
     assert!(named_step(&doc, "Register the run at the inference proxy")["run"].as_str().unwrap().trim_end().ends_with(r#""$JOB_DIR/agentic-job" register --config "$JOB_DIR/config.toml" --output "$GITHUB_OUTPUT""#));
     assert_eq!(
@@ -3084,6 +3094,10 @@ fn wrapper_forwards_policy_settings_without_reinterpretation() {
         "github-reads",
         "secure-host-image-artifact-id",
         "agent-user",
+        "network",
+        "network-oauth-client-id",
+        "network-audience",
+        "network-tags",
     ];
     let inputs = |doc: &yaml_rust2::Yaml| {
         doc["on"]["workflow_call"]["inputs"]
@@ -3357,13 +3371,130 @@ fn caller_network_credentials_are_spent_before_the_agent() {
             .unwrap()
             .is_match(job(&text, "register"))
     );
+    let generic = definition("agentic-job.yml");
+    let generic_workflow = workflow("agentic-job.yml");
+    let generic_inputs = &generic["on"]["workflow_call"]["inputs"];
+    assert_eq!(generic_inputs["network"]["default"].as_bool(), Some(false));
+    for input in [
+        "network-oauth-client-id",
+        "network-audience",
+        "network-tags",
+    ] {
+        assert_eq!(generic_inputs[input]["default"].as_str(), Some(""));
+    }
+    let generic_register = &generic["jobs"]["register"];
+    assert_eq!(
+        generic_register["outputs"]["network-secret"].as_str(),
+        Some("${{ steps.network.outputs.secret }}")
+    );
+    let settings = named_step(&generic, "Require explicit Tailscale settings");
+    assert_eq!(settings["if"].as_str(), Some("${{ inputs.network }}"));
+    assert_eq!(
+        settings["env"]["OAUTH_CLIENT_ID"].as_str(),
+        Some("${{ inputs.network-oauth-client-id }}")
+    );
+    assert_eq!(
+        settings["env"]["AUDIENCE"].as_str(),
+        Some("${{ inputs.network-audience }}")
+    );
+    assert_eq!(
+        settings["env"]["TAGS"].as_str(),
+        Some("${{ inputs.network-tags }}")
+    );
+    assert_eq!(
+        settings["env"]["INFERENCE_URL"].as_str(),
+        Some("${{ inputs.inference-url }}")
+    );
+    assert!(
+        settings["run"]
+            .as_str()
+            .unwrap()
+            .contains("if [[ -z \"${!name}\" ]]")
+    );
+    assert!(
+        settings["run"]
+            .as_str()
+            .unwrap()
+            .contains("if [[ -z \"$INFERENCE_URL\" ]]")
+    );
+    assert_eq!(
+        generic["jobs"]["agent"]["secrets"]["NETWORK_SECRET"].as_str(),
+        Some("${{ needs.register.outputs.network-secret }}")
+    );
+    assert_eq!(
+        generic["jobs"]["agent"]["with"]["network"].as_str(),
+        Some("${{ inputs.network }}")
+    );
+    let generic_steps = generic_register["steps"].as_vec().unwrap();
+    let generic_join = named_step(&generic, "The caller's network step");
+    assert_eq!(generic_join["if"].as_str(), Some("${{ inputs.network }}"));
+    assert_eq!(generic_join["uses"].as_str(), Some(network));
+    assert_eq!(
+        generic_join["with"]["oauth-client-id"].as_str(),
+        Some("${{ inputs.network-oauth-client-id }}")
+    );
+    assert_eq!(
+        generic_join["with"]["audience"].as_str(),
+        Some("${{ inputs.network-audience }}")
+    );
+    assert_eq!(
+        generic_join["with"]["tags"].as_str(),
+        Some("${{ inputs.network-tags }}")
+    );
+    let generic_checkout = generic_steps
+        .iter()
+        .find(|step| {
+            step["uses"]
+                .as_str()
+                .is_some_and(|uses| uses.starts_with("actions/checkout@"))
+        })
+        .unwrap();
+    assert_eq!(
+        generic_checkout["with"]["ref"].as_str(),
+        Some("${{ needs.policy.outputs.ref }}")
+    );
+    assert_eq!(
+        generic_checkout["with"]["persist-credentials"].as_bool(),
+        Some(false)
+    );
+    let generic_agent = definition("agent.yml");
+    let generic_agent_join = named_step(&generic_agent, "The caller's network step");
+    assert_eq!(
+        generic_agent_join["with"]["secret"].as_str(),
+        Some("${{ secrets.NETWORK_SECRET }}")
+    );
+    assert_eq!(
+        generic_agent_join["with"]["oauth-client-id"].as_str(),
+        Some("${{ inputs.network-oauth-client-id }}")
+    );
+    assert!(
+        workflow("agent.yml")
+            .find("uses: ./.github/agentic-job/network")
+            .unwrap()
+            < workflow("agent.yml")
+                .find("uses: ./.agentic-job-source/secure-host")
+                .unwrap()
+    );
+    let network_action =
+        std::fs::read_to_string(root().join(".github/agentic-job/network/action.yml")).unwrap();
+    assert!(
+        network_action
+            .contains("ckyrouac/actions/tailscale@9dbbb0df96fee81f5f25ef530ff244c202bee078")
+    );
+    assert!(network_action.contains("mint: ${{ inputs.secret == '' && 'true' || 'false' }}"));
+    assert!(network_action.contains("authkey: ${{ inputs.secret }}"));
+    assert!(network_action.contains("value: ${{ steps.tailscale.outputs.key }}"));
+    assert!(!network_action.contains("cgwalters-forge"));
+    assert!(!network_action.contains("tailnets.json"));
+    assert!(network_action.contains("inputs.oauth-client-id"));
+    assert!(network_action.contains("inputs.audience"));
+    assert!(network_action.contains("inputs.tags"));
+    assert!(network_action.contains("must be explicitly configured"));
+    assert!(definition("example.yml")["jobs"]["run"]["with"]["network"].is_badvalue());
     let doc = definition("agent.yml");
     let join = named_step(&doc, "The caller's network step");
     assert_eq!(join["uses"].as_str(), Some(network));
-    assert_eq!(
-        join["if"].as_str(),
-        Some("${{ inputs.network && hashFiles('.github/agentic-job/network/action.yml') != '' }}")
-    );
+    assert_eq!(join["if"].as_str(), Some("${{ inputs.network }}"));
     assert_eq!(
         join["with"]["secret"].as_str(),
         Some("${{ secrets.NETWORK_SECRET }}")
@@ -3386,7 +3517,6 @@ fn caller_network_credentials_are_spent_before_the_agent() {
             .unwrap()
             < agent.find(&format!("uses: {network}")).unwrap()
     );
-    let forbidden = Regex::new(r"(?i)tailscale|join(?:s|ing)? (?:a|the) tailnet").unwrap();
     let foreign = Regex::new(r"ckyrouac/actions(?:/([\w/-]+))?").unwrap();
     let files = std::fs::read_dir(root().join(".github/workflows"))
         .unwrap()
@@ -3396,20 +3526,21 @@ fn caller_network_credentials_are_spent_before_the_agent() {
                 "prepare/action.yml",
                 "run/action.yml",
                 "secure-host/action.yml",
+                ".github/agentic-job/network/action.yml",
             ]
             .map(|s| root().join(s)),
         );
     for file in files {
         let text = std::fs::read_to_string(&file).unwrap();
-        assert!(!forbidden.is_match(&text), "{file:?}");
         for found in foreign.captures_iter(&text) {
-            assert_eq!(
-                found.get(1).map(|m| m.as_str()),
-                Some("secure-host"),
-                "{file:?}"
+            let action = found.get(1).map(|m| m.as_str());
+            assert!(
+                action == Some("secure-host") || action == Some("tailscale"),
+                "{file:?}: {action:?}"
             );
         }
     }
+    assert!(!generic_workflow.contains("cgwalters-forge"));
 }
 
 /// Apply's result step only reads what the job wrote and writes step
@@ -3937,7 +4068,7 @@ fn agent_secret_contract_accepts_only_the_intended_credentials() {
     );
     assert_eq!(
         names(&wrapper["jobs"]["agent"]["secrets"]),
-        ["INFERENCE_RUN_TOKEN"]
+        ["INFERENCE_RUN_TOKEN", "NETWORK_SECRET"]
     );
     for (file, keys) in [
         ("agentic-job.yml", &["MCP_TOKEN", "INFERENCE_API_KEY"][..]),
@@ -4644,7 +4775,7 @@ const SHAPES: &[(&str, &str, &[&str], &[&str])] = &[
         "agentic-job.yml",
         "",
         &[r"value: \$\{\{ jobs.agent.outputs.session-endpoint \}\}"],
-        &[r"\n {6}network:"],
+        &[r"cgwalters-forge|tailnets\.json|forgejo\.tail"],
     ),
     (
         "review.yml",

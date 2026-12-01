@@ -75,6 +75,8 @@ Inputs:
 - runners and the binary: `runner`, `agent-runner`, `build-binary`;
 - inference: `inference-url`, `inference-register` (`github-oidc`,
   `plain`, `token-file`), `inference-audience`, `inference-token-file`;
+- network: `network` (false by default), `network-oauth-client-id`,
+  `network-audience`, `network-tags`;
 - limits: `timeout`, `max-requests`, `max-tasks`, `budget-usd`;
 - applying: `output-repo`, `item-repo`, `apply-environment`,
   `apply-partial`, `apply-staged`, `require-safe-outputs-pat`,

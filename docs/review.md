@@ -693,10 +693,14 @@ dispatcher could set:
   checkout of the trusted base (the commit the policy job decided), never
   the pull request's head, so a pull request cannot change what runs
   there: changing it takes a merge to the base branch, like changing
-  `review.yml`. It gets no repository secret. The register job's identity
-  token is there for a federated join; the agent job has none, since the
-  agent is the runner's user. So the step may leave the agent job a
-  credential of its own minting as its `secret` output: `review.yml`
+  `review.yml`. It gets no repository secret. It must receive explicit
+  `TAILSCALE_OAUTH_CLIENT_ID`, `TAILSCALE_AUDIENCE` and `TAILSCALE_TAGS`
+  repository variables; without them the step fails before joining or
+  minting a key, rather than using an owner-specific Tailnet lookup. The
+  register job's identity token is there for a federated join; the agent
+  job has none, since the agent is the runner's user. So the step may leave
+  the agent job a credential of its own minting as its `secret` output:
+  `review.yml`
   passes it to `agent.yml` as the secret `NETWORK_SECRET`, which gives it
   to the step there alone, as its `secret` input. It has to be spent by
   that join, as a single-use key is: whatever is still valid after
@@ -707,8 +711,8 @@ dispatcher could set:
 This repository's own review gate, the `pull_request_target` caller of the
 same file, keeps working through that route: its network step is
 [`.github/agentic-job/network`](../.github/agentic-job/network/action.yml),
-which joins this deployment's tailnet, and its variables name this
-deployment's proxy. Other repositories of this deployment call
+which joins the explicitly configured Tailnet, and its variables name the
+proxy. Other repositories of this deployment call
 `cgwalters-forge/actions`' `cgwalters-review.yml`, which composes the same
 jobs at a release with that join. The inline join this replaces ran
 here; the network step itself has not yet run on a real pull request.
@@ -719,6 +723,7 @@ It needs these repository or organization variables, and with a broker no secret
 | `AGENT` | `claude`, `opencode` or `vibe`; unset fails the run rather than fall back to the scripted agent |
 | `AGENT_MODEL` | the model, as the proxy serves it |
 | `INFERENCE_URL`, `INFERENCE_AUDIENCE` | the proxy, and the audience of the run's identity token |
+| `TAILSCALE_OAUTH_CLIENT_ID`, `TAILSCALE_AUDIENCE`, `TAILSCALE_TAGS` | required by this repository's network action for an explicit federated join and least-privilege node tags |
 | `INFERENCE_REGISTER`, `INFERENCE_PROVIDER` | optional; `api-key`, a provider's API key in place of a broker ([inference](inference.md#a-provider-api-key)), is refused for now, as in `agentic-job.yml`: the agent is the runner's user, which would hold the key |
 | `AGENT_RUNNER` | optional, a runner label as JSON |
 | `AGENT_CONFIG` | optional, the caller's runner configuration file; default this repository's [`hosted.toml`](../.github/agentic-job/hosted.toml) at the called commit, written for `ubuntu-26.04` |

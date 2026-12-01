@@ -691,6 +691,7 @@ fn try_it_caller_fits_its_bounds_and_configuration() {
     let job = |name: &str| workflow.split(&format!("\n  {name}:\n")).nth(1).unwrap();
     let mut asked = [permissions(job("agent")), permissions(job("register"))].concat();
     asked.sort();
+    asked.dedup();
     assert_eq!(permissions(caller), asked);
     assert!(!input("apply-environment").is_empty());
     let temp = tempfile::tempdir().unwrap();

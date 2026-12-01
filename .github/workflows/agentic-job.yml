@@ -196,6 +196,24 @@ on:
         description: For `token-file`, where on the agent's runner the token is
         type: string
         default: ""
+      network:
+        description: >-
+          Run the caller's trusted network action in register and before secure-host in the agent job;
+          requires runtime inference-url. False leaves the existing runner network unchanged
+        type: boolean
+        default: false
+      network-oauth-client-id:
+        description: Tailscale OAuth client ID for the caller's network action; required with network
+        type: string
+        default: ""
+      network-audience:
+        description: Explicit Tailscale OIDC audience for the caller's network action; required with network
+        type: string
+        default: ""
+      network-tags:
+        description: Comma-separated, least-privilege Tailscale tags for the caller's network action; required with network
+        type: string
+        default: ""
       timeout:
         description: Minutes the agent may run
         type: string
@@ -523,10 +541,11 @@ jobs:
   # out of the agent's job, which then holds no `id-token` (tracker#674):
   # there any step, or anything that became the runner's user, could mint
   # identity tokens for any audience, the clouds' that trust this
-  # repository included. This job has that permission and nothing else,
-  # checks out nothing and runs the policy job's binary alone, which asks
-  # for a token of the configuration's audience and hands on only the run
-  # token the proxy answers with: narrow, capped by the proxy, expiring,
+  # repository included. It has only the read permission needed to check out
+  # the trusted caller's network action when opted in, and runs the policy
+  # job's binary to register the run and hands on only its run token plus an
+  # optional single-use network key. The run token is narrow, capped by the
+  # proxy, expiring,
   # and ended by `run`. Another mode, or none, writes nothing, and `run`
   # registers as before. On the agent's runner, which is on the proxy's
   # network as the agent has to be.
@@ -537,6 +556,7 @@ jobs:
     runs-on: ${{ fromJSON(inputs.agent-runner) }}
     timeout-minutes: 10
     permissions:
+      contents: read
       id-token: write
     # A plain job output, the one way GitHub passes a value from a job:
     # it drops an output that is masked. It is read only by the agent's
@@ -545,6 +565,7 @@ jobs:
     # here as it is set, so `register` then refuses.
     outputs:
       run-token: ${{ steps.register.outputs.run-token }}
+      network-secret: ${{ steps.network.outputs.secret }}
     steps:
       # As check.yml's: the binary and configuration of a policy call of
       # another commit would register with that commit's code.
@@ -562,6 +583,42 @@ jobs:
           # Empty IDs would make download-artifact take every upload.
           [[ "$BINARY" =~ ^[1-9][0-9]*$ && "$POLICY" =~ ^[1-9][0-9]*$ ]] ||
             { echo '::error::register requires binary and policy upload IDs from policy'; exit 1; }
+      - name: Require explicit Tailscale settings
+        if: ${{ inputs.network }}
+        env:
+          OAUTH_CLIENT_ID: ${{ inputs.network-oauth-client-id }}
+          AUDIENCE: ${{ inputs.network-audience }}
+          TAGS: ${{ inputs.network-tags }}
+          INFERENCE_URL: ${{ inputs.inference-url }}
+        run: |
+          for name in OAUTH_CLIENT_ID AUDIENCE TAGS; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::network requires the caller to set network-oauth-client-id, network-audience and network-tags"
+              exit 1
+            fi
+          done
+          if [[ -z "$INFERENCE_URL" ]]; then
+            echo "::error::network requires a runtime-configured inference-url"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ inputs.network }}
+        with:
+          ref: ${{ needs.policy.outputs.ref }}
+          persist-credentials: false
+      - name: Require the caller's network action
+        if: ${{ inputs.network }}
+        run: |
+          test -f .github/agentic-job/network/action.yml ||
+            { echo '::error::network requires .github/agentic-job/network/action.yml in the trusted caller checkout'; exit 1; }
+      - name: The caller's network step
+        id: network
+        if: ${{ inputs.network }}
+        uses: ./.github/agentic-job/network # zizmor: ignore[self-repository] The caller's action from the policy-decided ref.
+        with:
+          oauth-client-id: ${{ inputs.network-oauth-client-id }}
+          audience: ${{ inputs.network-audience }}
+          tags: ${{ inputs.network-tags }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.policy.outputs.binary-artifact-id }},${{ needs.policy.outputs.policy-artifact-id }}
@@ -590,10 +647,15 @@ jobs:
     uses: ./.github/workflows/agent.yml # zizmor: ignore[self-repository] Call the reusable workflow from this revision.
     secrets:
       INFERENCE_RUN_TOKEN: ${{ needs.register.outputs.run-token }}
+      NETWORK_SECRET: ${{ needs.register.outputs.network-secret }}
     with:
       policy: ${{ toJSON(needs.policy.outputs) }}
       runner: ${{ inputs.agent-runner }}
       github-reads: ${{ inputs.github-reads }}
+      network: ${{ inputs.network }}
+      network-oauth-client-id: ${{ inputs.network-oauth-client-id }}
+      network-audience: ${{ inputs.network-audience }}
+      network-tags: ${{ inputs.network-tags }}
       secure-host-image-artifact-id: ${{ inputs.secure-host-image-artifact-id }}
       agent-user: ${{ inputs.agent-user }}
 
