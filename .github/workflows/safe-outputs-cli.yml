@@ -4,7 +4,7 @@
 # fixed destination and refuse incomplete lookups and absent-proof reruns.
 # No caller-selected revision, target, code artifact or credential is executed
 # in apply. Issue #2 is the standalone CLI proof target; CI e2e-full keeps its
-# separate issue-64 fixture.
+# separate issue-65 fixture.
 # check runs secure-host; apply is a trusted artifact consumer
 # (docs/workflows-check.md#trusted-artifact-consumers): it builds the CLI from
 # this run's commit outside its workspace and reads the artifact as data. That

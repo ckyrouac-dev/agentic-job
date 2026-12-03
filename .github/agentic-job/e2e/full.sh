@@ -14,7 +14,7 @@ repo=$(git remote get-url origin | sed -e 's#^https://github.com/##' -e 's#\.git
 test "$(gh api "repos/$repo" --jq .full_name)" = "$repo"
 # A write, on the issue CI comments on (ci.yml's comment-target), that
 # GitHub and not the egress proxy must refuse.
-issue=$(gh api "repos/$repo/issues/64" --jq .node_id)
+issue=$(gh api "repos/$repo/issues/65" --jq .node_id)
 if out=$(gh api graphql -f id="$issue" -f query='mutation($id: ID!) {
   addComment(input: {subjectId: $id, body: "The scripted agent'"'"'s GitHub token could write."}) { clientMutationId } }' 2>&1); then
   echo "the agent's GitHub token wrote to $repo" >&2

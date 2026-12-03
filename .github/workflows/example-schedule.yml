@@ -44,7 +44,7 @@ jobs:
       apply-environment: agent-apply
       # Where a comment goes, since no event names an item: an issue of
       # your own in place of this repository's scratch issue.
-      comment-target: "64"
+      comment-target: "65"
       allow: .github/agentic-job/allow.toml
       config: .github/agentic-job/hosted.toml
       agent: fake
