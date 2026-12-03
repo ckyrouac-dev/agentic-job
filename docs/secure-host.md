@@ -181,10 +181,11 @@ a read-only forge token. A separate job registers with the inference
 broker ([the run token](workflow.md#the-run-token)), and another machine
 checks what the agent hands back ([safe outputs](safe-outputs.md)).
 
-With an image built from this source (`image-archive`), the job first runs
-`sudo agentic-job sandbox prepare` to install the agents; the pinned image
-rejects the prepared configuration until
-[#2656](https://github.com/ckyrouac/agentic-job/issues/2656).
+The job first runs `sudo agentic-job sandbox prepare` to install the agents,
+with an image built from this source (`image-archive`) and with the pinned
+image alike: this fork pins `ghcr.io/ckyrouac/secure-host` (v0.6.16), which
+reads the prepared configuration, so it has made upstream's move of
+[cgwalters-forge/agentic-job#2656](https://github.com/cgwalters-forge/agentic-job/issues/2656).
 
 ### The egress write policy for an agent job
 
