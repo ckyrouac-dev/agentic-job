@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use agentic_job::config::Register;
 use agentic_job::run::inference::{
-    Ended, Endpoint, Identity, Mode, NEVER, OIDC_TOKEN_VAR, OIDC_URL_VAR, OidcRequest,
-    RECORD_SCHEMA, Retry, Run, Token,
+    Ended, Endpoint, Identity, Mode, NEVER, NO_CREDENTIAL, OIDC_TOKEN_VAR, OIDC_URL_VAR,
+    OidcRequest, RECORD_SCHEMA, Retry, Run, Token,
 };
 use agentic_job::run::register::{DEBUG_VAR, FORGEJO_VAR, STEP_DEBUG_VAR};
 use support::{AUDIENCE, FORGEJO_OIDC, Fault, Proxy, REQUEST_BEARER};
@@ -35,6 +35,7 @@ fn endpoint(proxy: &Proxy, mode: Mode) -> Endpoint {
         mode,
         anthropic_url: format!("{}/anthropic", proxy.url),
         openai_url: format!("{}/v1", proxy.url),
+        mistral_url: format!("{}/mistral/v1", proxy.url),
         front: false,
     }
 }
@@ -715,6 +716,24 @@ fn a_given_token_has_no_run() {
     assert!(proxy.seen().is_empty(), "{:?}", proxy.seen());
 }
 
+/// `external`: the run holds no credential, only the public placeholder,
+/// and neither registers, counts nor ends anything. The proxy is never
+/// asked.
+#[test]
+fn an_external_run_holds_no_credential() {
+    let proxy = Proxy::start();
+    let run = Arc::new(register(&proxy, Mode::External).unwrap());
+    let placeholder = Token::new(NO_CREDENTIAL).unwrap();
+    assert_eq!(run.token(), &placeholder);
+    assert_eq!(run.agent_token(), &placeholder);
+    assert_eq!(run.register_mode(), Register::External);
+    assert!(run.credentialless());
+    assert!(!run.has_run_api() && run.registered().is_none() && run.usage().is_none());
+    assert!(run.count(Duration::from_millis(10)).is_none());
+    assert_eq!(run.end(QUICK).unwrap(), Ended::NoRunApi);
+    assert!(proxy.seen().is_empty(), "{:?}", proxy.seen());
+}
+
 /// The session's cap on model requests reads this channel: it follows
 /// the proxy's count while the run is counted, keeps the last count when
 /// the proxy briefly cannot be asked, invalidates a stale count, and stops
@@ -941,6 +960,7 @@ fn a_fronted_broker_gets_the_run_token_and_the_agent_never_does() {
     assert_eq!(run.broker_addresses(), [at]);
     assert_eq!(agent.anthropic_url, format!("{}/anthropic", agent.url));
     assert_eq!(agent.openai_url, format!("{}/openai", agent.url));
+    assert_eq!(agent.mistral_url, format!("{}/mistral/v1", agent.url));
 
     // As Claude Code, opencode and Vibe send them.
     let placeholder = "Bearer praxis-substitute:anthropic";
@@ -957,7 +977,7 @@ fn a_fronted_broker_gets_the_run_token_and_the_agent_never_does() {
             "/v1/responses",
         ),
         (
-            format!("{}/mistral/v1/chat/completions", agent.url),
+            format!("{}/chat/completions", agent.mistral_url),
             vec![("authorization", bearer.as_str())],
             "/mistral/v1/chat/completions",
         ),
@@ -1001,6 +1021,35 @@ fn a_fronted_broker_gets_the_run_token_and_the_agent_never_does() {
         assert_eq!(status, 403, "{path}");
     }
     assert_eq!(registrations(), 1);
+}
+
+#[test]
+fn provider_overrides_do_not_move_the_run_control_api() {
+    let broker = Proxy::start();
+    let provider = Proxy::start();
+    broker.admit_unproven();
+    let config = agentic_job::config::Config::parse(&format!(
+        "[inference]\nurl = '{}'\nregister = 'plain'\n\
+         anthropic-url = '{}/override-anthropic/'\nopenai-url = '{}/v1/'\n",
+        broker.url, provider.url, provider.url,
+    ))
+    .unwrap();
+    let endpoint = Endpoint::from_config(&config.inference).unwrap().unwrap();
+    let run = Run::register(&endpoint, &job(&broker), QUICK, TIMEOUT_S, NEVER).unwrap();
+    let agent = run.agent_endpoint(&endpoint);
+    assert_eq!(
+        agent.anthropic_url,
+        format!("{}/override-anthropic", provider.url)
+    );
+    assert_eq!(agent.openai_url, format!("{}/v1", provider.url));
+    assert_eq!(agent.mistral_url, format!("{}/mistral/v1", broker.url));
+    assert!(run.usage().is_some());
+    assert!(matches!(run.finish().unwrap(), Ended::Ended(Some(_))));
+    assert_eq!(
+        broker.seen(),
+        ["POST /v1/runs", "GET /v1/runs/self", "DELETE /v1/runs/self"]
+    );
+    assert!(provider.seen().is_empty());
 }
 
 /// What the broker is sent through `run`'s proxy is held to its checks:

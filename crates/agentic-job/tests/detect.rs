@@ -12,6 +12,9 @@ use support::{Fault, Proxy};
 
 const CLEAN: &str = r#"{"prompt_injection":false,"secret_leak":false,"malicious_patch":false}"#;
 
+/// The checked report a GitLab detection result is bound to.
+const REPORT: &str = r#"{"ok":true,"errors":[],"items":[]}"#;
+
 /// One chat-completions answer with a single choice.
 fn answer(finish: &str, message: Value) -> String {
     json!({"choices": [{"finish_reason": finish, "message": message}]}).to_string()
@@ -361,9 +364,11 @@ fn stub_detector_gates_and_always_ends_its_run() {
             ("agent_output.json", "{}"),
             ("aw-test.patch", "patch"),
             ("replacement.json", "replacement"),
+            ("report.json", REPORT),
         ] {
             std::fs::write(dir.path().join(name), text).unwrap();
         }
+        let result = dir.path().join("result.json");
         let output = Command::new(env!("CARGO_BIN_EXE_agentic-job"))
             .args(["detect", "--config"])
             .arg(dir.path().join("config.toml"))
@@ -371,9 +376,29 @@ fn stub_detector_gates_and_always_ends_its_run() {
             .arg(dir.path().join("task.md"))
             .arg("--checked")
             .arg(dir.path())
-            .args(["--model", "stub"])
+            .args(["--model", "stub", "--result"])
+            .arg(&result)
+            .env("CI_PIPELINE_ID", "5001")
             .output()
             .unwrap();
+        // The GitLab result exists only once the detector accepted and
+        // its run ended.
+        match std::fs::read(&result) {
+            Ok(bytes) => {
+                assert!(error.is_empty(), "{case}");
+                let digest: String = ring::digest::digest(&ring::digest::SHA256, REPORT.as_bytes())
+                    .as_ref()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&bytes).unwrap(),
+                    json!({"outcome": "success", "caller_pipeline_id": 5001, "report": format!("sha256:{digest}")}),
+                    "{case}"
+                );
+            }
+            Err(_) => assert!(!error.is_empty(), "{case}"),
+        }
         match listener {
             Ok(server) => server.join().unwrap(),
             Err(listener) => assert_eq!(
@@ -391,6 +416,46 @@ fn stub_detector_gates_and_always_ends_its_run() {
         assert!(stderr.contains(error), "{case}: {stderr}");
         assert_eq!(proxy.run_states(), states, "{case}");
         assert_eq!(proxy.live_tokens().len(), live, "{case}");
+    }
+}
+
+/// A GitLab result names its numeric caller pipeline and the checked
+/// report, or detection does not run.
+#[test]
+fn a_result_without_a_pipeline_never_registers() {
+    let dir = tempfile::tempdir().unwrap();
+    for (report, pipeline, error) in [
+        (true, None, "--result needs CI_PIPELINE_ID"),
+        (true, Some(""), "invalid CI_PIPELINE_ID"),
+        (true, Some("pipeline"), "invalid CI_PIPELINE_ID"),
+        (false, Some("5001"), "reading the checked report"),
+    ] {
+        let _ = std::fs::remove_file(dir.path().join("report.json"));
+        if report {
+            std::fs::write(dir.path().join("report.json"), REPORT).unwrap();
+        }
+        let mut command = Command::new(env!("CARGO_BIN_EXE_agentic-job"));
+        command
+            .args([
+                "detect",
+                "--config",
+                "absent",
+                "--task",
+                "absent",
+                "--checked",
+            ])
+            .arg(dir.path())
+            .args(["--model", "stub", "--result"])
+            .arg(dir.path().join("result.json"));
+        match pipeline {
+            Some(pipeline) => command.env("CI_PIPELINE_ID", pipeline),
+            None => command.env_remove("CI_PIPELINE_ID"),
+        };
+        let output = command.output().unwrap();
+        assert!(!output.status.success(), "{pipeline:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(error), "{pipeline:?}: {stderr}");
+        assert!(!dir.path().join("result.json").exists());
     }
 }
 
@@ -417,6 +482,7 @@ fn agent_credential_modes_fail_closed() {
     for inference in [
         "register = 'api-key'\nprovider = 'openai'\nurl = 'http://127.0.0.1:1'",
         "register = 'token-file'\ntoken-file = '/nonexistent'\nurl = 'http://127.0.0.1:1'",
+        "register = 'external'\nurl = 'http://127.0.0.1:1'",
     ] {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(

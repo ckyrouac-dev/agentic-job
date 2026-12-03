@@ -8,14 +8,17 @@
 //! starts, and what is within them becomes the run's [`Policy`]: the one
 //! thing `run`, `collect` and `check` all read.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::exit::Exit;
 
+pub mod attachments;
 mod context;
 mod dispatch;
+mod stack_base;
 use dispatch::admission as dispatch_admission;
 
 // The request vocabulary, the policy's contract, bounds parsing and the
@@ -60,14 +63,21 @@ const NOT_FOR_THE_JOB_TOKEN: &[(&str, &str)] = &[
 ];
 
 /// What a run may ask for in a repository the bounds admit only for a
-/// push to their `own_author`'s pull request: that push, and the outputs
-/// that write nothing to the forge.
+/// push to their `own_author`'s pull request: that push, one comment on
+/// that pull request ([`OWN_PULL_REQUEST_COMMENT`]), and the outputs that
+/// write nothing to the forge.
 const OWN_PULL_REQUEST_OUTPUTS: &[&str] = &[
     PUSH_TO_PULL_REQUEST_BRANCH,
+    OWN_PULL_REQUEST_COMMENT,
     NOOP,
     "missing_tool",
     MISSING_DATA,
 ];
+
+/// The one comment a fix run admitted by `own_author` may make, to
+/// dispute a review finding. Check holds it to the pull request the push
+/// goes to, and agentic-job publish posts it only once that push is made.
+const OWN_PULL_REQUEST_COMMENT: &str = "add_comment";
 
 /// The forge whose private-repository rules a bounds file's `push_repo`
 /// leaves as they are (docs/private-repositories.md).
@@ -75,6 +85,9 @@ const GITHUB_HOST: &str = "github.com";
 
 /// `--outputs all`: every type the bounds list.
 const ALL_OUTPUTS: &str = "all";
+
+/// Hex digits in a SHA-256, as `--allow-sha256` takes it.
+const SHA256_HEX_LEN: usize = 64;
 
 /// `--max-outputs max`: as many as the bounds allow.
 const MAX_OUTPUTS: &str = "max";
@@ -113,6 +126,15 @@ pub struct Args {
     /// The caller's bounds file
     #[arg(long, value_name = "FILE")]
     pub allow: PathBuf,
+    /// The SHA-256 `--allow` must have, in hex as `sha256sum` prints it:
+    /// a runner pins it where jobs read the bounds from their own image
+    #[arg(long, value_name = "HEX")]
+    pub allow_sha256: Option<String>,
+    /// Refuse `--allow` if it is relative, goes through a symbolic link,
+    /// or this uid could change the file or a directory on its path, as on
+    /// a persistent runner where earlier jobs share the job's uid
+    #[arg(long)]
+    pub allow_read_only: bool,
     /// Optional organization bounds; both files must admit the request
     #[arg(long, value_name = "FILE")]
     pub org_allow: Option<PathBuf>,
@@ -126,6 +148,9 @@ pub struct Args {
     /// The branch the agent starts from
     #[arg(long, value_name = "BRANCH", allow_hyphen_values = true)]
     pub base: String,
+    /// Caller-configured login allowed to supply a `pr:N` base. Empty disables it.
+    #[arg(long, default_value = "", allow_hyphen_values = true)]
+    pub stack_author: String,
     /// What the run may hand back: a branch, or an analysis only
     #[arg(long, value_enum)]
     pub kind: Kind,
@@ -225,15 +250,145 @@ impl Load for Policy {
 
 impl Load for Bounds {
     fn load(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("reading the bounds file {}", path.display()))?;
-        let bounds: Self = toml::from_str(&text)
-            .with_context(|| format!("parsing the bounds file {}", path.display()))?;
-        bounds
-            .validate()
-            .with_context(|| format!("in the bounds file {}", path.display()))?;
-        Ok(bounds)
+        load_bounds(path, None, false)
     }
+}
+
+/// Opens PATH after refusing it if this process's uid could change what it
+/// reads: the file, or a directory on its path, which would let the job
+/// replace the file. Writable means writable now, or owned by this uid
+/// outside a read-only mount, since the owner can `chmod` it back. PATH is
+/// walked from `/` one entry at a time, refusing `..` and symbolic links,
+/// and each directory checked is the one the next entry is opened in, so
+/// no name the job controls can redirect it. A job that can change mount
+/// flags, or write as another uid (`CAP_FOWNER`, `CAP_DAC_OVERRIDE`), is
+/// beyond this check.
+fn open_read_only(path: &Path) -> Result<std::fs::File> {
+    use std::ffi::OsStr;
+    use std::os::fd::{AsFd, BorrowedFd};
+    use std::path::Component;
+
+    use rustix::fs::{
+        AtFlags, CWD, FileType, Mode, OFlags, StatVfsMountFlags, fstat, fstatvfs, openat, statat,
+    };
+
+    let euid = rustix::process::geteuid().as_raw();
+    let changeable = |fd: BorrowedFd<'_>| -> Result<bool> {
+        Ok(crate::read_only::writable(fd)?
+            || (fstat(fd)?.st_uid == euid
+                && !fstatvfs(fd)?.f_flag.contains(StatVfsMountFlags::RDONLY)))
+    };
+    // An open refused because NAME is a symbolic link says so.
+    let check_link = |dir: BorrowedFd<'_>, name: &OsStr, walked: &Path| {
+        let link = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
+            .is_ok_and(|st| FileType::from_raw_mode(st.st_mode) == FileType::Symlink);
+        ensure!(
+            !link,
+            "the bounds file {} goes through the symbolic link {} (--allow-read-only)",
+            path.display(),
+            walked.join(name).display()
+        );
+        Ok(())
+    };
+
+    ensure!(
+        path.is_absolute(),
+        "the bounds file {} is not an absolute path (--allow-read-only)",
+        path.display()
+    );
+    let mut names = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(name) => names.push(name),
+            _ => bail!(
+                "the bounds file {} has a `..` in its path (--allow-read-only)",
+                path.display()
+            ),
+        }
+    }
+    let Some(file_name) = names.pop() else {
+        bail!("the bounds file {} names no file", path.display());
+    };
+    // O_PATH needs only search permission on each directory.
+    let dir_flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut dir = openat(CWD, "/", dir_flags, Mode::empty()).context("opening /")?;
+    let mut walked = PathBuf::from("/");
+    // The deepest directory this uid can change, which the refusal names.
+    let mut changeable_dir = None;
+    for name in names.into_iter().map(Some).chain([None]) {
+        if changeable(dir.as_fd()).with_context(|| format!("checking {}", walked.display()))? {
+            changeable_dir = Some(walked.clone());
+        }
+        let Some(name) = name else { break };
+        let next = openat(&dir, name, dir_flags, Mode::empty());
+        if next.is_err() {
+            check_link(dir.as_fd(), name, &walked)?;
+        }
+        walked.push(name);
+        dir = next.with_context(|| format!("opening {}", walked.display()))?;
+    }
+    if let Some(changeable_dir) = changeable_dir {
+        bail!(
+            "the bounds file {} is in {}, which this uid can write (--allow-read-only)",
+            path.display(),
+            changeable_dir.display()
+        );
+    }
+    let file = crate::read_only::open_regular(dir.as_fd(), Path::new(file_name));
+    if file.is_err() {
+        check_link(dir.as_fd(), file_name, &walked)?;
+    }
+    let file = file.with_context(|| format!("opening the bounds file {}", path.display()))?;
+    let changeable =
+        changeable(file.as_fd()).with_context(|| format!("checking {}", path.display()))?;
+    ensure!(
+        !changeable,
+        "the bounds file {} is writable by this uid (--allow-read-only)",
+        path.display()
+    );
+    Ok(file)
+}
+
+/// Reads a bounds file, refusing it unless its bytes have the SHA-256
+/// given in hex. A runner pins the digest in its own configuration where
+/// its jobs read the bounds from their image, so a job cannot widen them:
+/// it would have to change the runner's configuration, not just the file.
+/// READ_ONLY also refuses a file the job's uid could change (`open_read_only`).
+fn load_bounds(path: &Path, sha256: Option<&str>, read_only: bool) -> Result<Bounds> {
+    if let Some(expected) = sha256 {
+        ensure!(
+            expected.len() == SHA256_HEX_LEN
+                && expected
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "--allow-sha256 is not {SHA256_HEX_LEN} lowercase hex digits: {expected:?}"
+        );
+    }
+    let bytes = if read_only {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut open_read_only(path)?, &mut bytes).map(|_| bytes)
+    } else {
+        std::fs::read(path)
+    }
+    .with_context(|| format!("reading the bounds file {}", path.display()))?;
+    if let Some(expected) = sha256 {
+        let actual = crate::external::sha256(&bytes);
+        let actual = actual.strip_prefix("sha256:").unwrap_or(&actual);
+        ensure!(
+            actual == expected,
+            "the bounds file {} has SHA-256 {actual}, not the pinned {expected}",
+            path.display()
+        );
+    }
+    let text = String::from_utf8(bytes)
+        .with_context(|| format!("reading the bounds file {}", path.display()))?;
+    let bounds: Bounds = toml::from_str(&text)
+        .with_context(|| format!("parsing the bounds file {}", path.display()))?;
+    bounds
+        .validate()
+        .with_context(|| format!("in the bounds file {}", path.display()))?;
+    Ok(bounds)
 }
 
 /// Compiling one run's request, as the command line gives it, within a
@@ -251,13 +406,31 @@ pub trait Compile {
 }
 
 impl Compile for Bounds {
+    fn compile_with(
+        &self,
+        request: &Request<'_>,
+        read: &mut dyn FnMut(&str) -> Result<serde_json::Value>,
+    ) -> Result<Policy, Vec<String>> {
+        compile_bounds(self, None, request, &mut Metadata::new(read))
+    }
+}
+
+trait Admit {
+    fn admit(
+        &self,
+        request: &Request<'_>,
+        read: &mut dyn FnMut(&str) -> Result<serde_json::Value>,
+    ) -> Result<Policy, Vec<String>>;
+}
+
+impl Admit for Bounds {
     /// The policy of a run, or every reason its request is refused.
     ///
     /// The request's strings are untrusted. Each is matched against a
     /// pattern before it is used, the messages quote them escaped, and
     /// the policy is serialized by serde: a quote or a newline in one can
     /// neither add a key to `policy.json` nor a line to the log.
-    fn compile_with(
+    fn admit(
         &self,
         request: &Request<'_>,
         read: &mut dyn FnMut(&str) -> Result<serde_json::Value>,
@@ -385,9 +558,10 @@ impl Compile for Bounds {
         }
         // The operator's rule that the bot may always work on a pull
         // request it opened (#3162): a push to one by the login the bounds
-        // name is admitted outside `repos`. That admits the push and the
-        // outputs that write nothing, and no comment, label or close in a
-        // repository the bounds never listed.
+        // name is admitted outside `repos`. That admits the push, one
+        // comment on that pull request and the outputs that write nothing,
+        // and no label, close or other comment in a repository the bounds
+        // never listed.
         let own_author = limits
             .get(PUSH_TO_PULL_REQUEST_BRANCH)
             .and_then(|limit| limit.own_author.as_deref())
@@ -422,7 +596,8 @@ impl Compile for Bounds {
                     .map(|output| {
                         format!(
                             "output type {output:?} is not for {repo:?}, which the bounds admit \
-                             only for a push to their own_author's pull request"
+                             only for a push to, and one comment on, their own_author's pull \
+                             request"
                         )
                     }),
             );
@@ -611,10 +786,21 @@ impl Compile for Bounds {
             return Err(errors);
         };
 
-        // The lower of what was asked for and what the bounds allow.
+        // The lower of what was asked for and what the bounds allow, and
+        // one comment where only `own_author` admits the repository.
+        let cap = |output: &str| {
+            if by_author && output == OWN_PULL_REQUEST_COMMENT {
+                1
+            } else {
+                max
+            }
+        };
         let limit = |output: &str| OutputLimit {
             document: limits.get(output).and_then(|bound| bound.document.clone()),
-            max: limits.get(output).map_or(0, |bound| bound.max).min(max),
+            max: limits
+                .get(output)
+                .map_or(0, |bound| bound.max)
+                .min(cap(output)),
             allowed: limits.get(output).and_then(|bound| bound.allowed.clone()),
             blocked: limits
                 .get(output)
@@ -653,6 +839,10 @@ impl Compile for Bounds {
                 .filter(|patterns| !patterns.is_empty())
                 .map(|patterns| vec![patterns.to_vec()])
                 .unwrap_or_default(),
+            in_repo_pull_requests: self
+                .github
+                .as_ref()
+                .is_some_and(|github| github.outputs.in_repo_pull_requests),
             stack_max_steps: self
                 .github
                 .as_ref()
@@ -660,15 +850,18 @@ impl Compile for Bounds {
                 .map_or(0, |github| github.outputs.stack_steps),
             create_pull_request: types.contains(&CREATE_PULL_REQUEST).then(|| PullRequest {
                 max: limit(CREATE_PULL_REQUEST).max,
-                protected_files: protected_files(&self.unprotected_files, repo),
+                protected_files: protected_files(&self.unprotected_files, false),
                 protect_top_level_dot_folders: true,
-                unprotected_dot_folders: dot_folders(&self.unprotected_files, repo),
+                unprotected_dot_folders: Vec::new(),
                 protected_paths: self.protected.clone(),
                 protected_files_policy: ProtectedFilesPolicy::Blocked,
                 draft: true,
                 ready_when_complete: ready(CREATE_PULL_REQUEST),
-                max_patch_size: self.max_patch_bytes / KB,
+                max_patch_size: self.max_patch_bytes.map(|bytes| bytes / KB),
                 max_patch_files: self.max_patch_files,
+                allowed: limits
+                    .get(CREATE_PULL_REQUEST)
+                    .and_then(|bound| bound.allowed.clone()),
             }),
             push_to_pull_request_branch: pull_request.filter(|_| push).map(|(number, head)| Push {
                 max: limit(PUSH_TO_PULL_REQUEST_BRANCH).max,
@@ -683,12 +876,12 @@ impl Compile for Bounds {
                 replacement_base: None,
                 author: own_author.filter(|_| by_author).map(str::to_owned),
                 ready_when_complete: ready(PUSH_TO_PULL_REQUEST_BRANCH),
-                protected_files: protected_files(&self.unprotected_files, repo),
+                protected_files: protected_files(&self.unprotected_files, false),
                 protect_top_level_dot_folders: true,
-                unprotected_dot_folders: dot_folders(&self.unprotected_files, repo),
+                unprotected_dot_folders: Vec::new(),
                 protected_paths: self.protected.clone(),
                 protected_files_policy: ProtectedFilesPolicy::Blocked,
-                max_patch_size: self.max_patch_bytes / KB,
+                max_patch_size: self.max_patch_bytes.map(|bytes| bytes / KB),
                 max_patch_files: self.max_patch_files,
             }),
             others: types
@@ -700,6 +893,7 @@ impl Compile for Bounds {
                 .collect(),
         };
         Ok(Policy {
+            stack_base: None,
             continuation: None,
             external: None,
             advisory: None,
@@ -713,6 +907,7 @@ impl Compile for Bounds {
             max_patch_bytes: self.max_patch_bytes,
             safe_outputs,
             commit_author: self.commit_author.clone(),
+            provenance_footer: self.provenance_footer().map(str::to_owned),
             push_repo: push_repo.filter(|_| to_fork).map(str::to_owned),
             private,
             allowed_domains: link_domains().to_vec(),
@@ -863,14 +1058,131 @@ fn admits_repo(
     )
 }
 
+/// One observation per API path for this policy invocation. A failed read is
+/// also an observation: do not retry it under a different bounds file or rule.
+struct Metadata<'a> {
+    fetch: &'a mut dyn FnMut(&str) -> Result<serde_json::Value>,
+    paths: BTreeMap<String, Result<serde_json::Value, String>>,
+}
+
+impl<'a> Metadata<'a> {
+    fn new(fetch: &'a mut dyn FnMut(&str) -> Result<serde_json::Value>) -> Self {
+        Self {
+            fetch,
+            paths: BTreeMap::new(),
+        }
+    }
+
+    fn read(&mut self, path: &str) -> Result<serde_json::Value> {
+        // Normalize repos/OWNER/NAME, where case is not significant. Keep
+        // the suffix as-is: it can contain a case-sensitive context ref.
+        let repo_end = path
+            .match_indices('/')
+            .nth(2)
+            .map_or(path.len(), |(i, _)| i);
+        let key = path[..repo_end].to_ascii_lowercase() + &path[repo_end..];
+        self.paths
+            .entry(key)
+            .or_insert_with(|| (self.fetch)(path).map_err(|error| format!("{error:#}")))
+            .clone()
+            .map_err(anyhow::Error::msg)
+    }
+}
+
+fn compile_bounds(
+    bounds: &Bounds,
+    org: Option<&Bounds>,
+    request: &Request<'_>,
+    metadata: &mut Metadata<'_>,
+) -> Result<Policy, Vec<String>> {
+    let mut read = |path: &str| metadata.read(path);
+    let caller = bounds.admit(request, &mut read)?;
+    let organization = org
+        .map(|org| org.admit(request, &mut read).map(|policy| (org, policy)))
+        .transpose()?;
+    // Only once both files admit the run's patch, each file's own
+    // exemption, which the one intersection of patch protections combines.
+    let Some((org, other)) = organization else {
+        return Ok(exempt(caller, bounds, "caller", request, &mut read));
+    };
+    if other.safe_outputs.patch_carrier().is_none() {
+        return intersect(caller, other);
+    }
+    let caller = exempt(caller, bounds, "caller", request, &mut read);
+    intersect(
+        caller,
+        exempt(other, org, "organization", request, &mut read),
+    )
+}
+
+/// POLICY with the patch exemptions its BOUNDS make for the request: in a
+/// repository `unprotected_files.repos` names exactly, or one a rule
+/// matches by live metadata where the patch also lands. A rule speaks only
+/// for the checkout's metadata, never for another destination's. A
+/// nonmatch, or metadata that cannot be read, keeps every protection.
+fn exempt(
+    mut policy: Policy,
+    bounds: &Bounds,
+    label: &str,
+    request: &Request<'_>,
+    read: &mut dyn FnMut(&str) -> Result<serde_json::Value>,
+) -> Policy {
+    let unprotected = &bounds.unprotected_files;
+    let (files, folders) = if let Some(pr) = &mut policy.safe_outputs.create_pull_request {
+        (&mut pr.protected_files, &mut pr.unprotected_dot_folders)
+    } else if let Some(push) = &mut policy.safe_outputs.push_to_pull_request_branch {
+        (&mut push.protected_files, &mut push.unprotected_dot_folders)
+    } else {
+        return policy;
+    };
+    let owner = request.repo.split_once('/').map_or("", |(owner, _)| owner);
+    let rules: Vec<RepoRule> = unprotected
+        .repos
+        .iter()
+        .filter(|rule| matches!(rule, RepoRule::Organization(rule) if rule.org.eq_ignore_ascii_case(owner)))
+        .cloned()
+        .collect();
+    let exempted = unprotected.names(request.repo)
+        || (!rules.is_empty()
+            && match request.output_repo {
+                Some(output) if output.eq_ignore_ascii_case(request.repo) => {
+                    admits_repo(&rules, request.repo, read).unwrap_or_else(|error| {
+                        eprintln!(
+                            "warning: {label} unprotected_files did not exempt {:?}: {error:#}",
+                            request.repo
+                        );
+                        false
+                    })
+                }
+                output => {
+                    eprintln!(
+                        "warning: {label} unprotected_files rules exempt only patches applied \
+                         to the checkout {:?}, not to {}",
+                        request.repo,
+                        output.map_or_else(|| "an unnamed one".to_owned(), |o| format!("{o:?}"))
+                    );
+                    false
+                }
+            });
+    *files = protected_files(unprotected, exempted);
+    *folders = dot_folders(unprotected, exempted);
+    policy
+}
+
 pub fn run(args: &Args) -> Result<Exit> {
-    let bounds = Bounds::load(&args.allow)?;
+    let bounds = load_bounds(
+        &args.allow,
+        args.allow_sha256.as_deref(),
+        args.allow_read_only,
+    )?;
     let org_bounds = args.org_allow.as_deref().map(Bounds::load).transpose()?;
     dispatch_admission(bounds.dedupe || org_bounds.as_ref().is_some_and(|b| b.dedupe))?;
+    let mut fetch = context::forge();
+    let mut metadata = Metadata::new(&mut fetch);
     // A dispatcher must not turn context into a way to read outside the caller's
     // authority. Both bounds files admit every URL and repository, independently.
     let context: Vec<ContextRepo> = match &args.context_request {
-        Some(request) => context::resolve(request, &mut context::forge())?,
+        Some(request) => context::resolve(request, &mut |path| metadata.read(path))?,
         None => {
             ensure!(
                 args.context.len() <= context::MAX_REQUEST,
@@ -887,7 +1199,8 @@ pub fn run(args: &Args) -> Result<Exit> {
     for item in &context {
         for bound in std::iter::once(&bounds).chain(org_bounds.iter()) {
             ensure!(
-                item.public || admits_repo(&bound.repos, &item.repo, &mut context::forge())?,
+                item.public
+                    || admits_repo(&bound.repos, &item.repo, &mut |path| metadata.read(path))?,
                 "context repository {:?} is outside caller bounds",
                 item.repo
             );
@@ -899,10 +1212,39 @@ pub fn run(args: &Args) -> Result<Exit> {
             );
         }
     }
+    let stack = if let Some(number) = args.base.strip_prefix("pr:") {
+        ensure!(
+            args.kind == Kind::Branch
+                && !args.private
+                && !args.job_token
+                && args.pull_request.is_none()
+                && args.advisory_item.is_none()
+                && args.external_receipt.is_none()
+                && args
+                    .output_repo
+                    .as_deref()
+                    .is_some_and(|repo| repo.eq_ignore_ascii_case(&args.repo)),
+            "a pr:N base is only for a public implement run publishing to its target with an apply environment"
+        );
+        // The fork clone must use the same approved host, not bypass the
+        // caller's URL bounds by switching from a mirror to GitHub.
+        ensure!(
+            args.clone_url == format!("https://{GITHUB_HOST}/{}", args.repo),
+            "a pr:N base requires the target's github.com HTTPS clone URL"
+        );
+        Some(stack_base::resolve(
+            &args.repo,
+            number,
+            &args.stack_author,
+            &mut |path| metadata.read(path),
+        )?)
+    } else {
+        None
+    };
     let request = Request {
         repo: &args.repo,
         clone_url: &args.clone_url,
-        base: &args.base,
+        base: stack.as_ref().map_or(&args.base, |(branch, _)| branch),
         kind: args.kind,
         outputs: &args.outputs,
         max_outputs: &args.max_outputs,
@@ -913,20 +1255,15 @@ pub fn run(args: &Args) -> Result<Exit> {
         item_repo: args.item_repo.as_deref(),
         private: args.private,
     };
-    let compiled = bounds
-        .compile(&request)
-        .and_then(|policy| match &org_bounds {
-            Some(org) => org
-                .compile(&request)
-                .and_then(|other| intersect(policy, other)),
-            None => Ok(policy),
-        });
+    let compiled = compile_bounds(&bounds, org_bounds.as_ref(), &request, &mut metadata);
     match compiled {
         Ok(mut policy) => {
+            if let Some((_, base)) = stack {
+                policy.stack_base = Some(base);
+                policy.validate()?;
+            }
             if let Some(path) = &args.external_receipt {
-                let receipt = crate::external::Receipt::load(path)?;
-                receipt.record.caller_env()?;
-                receipt.record.policy(&policy)?;
+                let external = crate::external::admit(path, &policy)?;
                 // Apply takes an omitted output repository to be the calling
                 // one, so external mode needs it named, not assumed.
                 ensure!(
@@ -934,15 +1271,7 @@ pub fn run(args: &Args) -> Result<Exit> {
                     "external output repository must be named and be the trusted target {:?}",
                     policy.repo
                 );
-                policy.external = Some(ExternalRun {
-                    caller_repository: receipt.record.caller_repository,
-                    caller_run_id: receipt.record.caller_run_id,
-                    caller_attempt: receipt.record.caller_attempt,
-                    repository: receipt.record.repository,
-                    run_id: receipt.run_id,
-                    base_commit: receipt.record.base_commit,
-                    raw_digest: receipt.raw.digest,
-                });
+                policy.external = Some(external);
                 // External mode can only narrow the caller's publication policy.
                 if let Some(pull) = &mut policy.safe_outputs.create_pull_request {
                     pull.draft = true;
@@ -1048,6 +1377,67 @@ missing_data = { max = 3 }
         let bounds: Bounds = toml::from_str(BOUNDS).unwrap();
         bounds.validate().unwrap();
         bounds
+    }
+
+    /// The external identity check and apply are handed in `policy.json`
+    /// is held to its shape there too, the file manifest included.
+    #[test]
+    fn external_identity_and_file_manifest_are_validated() {
+        use serde_json::json;
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let mut valid = policy();
+        valid.secondary_pull_request = None;
+        valid.external = Some(ExternalRun {
+            caller_repository: "example-org/caller".into(),
+            caller_run_id: 90,
+            caller_attempt: 1,
+            repository: "example-org/external".into(),
+            run_id: 7,
+            base_commit: "b".repeat(40),
+            raw_digest: digest.clone(),
+            files: [("outputs.jsonl".to_owned(), digest.clone())].into(),
+            gitlab: None,
+        });
+        valid.validate().unwrap();
+        let mut json = serde_json::to_value(&valid).unwrap();
+        json["external"]["files"] = json!({});
+        serde_json::from_value::<Policy>(json)
+            .unwrap()
+            .validate()
+            .unwrap();
+        let many: serde_json::Map<_, _> = (0..=MAX_EXTERNAL_FILES)
+            .map(|i| (format!("{i}.patch"), json!(digest)))
+            .collect();
+        for (pointer, wrong) in [
+            ("/external/caller_run_id", json!(0)),
+            ("/external/run_id", json!(0)),
+            ("/external/repository", json!("not-a-repository")),
+            ("/external/base_commit", json!("b".repeat(39))),
+            ("/external/raw_digest", json!("sha256:short")),
+            ("/external/files", json!({"": digest})),
+            ("/external/files", json!({"dir/outputs.jsonl": digest})),
+            ("/external/files", json!({"dir\\outputs.jsonl": digest})),
+            ("/external/files", json!({"outputs\n.jsonl": digest})),
+            ("/external/files", json!({"a".repeat(256): digest})),
+            ("/external/files", json!({"outputs.jsonl": "sha256:short"})),
+            ("/external/files", json!({"outputs.jsonl": "a".repeat(64)})),
+            ("/external/files", serde_json::Value::Object(many)),
+        ] {
+            let mut json = serde_json::to_value(&valid).unwrap();
+            *json.pointer_mut(pointer).unwrap() = wrong.clone();
+            let error = serde_json::from_value::<Policy>(json)
+                .unwrap()
+                .validate()
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("invalid trusted external"),
+                "{pointer} = {wrong}: {error}"
+            );
+        }
+        let mut json = serde_json::to_value(&valid).unwrap();
+        json["external"].as_object_mut().unwrap().remove("files");
+        assert!(serde_json::from_value::<Policy>(json).is_err());
     }
 
     #[test]
@@ -1266,6 +1656,275 @@ missing_data = { max = 3 }
                 .compile_with(&request, &mut |_| Ok(live.clone()))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn unprotected_organization_rules_match_live_metadata() {
+        use serde_json::json;
+
+        let mut bounds = bounds();
+        bounds.unprotected_files = toml::from_str(
+            r#"repos = [{org = "example-org", forks = true, properties = { category = "mirror" }, topics = ["managed-fork"]}]
+            files = ["CONTRIBUTING.md"]
+            dot_folders = [".github"]"#,
+        )
+        .unwrap();
+        bounds.validate().unwrap();
+        let live = json!({"full_name": REPO,
+            "owner": {"login": "example-org", "type": "Organization"},
+            "fork": true, "archived": false, "parent": {"full_name": "upstream/example"},
+            "topics": ["managed-fork"]});
+        let properties = json!([{"property_name": "category", "value": "mirror"}]);
+        // A rule exempts only a patch applied to the checkout it matched.
+        let here = Request {
+            output_repo: Some(REPO),
+            ..request()
+        };
+        let compile =
+            |bounds: &Bounds, live: &serde_json::Value, properties: &serde_json::Value| {
+                bounds
+                    .compile_with(&here, &mut |path| match path {
+                        "repos/example-org/example" => Ok(live.clone()),
+                        "repos/example-org/example/properties/values" => Ok(properties.clone()),
+                        _ => panic!("unexpected read: {path}"),
+                    })
+                    .unwrap()
+            };
+        let exempted = |policy: &Policy| {
+            let pr = policy.safe_outputs.create_pull_request.as_ref().unwrap();
+            let unprotected = !pr
+                .protected_files
+                .iter()
+                .any(|name| name == "CONTRIBUTING.md");
+            assert_eq!(unprotected, !pr.unprotected_dot_folders.is_empty());
+            unprotected
+        };
+        let matched = compile(&bounds, &live, &properties);
+        assert_eq!(
+            matched
+                .safe_outputs
+                .create_pull_request
+                .as_ref()
+                .unwrap()
+                .unprotected_dot_folders,
+            [".github"]
+        );
+        assert!(exempted(&matched));
+        for output_repo in [None, Some("upstream/example")] {
+            let elsewhere = Request {
+                output_repo,
+                ..request()
+            };
+            assert!(!exempted(
+                &bounds
+                    .compile_with(&elsewhere, &mut |path| panic!("unexpected read: {path}"))
+                    .unwrap()
+            ));
+        }
+        for (pointer, value) in [
+            // A repository of the organization that is not a fork.
+            ("/fork", json!(false)),
+            ("/topics", json!([])),
+            ("/parent", json!(null)),
+            ("/archived", json!(true)),
+        ] {
+            let mut answer = live.clone();
+            *answer.pointer_mut(pointer).unwrap() = value;
+            assert!(
+                !exempted(&compile(&bounds, &answer, &properties)),
+                "{pointer}"
+            );
+        }
+        for answer in [
+            json!([]),
+            json!([{"property_name": "category", "value": "first-party"}]),
+        ] {
+            assert!(!exempted(&compile(&bounds, &live, &answer)), "{answer}");
+        }
+        // Metadata that cannot be read keeps every protection, and the
+        // run, which `repos` admits by name, still compiles.
+        let policy = bounds
+            .compile_with(&here, &mut |_| bail!("metadata unavailable"))
+            .unwrap();
+        assert!(!exempted(&policy));
+        // Another organization's repository is never read.
+        let mut other = bounds.clone();
+        if let RepoRule::Organization(rule) = &mut other.unprotected_files.repos[0] {
+            rule.org = "example-forge".into();
+        }
+        assert!(!exempted(
+            &other
+                .compile_with(&here, &mut |path| panic!("unexpected read: {path}"))
+                .unwrap()
+        ));
+        // Organization bounds that do not exempt it take the exemption away.
+        let plain = compile(&self::bounds(), &live, &properties);
+        for (left, right) in [(matched.clone(), plain.clone()), (plain, matched)] {
+            assert!(!exempted(&intersect(left, right).unwrap()));
+        }
+        // A fork rule needs the metadata, and a secondary pull request's
+        // exemptions name its one repository.
+        let mut bare = self::bounds();
+        bare.unprotected_files.repos = toml::from_str::<toml::Table>(
+            r#"repos = [{org = "example-org", forks = true, topics = ["managed-fork"]}]"#,
+        )
+        .unwrap()["repos"]
+            .clone()
+            .try_into()
+            .unwrap();
+        assert!(
+            bare.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("nonempty properties and topics")
+        );
+        let secondary: Bounds = toml::from_str(&format!(
+            "{BOUNDS}{SECONDARY}\n[github.secondary_pull_request.unprotected_files]\n\
+             repos = [{{org = \"example-forge\", forks = false}}]\n"
+        ))
+        .unwrap();
+        assert!(
+            secondary
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("may name only \"example-forge/tools\"")
+        );
+    }
+
+    #[test]
+    fn workflow_exemptions_use_one_observation_across_bounds() {
+        use safe_outputs::check::{BASE_COMMIT_HEADER, read_patch};
+        use serde_json::json;
+
+        let exemption = |category| {
+            toml::from_str(&format!(
+                r#"repos = [{{org = "example-org", forks = false, properties = {{ category = "{category}" }} }}]
+                dot_folders = [".github"]"#
+            ))
+            .unwrap()
+        };
+        let mut caller = bounds();
+        caller.unprotected_files = exemption("mirror");
+        caller.repos = caller.unprotected_files.repos.clone();
+        let mut org = bounds();
+        let live = json!({"full_name": REPO, "owner": {"login": "example-org", "type": "Organization"},
+            "fork": false, "archived": false});
+        const BASE: &str = "1111111111111111111111111111111111111111";
+        let path = ".github/workflows/ci.yml";
+        let patch = format!(
+            "From 2222222222222222222222222222222222222222 Mon Sep 17 00:00:00 2001\n\
+             {BASE_COMMIT_HEADER}: {BASE}\n\
+             From: agent <agent@localhost>\nSubject: [PATCH] Name the workflow\n\n---\n\
+             diff --git a/{path} b/{path}\nindex f328e4d..a83147c 100644\n\
+             --- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-name: Old\n+name: New\n"
+        );
+        for (org_category, allowed) in [("first-party", false), ("mirror", true)] {
+            org.unprotected_files = exemption(org_category);
+            caller.validate().unwrap();
+            org.validate().unwrap();
+            let mut properties = ["mirror", "first-party"].into_iter();
+            let mut repo_reads = 0;
+            let mut read = |path: &str| match path {
+                "repos/example-org/example" => {
+                    repo_reads += 1;
+                    Ok(live.clone())
+                }
+                "repos/example-org/example/properties/values" => Ok(json!([{
+                    "property_name": "category", "value": properties.next().unwrap()
+                }])),
+                _ => panic!("unexpected read: {path}"),
+            };
+            let policy = compile_bounds(
+                &caller,
+                Some(&org),
+                &Request {
+                    output_repo: Some(REPO),
+                    ..request()
+                },
+                &mut Metadata::new(&mut read),
+            )
+            .unwrap();
+            let (_, rules) = policy.safe_outputs.patch_carrier().unwrap();
+            let reading = read_patch(&patch, &rules, BASE);
+            assert_eq!(reading.files, [path]);
+            if allowed {
+                assert!(reading.problems.is_empty(), "{:?}", reading.problems);
+            } else {
+                assert!(
+                    reading
+                        .problems
+                        .contains(&format!("protected files: {path}"))
+                );
+            }
+            assert_eq!(properties.next(), Some("first-party"));
+            assert_eq!(repo_reads, 1);
+        }
+    }
+
+    #[test]
+    fn exemption_metadata_is_not_read_without_an_admitted_primary_patch() {
+        let mut caller = bounds();
+        caller.unprotected_files = toml::from_str(
+            r#"repos = [{org = "example-org", forks = false}]
+            dot_folders = [".github"]"#,
+        )
+        .unwrap();
+        let mut org = bounds();
+        let mut read = |path: &str| panic!("unexpected read: {path}");
+        let here = Request {
+            output_repo: Some(REPO),
+            ..request()
+        };
+
+        let analysis = Request {
+            kind: Kind::Analysis,
+            outputs: "add_comment",
+            ..here
+        };
+        assert!(caller.compile_with(&analysis, &mut read).is_ok());
+        let invalid = Request {
+            base: "not-allowed",
+            ..here
+        };
+        assert!(caller.compile_with(&invalid, &mut read).is_err());
+
+        let mut metadata = Metadata::new(&mut read);
+        org.repos = vec!["another-org/example".into()];
+        assert!(compile_bounds(&caller, Some(&org), &here, &mut metadata).is_err());
+        org.repos = caller.repos.clone();
+        org.github
+            .as_mut()
+            .unwrap()
+            .outputs
+            .types
+            .remove(CREATE_PULL_REQUEST);
+        let all = Request {
+            outputs: ALL_OUTPUTS,
+            ..here
+        };
+        let policy = compile_bounds(&caller, Some(&org), &all, &mut metadata).unwrap();
+        assert!(policy.safe_outputs.patch_carrier().is_none());
+    }
+
+    #[test]
+    fn metadata_failures_are_memoized_across_repository_casing() {
+        let mut calls = 0;
+        let mut read = |_: &str| -> Result<serde_json::Value> {
+            calls += 1;
+            bail!("metadata unavailable")
+        };
+        let mut metadata = Metadata::new(&mut read);
+        for repo in ["example-org/example", "EXAMPLE-ORG/Example"] {
+            assert_eq!(
+                metadata
+                    .read(&format!("repos/{repo}/properties/values"))
+                    .unwrap_err()
+                    .to_string(),
+                "metadata unavailable"
+            );
+        }
+        assert_eq!(calls, 1);
     }
 
     #[test]
@@ -1818,7 +2477,7 @@ max_patch_files = 10
             (vec!["example-org/other"], false),
         ] {
             let mut bounds = bounds();
-            bounds.unprotected_files.repos = repos.into_iter().map(str::to_owned).collect();
+            bounds.unprotected_files.repos = repos.into_iter().map(RepoRule::from).collect();
             bounds.unprotected_files.dot_folders = vec![".github".into()];
             bounds.validate().unwrap();
             let policy = bounds.compile(&request()).unwrap();
@@ -2122,6 +2781,60 @@ max_patch_files = 10
             };
             assert!(limit.validate("create_issue").is_err(), "{label:?}");
         }
+    }
+
+    /// A pull request's labels are bounded by an `allowed` list alone,
+    /// which a second bounds file narrows; without one none is written.
+    #[test]
+    fn pull_request_label_limits_compile_and_narrow() {
+        let compiled = |text: &str| {
+            let mut bounds = bounds();
+            bounds.outputs_mut().unwrap().insert(
+                CREATE_PULL_REQUEST.to_owned(),
+                toml::from_str(text).unwrap(),
+            );
+            bounds.validate()?;
+            Ok::<_, anyhow::Error>(
+                bounds
+                    .compile(&Request {
+                        outputs: CREATE_PULL_REQUEST,
+                        ..request()
+                    })
+                    .unwrap(),
+            )
+        };
+        let labels = |names: &[&str]| Some(names.iter().map(|n| (*n).to_owned()).collect());
+        let own = compiled("max = 1\nallowed = ['agent-implement', 'docs']").unwrap();
+        own.validate().unwrap();
+        let allowed = |policy: &Policy| {
+            policy
+                .safe_outputs
+                .create_pull_request
+                .clone()
+                .unwrap()
+                .allowed
+        };
+        assert_eq!(allowed(&own), labels(&["agent-implement", "docs"]));
+        let json = serde_json::to_value(&own.safe_outputs).unwrap();
+        assert_eq!(
+            json[CREATE_PULL_REQUEST]["allowed"],
+            serde_json::json!(["agent-implement", "docs"])
+        );
+        let none = compiled("max = 1").unwrap();
+        assert_eq!(allowed(&none), None);
+        let json = serde_json::to_value(&none.safe_outputs).unwrap();
+        assert!(json[CREATE_PULL_REQUEST].get("allowed").is_none(), "{json}");
+        assert!(compiled("max = 1\nallowed = ['docs']\nblocked = ['x']").is_err());
+        assert!(compiled("max = 1\nallowed = [' docs']").is_err());
+        let org = compiled("max = 1\nallowed = ['DOCS']").unwrap();
+        assert_eq!(
+            allowed(&intersect(own.clone(), org).unwrap()),
+            labels(&["docs"])
+        );
+        assert_eq!(
+            allowed(&intersect(none, own).unwrap()),
+            labels(&["agent-implement", "docs"])
+        );
     }
 
     #[test]
@@ -3885,17 +4598,25 @@ max_patch_files = 10
     }
 
     /// A push to the bounds' `own_author`'s pull request, in a repository
-    /// `repos` does not list, and what else that admits: nothing.
+    /// `repos` does not list, and what else that admits: one comment, and
+    /// no other write.
     #[test]
     fn own_author_admits_only_a_push_to_its_own_pull_request() {
         const BOT: &str = "example-bot";
         let mut bounds = push_bounds();
-        bounds
-            .outputs_mut()
-            .unwrap()
+        let outputs = bounds.outputs_mut().unwrap();
+        outputs
             .get_mut(PUSH_TO_PULL_REQUEST_BRANCH)
             .unwrap()
             .own_author = Some(BOT.into());
+        outputs.insert(
+            "add_labels".to_owned(),
+            OutputLimit {
+                max: 1,
+                allowed: Some(vec!["triage".to_owned()]),
+                ..OutputLimit::default()
+            },
+        );
         bounds.validate().unwrap();
         let ok = Request {
             repo: "upstream-org/project",
@@ -3965,8 +4686,16 @@ max_patch_files = 10
                     outputs: "push_to_pull_request_branch,add_comment",
                     ..ok
                 },
+                Ok(Some(BOT)),
+            ),
+            (
+                "a label beside the push",
+                Request {
+                    outputs: "push_to_pull_request_branch,add_labels",
+                    ..ok
+                },
                 Err(
-                    "output type \"add_comment\" is not for \"upstream-org/project\", which the bounds admit only for a push",
+                    "output type \"add_labels\" is not for \"upstream-org/project\", which the bounds admit only for a push",
                 ),
             ),
             (
@@ -4033,6 +4762,20 @@ max_patch_files = 10
                 (result, _) => panic!("{name}: {result:?}"),
             }
         }
+        // One comment, where the bounds allow three; `repos` keeps them.
+        let comment = |request: &Request<'_>| {
+            bounds
+                .compile(&Request {
+                    outputs: "push_to_pull_request_branch,add_comment",
+                    max_outputs: "max",
+                    ..*request
+                })
+                .unwrap()
+                .safe_outputs
+                .max_of("add_comment")
+        };
+        assert_eq!(comment(&ok), Some(1));
+        assert_eq!(comment(&push_request()), Some(3));
         // Off by default: the same request without the key is refused.
         let errors = push_bounds().compile(&ok).unwrap_err();
         assert!(
@@ -4203,11 +4946,11 @@ max_patch_files = 10
     fn push_bounds_intersect() {
         let own = push_bounds().compile(&push_request()).unwrap();
         let mut org_bounds = push_bounds();
-        org_bounds.max_patch_files = 7;
+        org_bounds.max_patch_files = Some(7);
         let org = org_bounds.compile(&push_request()).unwrap();
         let both = intersect(own.clone(), org).unwrap();
         let push = both.safe_outputs.push_to_pull_request_branch.unwrap();
-        assert_eq!(push.max_patch_files, 7);
+        assert_eq!(push.max_patch_files, Some(7));
         assert_eq!(push.head, HEAD);
         // Two that pin different pushes are refused, not merged.
         for edit in [
@@ -4284,13 +5027,17 @@ max_patch_files = 10
         // (caller's max_patch_files, replacement_max_files), the
         // organization's, and the series total both allow.
         for (caller, organization, want) in [
-            ((50, 0), (50, 0), (0, 50)),
-            ((50, 200), (50, 0), (0, 50)),
-            ((50, 200), (50, 100), (100, 100)),
-            ((50, 10), (50, 0), (10, 10)),
-            ((50, 200), (20, 300), (200, 200)),
+            ((None, 0), (None, 0), (0, None)),
+            ((None, 200), (None, 0), (200, Some(200))),
+            ((None, 0), (Some(50), 0), (0, Some(50))),
+            ((Some(50), 0), (None, 0), (0, Some(50))),
+            ((Some(50), 0), (Some(50), 0), (0, Some(50))),
+            ((Some(50), 200), (Some(50), 0), (0, Some(50))),
+            ((Some(50), 200), (Some(50), 100), (100, Some(100))),
+            ((Some(50), 10), (Some(50), 0), (10, Some(10))),
+            ((Some(50), 200), (Some(20), 300), (200, Some(200))),
             // The caller's total, above the organization's per patch.
-            ((50, 0), (20, 300), (50, 50)),
+            ((Some(50), 0), (Some(20), 300), (50, Some(50))),
         ] {
             let compile = |(files, total)| {
                 let mut bounds = push_bounds();
@@ -4366,6 +5113,54 @@ max_patch_files = 10
                 );
             }
         }
+    }
+
+    #[test]
+    fn in_repo_pull_requests_are_opt_in_and_intersect() {
+        let compile = |enabled: bool, base: &'static str| {
+            let parsed: Bounds = toml::from_str(&format!(
+                "{BOUNDS}\nown-branch-repos = [\"example-org/*\"]\nin-repo-pull-requests = {enabled}\n"
+            )
+            .replace(r#"bases = ["main", "#, r#"bases = ["main", "dispatch/**", "#))
+            .unwrap();
+            let policy = parsed.compile(&Request { base, ..request() }).unwrap();
+            let policy: Policy =
+                serde_json::from_value(serde_json::to_value(policy).unwrap()).unwrap();
+            policy.validate().unwrap();
+            policy
+        };
+        assert!(
+            !bounds()
+                .compile(&request())
+                .unwrap()
+                .safe_outputs
+                .in_repo_pull_requests
+        );
+        for first in [false, true] {
+            for second in [false, true] {
+                let both = intersect(compile(first, "main"), compile(second, "main")).unwrap();
+                assert_eq!(both.safe_outputs.in_repo_pull_requests, first && second);
+            }
+        }
+        // A stacked run's base is a lower run's dispatch branch.
+        let stacked = compile(true, "dispatch/implement/agent-run-1");
+        assert_eq!(stacked.base, "dispatch/implement/agent-run-1");
+        assert!(stacked.safe_outputs.in_repo_pull_requests);
+        // It names no repository: own-branch-repos does, and GitHub alone.
+        let mut alone = bounds();
+        alone.github.as_mut().unwrap().outputs.in_repo_pull_requests = true;
+        let err = alone.validate().unwrap_err().to_string();
+        assert!(err.contains("requires own-branch-repos"), "{err}");
+        let mut invalid = stacked.clone();
+        invalid.safe_outputs.own_branch_repos.clear();
+        assert!(invalid.validate().is_err());
+        let mut invalid = stacked;
+        invalid.forge = Forge::Gitlab;
+        let err = invalid.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("in-repo-pull-requests is supported only on GitHub"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -4902,7 +5697,37 @@ max_patch_files = 10
         assert!(pr.draft);
         assert!(pr.protect_top_level_dot_folders);
         assert_eq!(pr.protected_files_policy, ProtectedFilesPolicy::Blocked);
-        assert_eq!((pr.max_patch_size, pr.max_patch_files), (8192, 100));
+        assert_eq!(
+            (pr.max_patch_size, pr.max_patch_files),
+            (Some(8192), Some(100))
+        );
+    }
+
+    #[test]
+    fn optional_patch_limits_only_tighten() {
+        let compile = |bytes, files| {
+            let mut bounds = bounds();
+            bounds.max_patch_bytes = bytes;
+            bounds.max_patch_files = files;
+            bounds.validate().unwrap();
+            bounds.compile(&request()).unwrap()
+        };
+        for (caller, org, want) in [
+            ((None, None), (None, None), (None, None)),
+            ((None, None), (Some(4096), Some(3)), (Some(4096), Some(3))),
+            ((Some(4096), Some(3)), (None, None), (Some(4096), Some(3))),
+            (
+                (Some(8192), Some(3)),
+                (Some(4096), Some(10)),
+                (Some(4096), Some(3)),
+            ),
+        ] {
+            let both = intersect(compile(caller.0, caller.1), compile(org.0, org.1)).unwrap();
+            assert_eq!(both.max_patch_bytes, want.0);
+            let pr = both.safe_outputs.create_pull_request.unwrap();
+            assert_eq!(pr.max_patch_size, want.0.map(|bytes| bytes / KB));
+            assert_eq!(pr.max_patch_files, want.1);
+        }
     }
 
     #[test]
@@ -4910,8 +5735,8 @@ max_patch_files = 10
         let local = bounds();
         let mut org = bounds();
         org.max_outputs = 2;
-        org.max_patch_bytes = 4096;
-        org.max_patch_files = 3;
+        org.max_patch_bytes = Some(4096);
+        org.max_patch_files = Some(3);
         org.outputs_mut().unwrap().remove("missing_data");
         org.unprotected_files = Unprotected::default();
         let request = Request {
@@ -4989,10 +5814,10 @@ max_patch_files = 10
         for (left, right) in [(a.clone(), b.clone()), (b, a)] {
             let policy = intersect(left, right).unwrap();
             assert_eq!(policy.max_outputs, 2);
-            assert_eq!(policy.max_patch_bytes, 4096);
+            assert_eq!(policy.max_patch_bytes, Some(4096));
             assert_eq!(policy.safe_outputs.max_of("missing_data"), None);
             let pr = policy.safe_outputs.create_pull_request.unwrap();
-            assert_eq!(pr.max_patch_files, 3);
+            assert_eq!(pr.max_patch_files, Some(3));
             assert!(pr.protected_files.contains(&"CONTRIBUTING.md".into()));
         }
         assert!(
@@ -5044,7 +5869,10 @@ max_patch_files = 10
             ("example-forge/config", false),
         ];
         for (repo, own) in cases {
-            let protected = protected_files(&bounds.unprotected_files, repo);
+            let protected = protected_files(
+                &bounds.unprotected_files,
+                bounds.unprotected_files.names(repo),
+            );
             let dropped: Vec<&str> = DEFAULT_PROTECTED_FILES
                 .iter()
                 .copied()

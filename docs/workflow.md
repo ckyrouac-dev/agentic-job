@@ -66,10 +66,10 @@ separate jobs on separate machines. The apply job's additional checks are
    writes still wait for check and apply
    ([session runs](../specs/session.md)).
    `agent-user: sandbox`, superseded by
-   [#2989](https://github.com/cgwalters-forge/agentic-job/issues/2989),
-   was removed in [#2991](https://github.com/cgwalters-forge/agentic-job/pull/2991)
+   [#2989](https://github.com/ckyrouac/agentic-job/issues/2989),
+   was removed in [#2991](https://github.com/ckyrouac/agentic-job/pull/2991)
    and is refused. See the
-   [migration inventory](plan.md#runner-only-hardening-inventory-2026-11-05).
+   [runner-mode refusals](interface.md#removed-keys-and-runner-mode-refusals).
 3. **check**, on a machine the agent never touched. `agentic-job collect`
    validates and sanitizes the producer's requests, as gh-aw's collector
    would, then `agentic-job check` holds them and the patch to the policy.
@@ -102,12 +102,22 @@ unsuppressed fetch as a positive control; they do not depend on race timing.
 
 ## Which tokens reach what
 
-This table describes current credential-bearing behavior, **not** achievement
-of the operator's no-credentials goal. A read-only token can still be stolen.
-`github-reads: false` stops forwarding it, not the runner's access to same-UID
-CI processes. Endpoint-only inference and a fail-closed readiness gate remain
-[#2999](https://github.com/cgwalters-forge/agentic-job/issues/2999) and
-[#3000](https://github.com/cgwalters-forge/agentic-job/issues/3000).
+A read-only, short-lived forge token within reach of the agent or a
+[session's listener](../specs/session.md#tokens-in-reach), both the runner's
+user in the agent job, is expected and not a threat: prompt injection already
+puts whatever the agent can read within its reach. So is the inference proxy's
+token for the run. Write-scoped forge tokens, long-lived credentials and
+anything that can publish to the forge must stay out of that reach; writes to
+issues, pull requests and branches happen only in `apply`. The runner's
+`ACTIONS_RUNTIME_TOKEN` can upload artifacts to the run itself, readable like
+the transcript; nothing the agent hands back is applied before `check`
+validates it. A caller that adds a step to the agent job keeps that
+step's credentials within the same rule.
+`github-reads: false` stops forwarding the job token to the agent, not the
+runner's access to same-UID CI processes. Endpoint-only inference and a
+fail-closed readiness gate remain open in
+[#2999](https://github.com/ckyrouac/agentic-job/issues/2999) and
+[#3000](https://github.com/ckyrouac/agentic-job/issues/3000).
 
 | Where | What it holds |
 | --- | --- |
@@ -139,7 +149,11 @@ The separate detect job has `contents: read` and `id-token: write`, no write
 credential or agent tools. It registers its own run through the same inference
 proxy using the policy's configuration (`github-oidc` or `plain`, not
 `token-file` or `api-key`, which fail). That proxy must be reachable from the hosted detector runner.
-It sends the task, checked outputs and patches as untrusted evidence to one
+With `github-oidc`, the detector registers as `check.yml`, not `agentic-job.yml`.
+A `called_workflows` entry for the main register job does not cover it. With
+that policy, also admit `ckyrouac/agentic-job/.github/workflows/check.yml`
+at the exact pinned commit for the calling repository's numeric ID.
+The detector sends the task, checked outputs and patches as untrusted evidence to one
 OpenAI-compatible chat-completions request, capped at 2 MiB of evidence, 256
 output tokens and 120 seconds. That request has no retries or tool continuations;
 registering and ending the run are retried through a proxy restart, as `run` does.
@@ -383,11 +397,11 @@ input separately; they are not changed here.
 
 ## External execution and trusted midstream publication
 
-The [external VM-runner contract](dispatch.md#external-vm-runner-to-midstream-draft)
+The [external run interface](dispatch.md#external-runs)
 separates execution location from publication target: an external deployment
 using disposable VM runners runs agent and isolated check stages without
 forge-write credentials. The trusted caller
-[correlates](dispatch.md#correlating-a-dispatch-with-its-external-run) its
+[correlates](dispatch.md#match-the-external-run) its
 dispatch with exactly one external run attempt, then hands that run's raw
 hand-back to its own policy, check and apply calls, which open an allowed
 midstream draft. It never executes the hand-back as code. VM evidence
@@ -416,8 +430,8 @@ agent. The pieces are:
 | [`apply.yml`](../.github/workflows/apply.yml) | the `apply` and `conclude` jobs | `SAFE_OUTPUTS_PAT` or the call's job token, which also needs `actions: read`; both jobs keep the call's grant, `id-token` included |
 
 Every setting is an input of `policy.yml` (the same inputs as
-`agentic-job.yml`, without `agent-runner`, `github-reads` and
-`agent-user`, which are the agent job's, and
+`agentic-job.yml`, without `agent-runner`, `github-reads`, `agent-user`
+and `runner-gate`, which are the agent job's, and
 `secure-host-image-artifact-id`, which selects its test image), and check and apply take the policy call's
 outputs as they are, with `toJSON(needs.policy.outputs)`: what is
 checked and applied is what that call decided. The agent job passes
@@ -436,7 +450,7 @@ The jobs of a caller, with a privileged step before the agent and a step
 after it, inside a workflow declaring string inputs `item`, `task` and
 `repo`. Here `item` is an existing issue number in `repo`, which is also
 the calling repository. The bounds must allow `analysis` and
-`add_comment,noop`, as the shipped bounds do; the [Try it](try-it.md) guide's minimal
+`add_comment,noop`, as the shipped bounds do; the [Quickstart](quickstart.md#github)'s minimal
 pull-request-only bounds do not. `example-org/network-join` stands in for whichever action
 of yours needs root, pinned by commit. The agent is the runner's user,
 so this job holds no `id-token`, and it runs the scripted agent, which
@@ -551,6 +565,7 @@ jobs:
       policy: ${{ toJSON(needs.policy.outputs) }}
       safe-outputs-artifact-id: ${{ needs.agent.outputs.safe-outputs-artifact-id }}
       safe-outputs-artifact-digest: ${{ needs.agent.outputs.safe-outputs-artifact-digest }}
+      agent-exit: ${{ needs.agent.outputs.exit }}
 
   apply:
     needs: [policy, agent, check]
@@ -679,7 +694,7 @@ configuration's setup script after it with `workflow/runner-setup.py
 setup`, and give `run` a `runner-home`, which it requires, and drop
 `id-token` from the job, as
 [above](#the-pieces-and-an-agent-job-of-your-own)
-([secure-host.md](secure-host.md#the-public-action-forwards-to-ckyrouacactionssecure-host)).
+([secure-host.md](secure-host.md#inputs-and-outputs)).
 
 ### Migrating a direct call of check.yml
 
@@ -707,9 +722,9 @@ and no longer needs `contents: write`, which only pushed the branch.
 
 `push_to_pull_request_branch` went the same way: only to a pull request
 apply opened from its fork
-([#430](https://github.com/cgwalters-forge/agentic-job/issues/430)); it
+([#430](https://github.com/ckyrouac/agentic-job/issues/430)); it
 now goes to any open pull request's branch apply may push to
-([#553](https://github.com/cgwalters-forge/agentic-job/issues/553)). Its
+([#553](https://github.com/ckyrouac/agentic-job/issues/553)). Its
 bounds lose `repos`, which a bounds file that still names it is refused
 for: drop it. A call that pushes needs `apply-environment`, and no call
 needs `contents: write` for it any more.
@@ -729,7 +744,7 @@ action's own refusals are its documentation's.
 | Job / step | Depends on | Where | Refuses | At policy time? |
 | --- | --- | --- | --- | --- |
 | a caller's dispatch job, before the call | the inputs, the item from the API | `.github/workflows/dispatch.yml` `target` | an unknown profile or agent, a non-numeric item, an issue where a pull request is needed, a task over the size limit | before it |
-| policy / Check the proposals mode | `proposals-artifact`, `event`, `review`, `apply-partial`, `task`, `task-artifact` | `policy.yml` | proposals with an event or review; a non-event, non-review run with an empty task; `task` and `task-artifact` both, or a `task-artifact` without a regular, non-blank `task.md` (a missing artifact fails the download before it) | yes |
+| policy / Check the proposals mode | `proposals-artifact`, `event`, `review`, `apply-partial`, `task`, `task-artifact` | `policy.yml` | proposals with an event or review; a non-event, non-review run with an empty task; `task` and `task-artifact` both, or a `task-artifact` without a regular, non-blank `task.md` (an artifact still not listed in this run after three download attempts with 60 seconds of backoff fails before it) | yes |
 | policy / Check that the repositories are public | `repo`, `agent-config-repo`, `item-repo`, their visibility | `policy.yml` | a target, configuration or item repository that is not public (a private target only as the private calling repository) | yes |
 | policy / Decide whether the event may start a run | the bounds' `[github.trigger]`, the event, the actor's role | `src/event/` (`event::run`, `decide`, `check_actor`, `guards::check`) | an event, actor, label, command, fork or base the trigger does not admit; a deadline passed (a soft refusal: `admitted=false`) | yes |
 | policy / Refuse unsupported routing, Resolve a dispatched review, Resolve the pull request a run pushes to | the event, `review`, `base`, `push-item`, the pull request from the API | `src/review/mod.rs` (`admit_event`, `admit`, `Dispatch`), `crates/safe-outputs/src/apply/push.rs` (`resolve`) | a discussion; a review off the configured base or without an exact head; a push whose pull request is not open or whose base is not a commit | yes |
@@ -786,10 +801,10 @@ No caller-specific repository, account or network is required by agentic-job.
   and [37588497422](https://github.com/cgwalters-bot/agentic-job-trial/actions/runs/37588497422)
   opened pull requests [#1](https://github.com/cgwalters-bot/agentic-job-trial/pull/1)
   and [#2](https://github.com/cgwalters-bot/agentic-job-trial/pull/2) there.
-  [Issue #59](https://github.com/cgwalters-forge/agentic-job/issues/59)
+  [Issue #59](https://github.com/ckyrouac/agentic-job/issues/59)
   records these deployments. The operator's runner repository,
   `bootc-dev/cgwalters-devspace-sandbox`, calls the reusable workflow
-  through `cgwalters-forge/actions`' `cgwalters-agentic-job.yml` wrapper,
+  through `ckyrouac/actions`' `cgwalters-agentic-job.yml` wrapper,
   choosing the agent job's runner among bootc-dev's RHEL 10 runners with a
   `cores` input (4, 16 or 64). Claude Code ran in both runs below, with all 105 sandbox checks
   passing; each run registered with the inference proxy and ended its
@@ -804,24 +819,24 @@ No caller-specific repository, account or network is required by agentic-job.
   configured the run could open no pull request, nor comment. Neither run
   used the chat session, whose job was skipped. Handing such a run back
   to a midstream fork through a trusted apply job is
-  [specified, not built](dispatch.md#external-vm-runner-to-midstream-draft).
+  [specified, not built](dispatch.md#external-runs).
   Claude Code and opencode have also run through the reusable workflow on
   GitHub-hosted runners using its old built-in `tailscale-*` inputs, including
-  agent configuration and analysis runs (the [retest record](https://github.com/cgwalters-forge/agentic-job/issues/186#issuecomment-6081817294)).
+  agent configuration and analysis runs (the [retest record](https://github.com/ckyrouac/agentic-job/issues/186#issuecomment-6081817294)).
   Those inputs have since been removed; see
   [Migrating from the Tailscale inputs](#migrating-from-the-tailscale-inputs).
   A caller-owned network join has run a real agent on hosted
   `ubuntu-26.04` only in this repository's [`review.yml`](review.md#configuration),
   which composes the pieces itself and joins this deployment's tailnet, then
   inline and now in its network step
-  (opencode, [run 38666714558](https://github.com/cgwalters-forge/agentic-job/actions/runs/38666714558)); no other caller has.
+  (opencode, [run 38666714558](https://github.com/ckyrouac/agentic-job/actions/runs/38666714558)); no other caller has.
 - This repository's CI opens no pull request: apply opens one only from
   a fork, which takes a PAT that CI does not hold. `apply.test.cjs` runs
   the fork step, the handlers' configuration and the guard against a
   stand-in for the forge. Those local tests do not prove live fork
   creation or Actions disabling; a live run opened a pull request from the
   fork (apply refuses to push unless Actions read back as off there), as recorded in
-  [#426](https://github.com/cgwalters-forge/agentic-job/issues/426).
+  [#426](https://github.com/ckyrouac/agentic-job/issues/426).
   That [run, 38068331946](https://github.com/cgwalters-forge/tracker/actions/runs/38068331946),
   called from `cgwalters-forge/tracker`, used an `output-repo` other than the
   caller: it opened [board-test#45](https://github.com/cgwalters-forge-stage/board-test/pull/45).
@@ -836,7 +851,7 @@ No caller-specific repository, account or network is required by agentic-job.
   refused on a push. With a merge queue, PRs skip these callers and merge
   groups exercise refusal only: event admission, the review verdict and
   dispatch's review profile are not covered there. Restoring that coverage is
-  [follow-up work](plan.md#open-work). The slash-command, label and schedule examples are
+  follow-up to [#464](https://github.com/ckyrouac/agentic-job/issues/464). The slash-command, label and schedule examples are
   live here with the scripted agent.
 - With a merge queue configured, pull requests (including forks) skip CI's
   write-capable end-to-end jobs; the queue runs them before landing. Without
@@ -845,11 +860,11 @@ No caller-specific repository, account or network is required by agentic-job.
 - Not yet verified: `apply-environment` (the live caller passes a variable,
   but its resolved value is not confirmed by the cited evidence).
 - This repository has a merge queue: successful `merge_group` run
-  [41239144677](https://github.com/cgwalters-forge/agentic-job/actions/runs/41239144677)
+  [41239144677](https://github.com/ckyrouac/agentic-job/actions/runs/41239144677)
   ran the write-capable E2E jobs and passed `required-checks` and `ci`.
   It skipped `e2e-review`, ran dispatch's research profile only, and stopped
   `e2e-event` at policy refusal; it does not prove the remaining
-  [admission paths](plan.md#open-work).
+  admission paths ([#464](https://github.com/ckyrouac/agentic-job/issues/464)).
 - Not tried at all: a network join in a composed caller other than
   `review.yml`, and applying a `create_issue`:
   that type is checked through `collect` and `check` in CI (the
@@ -989,7 +1004,7 @@ not deleted: GitHub coalesces it across runs, so deleting it would race another
 run's assertion. Live concurrent merge-group execution remains a forge CI check.
 
 For a recent successful same-repository PR run,
-[37870929248](https://github.com/cgwalters-forge/agentic-job/actions/runs/37870929248),
+[37870929248](https://github.com/ckyrouac/agentic-job/actions/runs/37870929248),
 the sum of each caller's non-skipped job durations was:
 
 | Caller | Runner-minutes | Jobs that ran | Distinct coverage |
@@ -1002,7 +1017,7 @@ the sum of each caller's non-skipped job durations was:
 
 These are elapsed runner-minutes, excluding queue waits, not billing-rounded
 minutes or six minutes multiplied by every job. On main run
-[37871861845](https://github.com/cgwalters-forge/agentic-job/actions/runs/37871861845),
+[37871861845](https://github.com/ckyrouac/agentic-job/actions/runs/37871861845),
 event and review each ran only policy to prove refusal (2.22 and 2.08 minutes).
 `e2e-analysis` and `e2e-analysis-refused` are not present in those samples, so
 their costs remain unmeasured: the former exercises fixed-destination topic
@@ -1104,28 +1119,12 @@ and the apply environment token described below, not the job token.
 
 ## A caller
 
-[`.github/workflows/example.yml`](../.github/workflows/example.yml) is a
-complete one, for the scripted agent, started by hand; the
-[Try it](try-it.md) has the same caller written for another
-repository. Copy it and `.github/agentic-job/allow.toml` to the same paths.
-Either copy `.github/agentic-job/hosted.toml` too, or set `config` to
-`.agentic-job-source/.github/agentic-job/hosted.toml`, which the workflow
-reads from its own source at the pinned commit, so the pin covers the
-hardening and there is no copy to keep. Replace `uses: ./.github/workflows/agentic-job.yml` with
-`uses: ckyrouac/agentic-job/.github/workflows/agentic-job.yml@COMMIT`,
-using a reviewed commit. Replace the bounds file's `repos` with your
-public repository; the example's `repo` input is empty by default, which
-means the repository it runs in. The allowed base is `main`. Keep the permissions. Commit to your default branch, enable
-Actions and permit the referenced actions and workflow. No branch of your
-repository is written: the pull request comes from a fork.
-The example applies with the `SAFE_OUTPUTS_PAT` of an `agent-apply`
-environment: it asks for a pull request, which apply opens only from a
-fork owned by the account whose token that is
-([below](#pull-requests-come-from-a-fork)). Three more are started by events, [below](#event-triggered-callers):
-a slash command in a comment, a label on a pull request, a schedule.
-Every input is described where it is declared, at the top of the
-workflow file; this page says what a caller has to provide for them.
-The call itself:
+For a first run, use the [Quickstart](quickstart.md#github). For other
+triggers see [event-triggered callers](#event-triggered-callers).
+
+The following call shows what changes for a broker-backed Claude run on a
+disposable self-hosted runner. Inputs are declared in the
+[reusable workflow](../.github/workflows/agentic-job.yml).
 
 ```yaml
 jobs:
@@ -1155,14 +1154,17 @@ jobs:
 ```
 
 `runner.toml` is a file of the calling repository, not one this
-repository ships: [`hosted.toml`](../.github/agentic-job/hosted.toml) is
+repository ships: the [generic hosted config](examples/hosted.toml) is
 for GitHub's hosted `ubuntu-26.04`, and another runner image listens on
 other sockets, each of which `agentic-job sandbox check` names.
 Name the workflow by a commit you have read, not by a branch. The binary
 is built from that same commit, so the pin covers both. Never pass
 `secrets: inherit`: pass only the declared apply credential alias you use.
 
-### Real agent checklist
+<!-- markdownlint-disable-next-line MD033 -->
+<a id="real-agent-checklist"></a>
+
+### Broker configuration for custom callers
 
 For now a real agent in this workflow needs a broker: the agent job
 refuses a provider's API key (`inference-register: api-key`) and GitHub's
@@ -1172,25 +1174,20 @@ second-user workaround ([inference.md](inference.md#a-provider-api-key)).
 Opencode also needs
 its `model`, which has no default.
 
-Before replacing `agent: fake` with a broker, ask the inference and network
-operator for the following. The proxy is a
-[praxis-credential-broker](https://github.com/cgwalters-bot/praxis-credential-broker);
-nothing else speaks the run API that the default `github-oidc` and
-`plain` registrations use
-([what it must provide](inference.md#what-a-broker-provides)). Hosted Ubuntu alone
-cannot reach a private proxy.
+For the task-only dispatch, use [Connect a real agent](quickstart.md#connect-a-real-agent)
+instead of copying the custom caller above. The broker must implement the
+[registration and lifecycle API](inference.md#what-a-broker-provides).
 
-- **Proxy URL and audience:** set repository variables `INFERENCE_URL` and
-  `INFERENCE_AUDIENCE`, and pass them as `inference-url` and
-  `inference-audience`. These are addresses/identity names, not secrets.
-  Keep `inference-register: github-oidc`: no repository secret or provider
-  API key is needed for inference in this mode.
 - **A network route:** either disposable self-hosted runners on
   the proxy's network, or a composed caller that joins it in both the
   register job and the agent job (before `secure-host`)
   ([above](#the-pieces-and-an-agent-job-of-your-own)), with whatever that
-  network's operator issues for it. The register job alone has an identity
-  token; the agent job must join without one. For example, `review.yml`'s
+  network's operator issues for it. Of the register and agent pair, the
+  register job alone has an identity token; the agent job must join
+  without one. The [optional detector](#optional-threat-detection), a
+  separate job of check, has its own `id-token: write` and registers its
+  own run when `AGENTIC_JOB_DETECT_MODEL` is set, from a hosted runner that
+  then also needs a route to the broker. For example, `review.yml`'s
   [network step](review.md#configuration) mints a single-use join key in
   register and passes it as a secret to the agent job.
 - **Reusable-workflow Tailnet opt-in:** `agentic-job.yml` defaults
@@ -1231,8 +1228,10 @@ cannot reach a private proxy.
 - **Broker admission:** the broker operator must enable a `called_workflows`
   policy entry for `ckyrouac/agentic-job/.github/workflows/agentic-job.yml`,
   the exact commit pinned by the caller (`job_workflow_sha`), and the calling
-  repository's numeric id (not just its name). Update that entry when the
-  workflow pin changes. An agent job of your own is your workflow's, not
+  repository's numeric id (not just its name). If detection is enabled,
+  `check.yml` needs its own entry at the same SHA and caller repository ID.
+  Update the applicable entries whenever the workflow pin changes.
+  An agent job of your own is your workflow's, not
   a called one: its separate register job needs broker admission for the
   workflow it runs in. See [inference admission](inference.md#which-workflows-a-broker-admits).
 - **Agent programs and limits:** `agent: claude` defaults to
@@ -1244,8 +1243,20 @@ cannot reach a private proxy.
   Linux with glibc: setup refuses another OS or CPU before it changes
   anything, but does not detect musl. Set `npm` to exact
   `NAME@VERSION` pins to install with npm instead; those do not pin
-  their transitive dependencies. Choose `model`, `max-requests`,
-  `budget` and `timeout` with the operator.
+  their transitive dependencies. Installing the agents is to become the
+  caller's, with these pins deprecated in stages that change nothing
+  for a caller yet ([who installs the agents](sandbox.md#who-installs-the-agents)).
+  A brokered agent with a budget accepts `max-requests: "0"`, but then
+  the run has no request cap.
+
+    OpenCode 2.x (`@opencode/cli`) is not a pinned agent, and installing it
+    through `npm` is not covered by the run's checks: gate admission does
+    not refuse a reused home holding its database (`opencode.db` or
+    `opencode.db-wal`), its ACP `subagent` calls are not counted against
+    `max-tasks` and `max-worker-tasks`, and the run kills the agent's process
+    group when the session ends, before a delayed child can return. The
+    migration is tracked in
+    [#4292](https://github.com/ckyrouac/agentic-job/issues/4292).
 
     `agent: vibe` installs `mistral-vibe==2.26.1` into a root-owned Python
     virtual environment before hardening; it does not use the `npm` input.
@@ -1266,32 +1277,10 @@ before secure-host. This control sends no credentials
 and proves only reachability, not broker admission or model availability.
 A failure names the missing network route rather than blaming sandbox rules.
 
-### First-run walkthrough (8 November 2026)
+<!-- markdownlint-disable-next-line MD033 -->
+<a id="first-run-walkthrough-8-november-2026"></a>
 
-This is a static revalidation of the README path, not a deployment report.
-It reuses the closed [README audit](https://github.com/cgwalters-forge/agentic-job/pull/2435),
-[events/dispatch/review coverage](https://github.com/cgwalters-forge/agentic-job/pull/2558),
-[safe-output audit](https://github.com/cgwalters-forge/agentic-job/pull/2742) and
-[#3143 findings](https://github.com/cgwalters-forge/agentic-job/issues/3143#issuecomment-6675175322);
-it does not restart their broader reviews. Source checked on main at
-`d5dbe5015154a30a0e788e0fe24748341cb11912`:
-
-| In order | Source and local check | What still needs live evidence |
-| --- | --- | --- |
-| Choose the workflow and host | [v0.6.4 workflow](https://github.com/cgwalters-forge/agentic-job/blob/732db8c24295ee8d4a79de19f588e6f871d35fe0/.github/workflows/agentic-job.yml), hosted config and forwarder checked with `git show`: runner default, optional second user, actions `636b20b87bc94417999062ada22700ef4d6a8836`, host v0.6.3. [v0.6.12](https://github.com/cgwalters-forge/agentic-job/blob/eecc8c434e67a7607264ab3f7d90c88b6d02042a/.github/workflows/agent.yml): runner only, actions `466a490e983ff07e6fb076fa4bd8b4d5f918fcd6`, host v0.6.9 (`57119eeffa17ea41b383cfdaf8370b8abeba8868`). | A tested, attested host image and coherent caller pins; main's [prepare/image split](secure-host.md#the-agent-job) is not supplied by those older images. Do not pass `--prepared` to them. |
-| Copy caller and bounds | [Try it](try-it.md), [workflow inputs](../.github/workflows/agentic-job.yml), [policy test](../crates/agentic-job/tests/policy.rs) `try_it_caller_fits_its_bounds_and_configuration`: inputs/secret, permissions, source-relative config, base and output limits. | Public caller/target, enabled Actions and allowed pinned actions; disposable supported runner. No private-target or credential refusal is lifted. |
-| First scripted run | [example.yml](../.github/workflows/example.yml), [agent.yml](../.github/workflows/agent.yml), `max-requests: "0"`; existing policy/workflow tests use local fixtures, not a deployed caller. | Authorized dispatch from the default branch; inspect policy, host probes, agent, check and apply. A fake session is not a real-agent first run. |
-| First broker run | [checklist](#real-agent-checklist), [registration](#the-run-token), [inference](inference.md): separate OIDC register job, agent without OIDC, runtime URL/audience, exact admission and run-token handover. | Broker/network owner supplies reachability for both jobs, admission, model and agreed request/cost/time caps; expiry and trusted off-agent revocation. No provider key or MCP credential on the agent machine. |
-| First review | [review caller/configuration](review.md#another-repository), [review workflow](../.github/workflows/review.yml) and existing review/workflow tests: trusted-base files, read-only agent, separate register/check/submit/status. | Copy review bounds/task, set agent/model/network variables and broker admission for `review.yml`; authorized exact-head review and human merge approval. Model approval is not a security boundary. |
-| Check and apply | [apply contract](#what-the-apply-job-does-before-it-writes), [fork rules](#pull-requests-come-from-a-fork), [apply tests](../crates/agentic-job/tests/apply_workflow.rs): checked artifact ID/digest, isolated publisher, explicit `SAFE_OUTPUTS_PAT`. | Credential owner supplies the bot PAT (`repo`, `workflow`) in the branch-restricted `agent-apply` environment and any required approval; fork Actions must read back disabled. Inspect `applied.json` and the resulting draft, not just agent success. |
-
-No stage write, model dispatch, new credential or host setup was performed
-for this walkthrough. The deployment/credential owner remains
-[agent-board#282](https://github.com/cgwalters-forge/agent-board/issues/282).
-Separately authorized evidence is still required for the four real profiles,
-a fresh agent following only the README, bounded token authority and recurrence
-([acceptance bars](plan.md#acceptance-evidence-and-missing-proof)). Parsing,
-mocked handlers and passing local tests cannot establish those results.
+The first-run walkthrough has moved to the [GitHub Quickstart](quickstart.md#github).
 
 ### Agent configuration repositories and model names
 
@@ -1342,8 +1331,9 @@ commit.
 image and not on the run: the services `sandbox setup` stops, the local
 sockets `sandbox check` accepts, the egress rules, who the hand-back's
 commit is by.
-[`.github/agentic-job/hosted.toml`](../.github/agentic-job/hosted.toml)
-is the one for GitHub's `ubuntu-26.04`. For another image, start from an
+Use the [generic hosted config](examples/hosted.toml) for GitHub's
+`ubuntu-26.04`, not [this deployment's settings](../.github/agentic-job/hosted.toml).
+For another image, start from an
 empty `[host]` and read what `sandbox check` fails on: it names each
 listener that is left. The inputs for the agent, the proxy, the limits
 and the packages are written over this file by `agentic-job config`,
@@ -1352,7 +1342,7 @@ It also adds the file's `[setup.repo-packages]` list for the target
 repository ([a target's toolchain](dispatch.md#giving-runs-a-toolchain)).
 There is no workflow input for the egress proxy's write rules: `[egress]
 policy` in this file names a file that replaces
-[the binary's](../egress/policy.toml). `sandbox setup` reads that path on
+[the binary's](../crates/secure-host/egress/policy.toml). `sandbox setup` reads that path on
 the agent machine, as root, from the job's workspace, which is the calling
 repository checked out at the policy job's commit; give a path in that
 repository, relative to its root. Without a rule there, any request but
@@ -1429,7 +1419,7 @@ passes the secret `INFERENCE_API_KEY` to no job
 ([inference.md](inference.md#a-provider-api-key)).
 `inference-provider: github` alone sets `api-key` and GitHub's API root,
 whatever `inference-register` and `inference-url` say, unless
-`inference-register` is `api-key` ([GitHub billing](inference.md#github-billing)). The proxy speaks
+`inference-register` is `api-key` ([GitHub billing](inference.md#a-provider-api-key)). The proxy speaks
 [praxis-credential-broker](https://github.com/cgwalters-bot/praxis-credential-broker)'s run API. A proxy on a private network is
 reached by joining it in a step of your own agent job. When the inference URL is an HTTP(S) IPv4 literal in
 100.64.0.0/10, `agentic-job config` defaults `[egress] direct` to that URL
@@ -1478,6 +1468,10 @@ the trusted base checkout with the exact head beside it; see the
 [review guide](review.md). The
 [dispatch caller](dispatch.md) also supports operator-selected reviews of open
 same-repository or fork PRs on the configured base, pinned to their exact head SHA.
+
+Trusted callers can opt into a [pinned shared code review task](review.md#shared-code-review-task)
+with `review-shared-task`. The policy job composes it with optional caller-base
+additions and publishes the final task for both the agent and the detector.
 
 With `event: true` the run is decided from the event that started the
 calling workflow, by `agentic-job event` in the policy job
@@ -1708,8 +1702,10 @@ the setting off.
 ### Pull requests come from a fork
 
 Apply never pushes a new pull request's branch to the output
-repository, but for [one its applying account owns](#a-repository-the-applying-account-owns);
-only a fix may go to a branch of it, where the output
+repository, but for [one its applying account owns](#a-repository-the-applying-account-owns)
+or one the caller's bounds opt in with
+[`in-repo-pull-requests`](safe-outputs.md#pushing-to-a-pull-requests-branch);
+only a fix may go to a branch of it otherwise, where the output
 repository accepts that
 ([pushing to a pull request's branch](safe-outputs.md#pushing-to-a-pull-requests-branch)).
 Before the handlers run, it forks the output repository
@@ -1729,9 +1725,9 @@ must not check out or run the pull request's code.
 A `push_to_pull_request_branch` goes to the branch of its pull request
 wherever that is: to this fork the same way, and otherwise to another
 fork of it the account may push to, or to a branch of the output
-repository, only where that head repository accepts it and never with
-`.github` exempted;
-never to a default or protected branch
+repository, only where that head repository accepts it, and with `.github`
+exempted only where it also accepts workflow pushes (never in the calling
+repository); never to a default or protected branch
 ([pushing to a pull request's branch](safe-outputs.md#pushing-to-a-pull-requests-branch)).
 Apply checks this before it fetches or pushes anything, and gives the push
 handler that repository as its `head-repo`, which refuses any other.
@@ -1750,7 +1746,7 @@ bot account with `repo` scope, which the Actions setting needs even
 for a public repository. Give it the `workflow` scope too: the fork is
 never synced, so a push to it brings in whatever workflow-file commits
 the output repository gained since, which was tried live only with that
-scope ([#426](https://github.com/cgwalters-forge/agentic-job/issues/426)).
+scope ([#426](https://github.com/ckyrouac/agentic-job/issues/426)).
 That is wider than the fine-grained PAT
 restricted to the exact target repositories this page used to
 recommend: a classic PAT writes to every repository its account can
@@ -1769,7 +1765,7 @@ an account cannot read it, and so cannot fork it. A
 fine-grained PAT of such an account, for "All repositories" with
 Contents, Pull requests and Administration write, would narrow it to
 the account's own repositories; which permissions GitHub asks of each
-step has not been tried here ([what is left](plan.md#open-work)). Policy refuses `create_pull_request` and
+step has not been tried here ([#426](https://github.com/ckyrouac/agentic-job/issues/426)). Policy refuses `create_pull_request` and
 `push_to_pull_request_branch` to a call without `apply-environment`, as
 it refuses `update_project`: the job token names
 nobody and has no account to fork into. Apply fails before it pushes
@@ -1806,7 +1802,8 @@ An account has no fork of its own repository, so apply refuses an output
 repository owned by the user `GET /user` names, unless the repository
 accepts its owner's branches through either the caller's `own-branch-repos`
 bounds or its default-branch `.github/agentic-job/accept-owner-branches`
-file. A fix push uses the same two sources; see the
+file. A fix push uses the same two sources, and with `.github` exempted
+also needs `.github/agentic-job/accept-workflow-pushes`; see the
 [acceptance policy and CI trade-off](safe-outputs.md#pushing-to-a-pull-requests-branch).
 
 Then a new pull request's branch is pushed to that repository itself and
@@ -1829,7 +1826,7 @@ queue rule; `required-checks` permits only the corresponding gated skips and
 the required `ci` sentinel demands its success. Without a queue, a fork's
 non-documentation pull request fails that gate and needs same-repository
 branch testing instead. No PAT is forwarded to fork PRs. Queued execution is
-not proof of [event/review admission coverage](plan.md#open-work), nor a
+not proof of [event/review admission coverage](https://github.com/ckyrouac/agentic-job/issues/464), nor a
 substitute for [human approval before enqueueing](#ci-runner-use).
 The event callers and the review caller refuse a
 fork's pull request unless their bounds say `forks = true`
@@ -2017,9 +2014,18 @@ A run that reaches its timeout or a request, task or spending limit is
 interrupted to hand back what it has, and `run` ends with exit state 124
 or 3. So does, with 3, one whose agent handed back after a turn that
 ended on an error, such as a model request the provider kept refusing
-([harness.md](harness.md#limits)). By default the agent job then fails and nothing is applied. With
-`apply-partial: true`, a stopped run that handed back is checked like
-any other and applied as a draft whose title starts with `[partial:
+([harness.md](harness.md#limits)). By default the agent job then fails and nothing is applied.
+
+Collection does not depend on the final hand-back turn completing. The
+collector can still take a valid patch or replacement series after that
+turn is cancelled, and records `stopped_early` if the report did not.
+The Run step's `HANDED_BACK=true` means a safe-outputs artifact was
+uploaded, not that the session completed its hand-back turn or that check
+accepted the outputs. The step's `PARTIAL` combines upload with the caller's
+`apply-partial` setting; `false` does not mean there was no recoverable work.
+
+With `apply-partial: true`, a stopped run that handed back is checked like
+any other. An eligible pull request opens as a draft whose title starts with `[partial:
 stopped at the timeout]` or `[partial: stopped at a limit]` and whose
 first line says the same; a comment it posts starts with that line
 too (gh-aw puts a note of its own before it when a pull request was
@@ -2028,11 +2034,26 @@ The agent job passes with a warning, and `summary.json` still says
 `stopped_early`. Those words are the workflow's own, chosen by the exit
 state, not text from the agent's machine. The exit state does not say
 which of the request, task and spending limits or the error it was, so
-the marking does not either. `summary.json` does, and so does the commit's message
+the marking does not either. `summary.json` does, and so does the body of the request made up
 where the agent gave no reason of its own for stopping; the
 `failure-class` output ([below](#why-a-run-failed)) says the kind. A stopped run that handed
-back neither a pull request nor a comment has nothing to carry them,
-and the apply job fails rather than apply it unmarked.
+back nothing that can carry that marking is not applied. Apply also refuses
+partial `push_to_pull_request_branch` requests, including replacement series,
+even with the opt-in. A fix run can therefore have exit 124, an accepted
+checkpoint and checked outputs, and still correctly publish nothing.
+Check is given the same exit state as `agent-exit`, so a stopped run's
+replacement series is checked without the last commit's checkpoint that
+a published one needs; a caller that leaves `agent-exit` out gets the
+stricter check.
+
+For an authorized continuation, read `outcome.json` in the `agent-run`
+artifact for the checkpoint and what remains. Inspect the checked patch or
+[replacement series](safe-outputs.md#pushing-to-a-pull-requests-branch)
+against its recorded base and the current pull request head. Use it as input
+to a new scoped fix on the current head, keeping the work incomplete until
+the required checks and independent review finish. Do not rerun apply to
+bypass the timeout or push the retained series directly: the next handback
+still has to pass the normal head, check, review and publication gates.
 
 ### Why a run failed
 
@@ -2390,7 +2411,7 @@ are configured, and audit does not send artifact data anywhere.
 
 `check` reads a patch's text on a machine without the repository. Three
 things only the job that applies it can settle
-([#17](https://github.com/cgwalters-forge/agentic-job/issues/17)):
+([#17](https://github.com/ckyrouac/agentic-job/issues/17)):
 
 - **The base.** The commit a patch says it starts from is the
   hand-back's own claim. The job fetches the target's base branch
@@ -2454,7 +2475,7 @@ tables: organization trigger admission must be checked separately with
 `event`. Fetch organization bounds from a trusted pinned ref before
 policy evaluation. Merely wrapping `policy.yml` and fetching a file does
 not make it consume that file; reusable-workflow wiring remains part of
-[#118](https://github.com/cgwalters-forge/agentic-job/issues/118).
+[#118](https://github.com/ckyrouac/agentic-job/issues/118).
 
 ## Things a caller should know
 
@@ -2482,9 +2503,9 @@ package manager.
 things from the network before the rules load, each pinned in this
 repository (the first only with `[egress] rust-proxy = false`). mitmproxy and
 all it depends on are installed with `pip --require-hashes
---only-binary :all:` from `egress/requirements.txt`, which names each
+--only-binary :all:` from `crates/secure-host/egress/requirements.txt`, which names each
 at one version with the hashes of its files: pip installs no file that is not one of those, and builds nothing. That
-file is generated from `egress/requirements.in`, whose first lines give
+file is generated from `crates/secure-host/egress/requirements.in`, whose first lines give
 the command. The threat feed is fetched at one commit of its repository
 and must have the SHA-256 written beside it (`DENYLIST_COMMIT` and
 `DENYLIST_SHA256` in `crates/secure-host/src/egress.rs`): a
@@ -2504,9 +2525,15 @@ without a feed and only warn: CI's `sandbox` jobs require the feed to
 load, so the next pull request here would show it.
 
 The fetch retries transient curl failures up to three times, with a
-60-second retry window and a 60-second timeout per attempt. The retry
-window is not a total wall-clock cap: the last attempt can finish after
-it. A successful fetch still has to pass the pinned checksum check.
+60-second retry window, a 20-second timeout per attempt and a 5-second
+connect timeout. Transfers averaging below 1,024 bytes/second for
+5 seconds time out too. The [observed stall](https://github.com/ckyrouac/agentic-job/actions/runs/41888399363/job/126779024830)
+exhausted the old retry window in one attempt. The last attempt can
+finish after the retry window, giving up to 80 seconds of transfer and
+backoff time, plus process scheduling. A successful download still
+has to pass the pinned checksum check. Local loopback tests cover retry
+and installation; the hosted sandbox job must print `Threat feed:` to
+prove that privileged setup loaded the live feed.
 
 Stale pins miss newly listed malware and phishing hosts. To propose updates
 every eight hours, enable the repository variable `THREAT_FEED_REFRESH=true`
@@ -2537,7 +2564,7 @@ until reviewed and merged, and the feed is supplementary hardening, not an
 exfiltration boundary.
 
 The retry and requirements-file regression tests already address part of
-[#108](https://github.com/cgwalters-forge/agentic-job/issues/108). That issue
+[#108](https://github.com/ckyrouac/agentic-job/issues/108). That issue
 still tracks a CI embedded-source scan that handles `concat!` and multiline macros. The
 world-write walk it also tracked is gone, replaced by the access-time
 policy ([world-write](https://github.com/ckyrouac/actions/blob/main/secure-host/docs/world-write.md#access-time-world-write-policy)).
@@ -2576,9 +2603,12 @@ mutable release tag or the caller repository's cache.
 The concrete threat is a substituted Actions artifact replacing the binary
 that evaluates policy and checks outputs. The opt-in main-artifact reader
 therefore verifies the bundled `pin.yml` attestation against the selected run's
-head SHA, main ref and GitHub-hosted identity, then checks repository, commit,
-target, source-digest shape, release name and every payload checksum. It does
-not trust artifact names or API checksums as executable identity.
+head SHA, main ref and GitHub-hosted identity. The verified certificate's run
+invocation URI must match the selected run and attempt, so an artifact replay
+from another attempt at the same SHA is refused. The bootstrap then checks
+repository, commit, target, source-digest shape, release name and every payload
+against the signed manifest's SHA-256 map before installing any executable. No
+second unsigned checksum list is required.
 
 Set the calling repository's Actions variable `SOURCE_BUILD_ARTIFACTS=true`
 to opt in (default off). Policy and dispatch map this to `BUILD_ARTIFACTS=true`;
@@ -2586,10 +2616,13 @@ the publisher repository always comes from the trusted workflow's own identity,
 never event data. This deliberately runs a newer binary than the pinned workflow
 checkout: it selects the latest successful **push** run of `pin.yml` on main,
 resolves it once and downloads `agentic-job-verified` by immutable artifact ID.
-It logs the selected commit and source digest. `SOURCE_BUILD_COMMIT=FULL_SHA`
+It logs the run ID, artifact ID, head SHA and source digest after verification.
+`SOURCE_BUILD_COMMIT=FULL_SHA`
 (bootstrap `BUILD_COMMIT`) restricts selection to a successful main push at
 that commit for hand rollback; unset it to resume latest-main selection.
 The pin must still have a retained artifact. No per-commit pin PR is needed.
+A review call (`review: true`, or dispatch kind `review`) ignores both
+variables, so a caller's pinned review source always runs its own binary.
 
 The artifact has exactly six files: `release.json`, `provenance.jsonl`, the three
 `*-x86_64-unknown-linux-musl` binaries and `world_write.bpf.o`. The ZIP is limited
@@ -2638,15 +2671,59 @@ contents-read access. The isolated publisher executes no built binaries and
 has contents-read, OIDC and attestations-write, but no contents-write or
 packages-write permission. It verifies its offline bundle before upload.
 
-Rollout: first merge the publisher and let a real main push finish; verify an
-artifact download and offline bundle with the consumer's read-only token,
-including rollback selection, before enabling the repository variable. Update
-external wrapper pins through their normal review gates. Older scripts cannot
-read run artifacts: retain all existing `build-*` releases, with source-build
-fallback for unpublished source digests. `v*` release behavior is unchanged.
-Historical cleanup is separate. Only if artifact retention or API rate limits
-cause problems in practice should a periodic (roughly weekly) real release be
-considered; no weekly publisher or automatic fallback is implemented here.
+### Preflight and staged rollout
+
+In an already authorized hosted job, check out the publisher's reviewed
+bootstrap at an immutable SHA. Use the same trusted workflow repository
+identity as the policy job for `WORKFLOW_REPOSITORY`, not the caller repository
+or an input from the event. Set `GH_TOKEN` from that job's own `${{ github.token }}`
+in the preflight step; do not use a PAT, add permissions or export the token
+from the job. Run this from the bootstrap checkout with `ROLLBACK_SHA` set to a
+**different**, known successful main push's full SHA:
+
+```bash
+set -euo pipefail
+: "${GH_TOKEN:?use the read-only job token}" "${WORKFLOW_REPOSITORY:?use trusted workflow identity}"
+[[ ${ROLLBACK_SHA:-} =~ ^[0-9a-f]{40}$ ]]
+dir=$(mktemp -d)
+trap 'rm -rf -- "$dir"' EXIT
+unset WORKFLOW_IDENTITY BUILD_COMMIT GITHUB_OUTPUT
+export BUILD_ARTIFACTS=true
+bash secure-host/binary.sh get --out "$dir/latest" | tee "$dir/latest.log"
+BUILD_COMMIT="$ROLLBACK_SHA" bash secure-host/binary.sh get --out "$dir/rollback" | tee "$dir/rollback.log"
+grep -q "^verified main artifact: .* head_sha=$ROLLBACK_SHA " "$dir/rollback.log"
+grep -E '^verified main artifact: ' "$dir/latest.log" | grep -Fv " head_sha=$ROLLBACK_SHA " > /dev/null
+```
+
+This exercises the untagged consumer route, downloads and verifies both sets
+of files and executes neither. Keep both `verified main artifact:` lines and
+the caller job URL with the receipt. Run the replay below before the scratch
+directory is removed, or re-download both by their recorded full SHAs and
+require the new receipts to match. A publisher-side or integration-token
+download is useful diagnostics, not cross-repository authorization evidence.
+On failure, send the exact API endpoint/status or bootstrap error and job URL
+to the caller controller; leave the variable off and do not change credentials.
+
+Before opting a caller in, use the two verified binaries with the actual
+immutable policy/check/apply workflow pins. Replay a representative positive
+and refusal hand-back for that caller with no forge writes: verify the policy
+output and forwarded fields, consume them in check, then exercise the pinned
+apply guard and staged or mock publication against that check report. Test the
+exact CLI invocations (not just `--help`) and record which paths and SHAs the
+replay covered. An offline replay does not replace the caller-token receipt or
+prove live publication. Repeat the gate when changing either side of the pin.
+
+Review the immutable external wrapper pin update through the existing caller
+rollout rather than opening a parallel pin change. First land an artifact-aware
+wrapper with no setting change, then preflight and replay for one authorized
+caller, then let its controller opt in that caller alone with the verified
+full SHA in `SOURCE_BUILD_COMMIT`. Observe its first run at that SHA before
+switching to latest or expanding. Leave unverified callers on their existing
+settings.
+Operators can pin the verified retained `SOURCE_BUILD_COMMIT` for immediate
+rollback, or unset `SOURCE_BUILD_ARTIFACTS` and `SOURCE_BUILD_COMMIT` to restore
+the legacy path. If needed, explicitly build the pinned source. Do not change
+or remove any existing `build-*` releases or version tags as part of rollout.
 
 ### Build-release retention dry run
 
@@ -2655,6 +2732,10 @@ prints a deterministic per-build retention ledger. It is a manual, offline
 report, not an org crawler or a cleanup job, and has no deletion operation.
 Collect all pages of the publisher's Releases API into `releases`; for example,
 `gh api --paginate --slurp repos/OWNER/REPO/releases | jq 'add'` gives that array.
+If the inventory contains older `build-*` tags that are not `build-` followed
+by a full source digest, retain them separately. The report refuses to
+interpret them as digests. Record each such tag in `unresolved` rather than
+silently dropping it or shortening it to a digest.
 The other required fields are `pins` and `unresolved`:
 
 ```json
@@ -2671,37 +2752,75 @@ The other required fields are `pins` and `unresolved`:
 }
 ```
 
-Resolve each caller's workflow/action pins transitively, recording the full
-wrapper/action SHA and the source digest at its ultimate tool pin, not just
-searching for literal `build-*` strings. Include supported non-default refs,
-retained tags and queued/in-flight runs. Record any visibility, rate-limit,
-resolution or inventory gap in `unresolved`; missing fields are an error, not
-an empty reference set. The report distinguishes `referenced` from
+With a full inventory assembled as above, the following projects only the
+ledger's input, without changing any release or tag:
+
+```bash
+jq 'def legacy: .tag_name | startswith("build-") and (test("^build-[0-9a-f]{64}$") | not);
+    .unresolved += [.releases[] | select(legacy) | "Keep historical tag \(.tag_name): source digest unresolved"]
+    | .releases |= map(select(legacy | not))' snapshot.json |
+  cargo run --quiet --locked -p agentic-job --bin build-release-report
+```
+
+Start with the controller's admitted caller inventory at a recorded revision
+and timestamp. Ask each controller which refs it supports. Resolve the refs to
+commits and follow reusable workflows, composite actions, local actions at the
+correct checkout, and explicit checkout pins transitively. Record the literal
+ref and resolved SHA at each hop, then run `bash secure-host/binary.sh digest`
+from a clean checkout of the ultimate pinned source, using that revision's own
+script. Note whether each route selects a version release, a legacy source
+release or an explicit source build; a SHA that happens to correspond to a
+version tag is not necessarily a version-release route.
+
+Include supported non-default refs, retained version pins and queued/in-flight
+runs. For a run, capture its ID, attempt, head SHA, workflow path and resolved
+`referenced_workflows` from the Actions API. Inspect referenced actions at their
+actual pins as well; do not use today's branch heads in place of run evidence.
+Record visibility, mutable or dynamic pin resolution, missing run data and all
+other inventory gaps in `unresolved`. Missing fields are an error, not an empty
+reference set. The report distinguishes `referenced` from
 `no-observed-pin-reference`, but **keeps every release**, even with an empty
 unresolved list. A snapshot is evidence supplied by its collector, not proof
 of org-wide completeness. No release is proven safe to delete by this tool.
-Actual cleanup requires separately authorized, freshly rechecked exhaustive
-inventory; do not delete Git tags as a side effect. No such cleanup is in this PR.
+Actual cleanup requires separate authorization and fresh positive per-release
+evidence: controller confirmation that every affected supported path and active
+run has migrated or is retired, no remaining unresolved coverage, and a
+verified replacement or rollback plan. A digest with no observed pin is not
+that evidence. Leave all historical releases and Git tags intact.
 
 ## Versions to pin
 
 A version is released by hand: raise the
 workspace's version in `Cargo.toml` and its packages in `Cargo.lock`,
-merge, and run the `release`
+and with it the member crate that keeps its own literal version
+rather than inheriting the workspace's — `secure-host`
+([crates/secure-host/Cargo.toml](../crates/secure-host/Cargo.toml)),
+whose manifest and `Cargo.lock` entries must reach the same version;
+the release workflow's read-only parity check refuses a tag it misses.
+The standalone-exported `safe-outputs`
+([crates/safe-outputs/Cargo.toml](../crates/safe-outputs/Cargo.toml))
+is independently versioned instead: the release train does not bump
+it, so the check job only requires the standalone binary to run and
+print a version, and a manual bump of its manifest is needed when its
+content changes.
+Merge, and run the `release`
 workflow on main with that version (`0.1.0`, no `v`). It refuses a run
 off main, a version that is not `MAJOR.MINOR.PATCH`, not the workspace's
 or not newer than every `v` tag (`just release-check`), and a run whose
 `v` tags changed while it built. It then tags main's commit `vVERSION`
 and publishes the binaries with notes listing the pull requests merged
 since the previous version, using `gh release create --generate-notes`
-and an explicit `--notes-start-tag` for that version. GitHub groups the
-notes by the labels in [.github/release.yml](../.github/release.yml), with
-an Other changes category for tests and unlabelled PRs. PRs labelled
-`dependencies` are excluded; no authors are excluded. Release notes need no changelog
+and an explicit `--notes-start-tag` for that version. GitHub lists changes
+without custom categories. [.github/release.yml](../.github/release.yml)
+excludes PRs labelled `dependencies`, not authors. Release notes need no changelog
 entries or fragments. [CHANGELOG.md](../CHANGELOG.md) is only a pointer to
 releases and the history through v0.6.14; nothing updates it on a bump.
 The agent-board release train likewise bumps only the Cargo files and
 dispatches this workflow; it does not compose a separate release body.
+It must bump `secure-host`'s literal manifest with the workspace's, or
+the release's parity check fails on the crate left behind. It does not
+bump `safe-outputs`'s, which is why that export's version is only
+smoke-checked, never compared with the tag.
 
 The concrete skew failure is an older image's `agentic-job` on the agent's
 PATH refusing configuration written by the newer policy. The optional
@@ -2712,6 +2831,9 @@ the default branch forwarder against the newest numeric `vMAJOR.MINOR.PATCH`
 tag, not the unreleased workspace version, and fails naming both tags.
 Locally, with all tags fetched, run
 `git tag --list 'v*' | cargo run --quiet --locked -p agentic-job --bin release-check -- --forwarder-image`.
+The upstream repository is the one the forwarder's `OWNER/REPO/secure-host`
+pin names, and the image defaults to `ghcr.io/OWNER/secure-host` with that
+OWNER; append the image name the `image` job pushed when it differs.
 The check has read-only permissions, fetches only the pinned upstream
 `Containerfile.pin` (30 seconds, at most 1 MiB, no redirects), and runs no
 image or upstream code. It does not change publication order or repair
@@ -2726,11 +2848,12 @@ path; older tags use the bootstrap code at their own commit.
 
 A caller can pin a version's tag in place of a commit, for the reusable
 workflows and the actions alike. This historical syntax example is not a
-recommendation to deploy v0.6.4 with main's runner-only instructions; compare
-the [version walkthrough](#first-run-walkthrough-8-november-2026):
+recommendation to deploy v0.6.4 with current runner-only instructions. Older
+releases also predate the [prepare/image split](secure-host.md#the-agent-job);
+do not pass `--prepared` to an older image without that split.
 
 ```yaml
-    uses: cgwalters-forge/agentic-job/.github/workflows/agentic-job.yml@v0.6.4
+    uses: ckyrouac/agentic-job/.github/workflows/agentic-job.yml@v0.6.4
 ```
 
 and has Dependabot propose newer versions, daily:
@@ -2776,7 +2899,7 @@ and the request, and write the rest in the caller's file.
 
 **Issues a run opens.** Issue-label bounds tighten the existing
 `create_issue` output; they do not add new output types or complete
-[#113](https://github.com/cgwalters-forge/agentic-job/issues/113).
+[#113](https://github.com/ckyrouac/agentic-job/issues/113).
 Additional output types, target-specific bounds, computed apply
 permissions and fake-agent CI coverage remain separate work for that
 issue. Where the bounds list `create_issue`, the issue's
@@ -2794,9 +2917,14 @@ or appears in `blocked`; blocked wins if a label appears in both lists.
 Label matching ignores ASCII case. An empty `allowed` permits no labels;
 omitting it preserves the existing unrestricted behavior except for
 `blocked`. `add_labels` also uses these limits, but requires `allowed` explicitly.
+`create_pull_request` takes an `allowed` list alone, so that an agent
+cannot name a label that starts other automation (a merge or CI label):
+`check` refuses a pull request naming another, and agentic-job's own
+publisher adds a pull request's labels only from that list, refusing the
+run before any write without it.
 Assignees remain the agent's, sanitized by gh-aw's collector, as gh-aw
 allows by default; a bounds rule for them is not written yet
-([#113](https://github.com/cgwalters-forge/agentic-job/issues/113)). A
+([#113](https://github.com/ckyrouac/agentic-job/issues/113)). A
 request that names other issues (`parent`, `blocked_by`) is refused by
 `check`, since nothing bounds which; gh-aw's handler still makes the new
 issue a sub-issue of the issue an event-triggered run was started from,

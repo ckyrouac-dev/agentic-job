@@ -133,6 +133,7 @@ jobs:
       ITEM_REPO: ${{ fromJSON(inputs.policy).item-repo || fromJSON(inputs.policy).output-repo || github.repository }}
       REPO: ${{ fromJSON(inputs.policy).repo }}
       BASE: ${{ fromJSON(inputs.policy).base }}
+      STACK_REPO: ${{ fromJSON(inputs.policy).stack-base-repo }}
       REPORT: /tmp/gh-aw/report.json
       # What gh-aw's handlers list the things they made in.
       MADE: /tmp/gh-aw/safe-output-items.jsonl
@@ -218,7 +219,7 @@ jobs:
         if: ${{ fromJSON(inputs.check).outputs.has-patch == 'true' && fromJSON(inputs.policy).apply-staged != 'true' }}
         with:
           repository: ${{ env.OUTPUT_REPO }}
-          ref: ${{ fromJSON(inputs.policy).push-item == '' && fromJSON(inputs.policy).base || '' }}
+          ref: ${{ fromJSON(inputs.policy).push-item == '' && env.STACK_REPO == '' && fromJSON(inputs.policy).base || '' }}
           fetch-depth: 0
           # Same selection as the handlers; only apply gets this PAT.
           token: ${{ inputs.role-bindings == '' && (secrets.SAFE_OUTPUTS_PAT || github.token) || secrets.PUSH_TOKEN }}
@@ -291,8 +292,8 @@ jobs:
           "$RUNNER_TEMP/apply-binary/agentic-job" check-apply-token --output-repo "$OUTPUT_REPO" \
             --role-policy "$GH_AW_TMP/policy.json" --outputs "$GH_AW_TMP/agent_output.json"
       # A pull request is opened from a fork of the output repository owned
-      # by whoever the token names, never from a branch of the output
-      # repository: its CI then runs the agent's commit as a fork's, with a
+      # by whoever the token names, not from a branch of the output
+      # repository (but for the two cases below): its CI then runs the agent's commit as a fork's, with a
       # read-only token, no secrets and no OIDC token. The forge makes the
       # fork if there is none and answers with the existing one otherwise;
       # it is not synced, as the handler pushes the commit together with the
@@ -318,6 +319,12 @@ jobs:
       # a setting any admin token flips unseen and custom properties are an
       # organization's only.
       #
+      # Another account's new pull request goes to the repository itself
+      # too where the caller's bounds set `in-repo-pull-requests` and their
+      # `own-branch-repos` accept it, from the run's own `dispatch/` branch
+      # (the branch prefix is passed for that) and never the default or a
+      # protected branch, so that later runs can stack on it.
+      #
       # A push goes to the same fork, and only to the branch of a pull
       # request apply opened from it, where the pull request is from that
       # fork. One from anywhere else goes to its head repository, whose CI
@@ -336,11 +343,13 @@ jobs:
         env:
           GH_TOKEN: ${{ inputs.role-bindings == '' && (secrets.SAFE_OUTPUTS_PAT || github.token) || secrets.PUSH_TOKEN }}
           REPLACEMENT: ${{ steps.replacement.outputs.enabled }}
+          BRANCH_PREFIX: ${{ fromJSON(inputs.policy).branch-prefix }}
         run: |
           chmod +x "$RUNNER_TEMP/apply-binary/agentic-job"
           "$RUNNER_TEMP/apply-binary/agentic-job" push target --config "$GH_AW_TMP/config.json" --outputs "$GH_AW_TMP/agent_output.json" \
+            --policy "$GH_AW_TMP/policy.json" \
             --output-repo "$OUTPUT_REPO" --repo "$REPO" --calling-repo "$GITHUB_REPOSITORY" --base "$BASE" \
-            --server "$GITHUB_SERVER_URL" --replacement "$REPLACEMENT" >> "$GITHUB_OUTPUT"
+            --server "$GITHUB_SERVER_URL" --replacement "$REPLACEMENT" --branch-prefix "$BRANCH_PREFIX" >> "$GITHUB_OUTPUT"
       # The target's base branch as this job fetched it, not as anything
       # that was handed back says. Never push the target's commits to an
       # output repository: its push workflows could run with privileges.
@@ -359,7 +368,7 @@ jobs:
             git fetch --no-tags "https://github.com/$FORK" "+refs/heads/$BASE:refs/agentic-job/target-base"
             exit 0
           fi
-          git fetch --no-tags "https://github.com/$REPO" "+refs/heads/$BASE:refs/agentic-job/target-base"
+          git fetch --no-tags "https://github.com/${STACK_REPO:-$REPO}" "+refs/heads/$BASE:refs/agentic-job/target-base"
           [ "${OUTPUT_REPO,,}" = "${REPO,,}" ] || git merge-base --is-ancestor "$(jq -er '.patch.base_commit' "$REPORT")" HEAD ||
             { echo "::error::sync $OUTPUT_REPO's $BASE to contain the patch's base commit before applying"; exit 1; }
       # The branch a pull request is pushed as is named in the hand-back,
@@ -466,7 +475,9 @@ jobs:
           PULL_REQUEST: '{"signed_commits": false, "fallback_as_issue": false, "preserve_branch_name": true, "auto_close_issue": false}'
           # A push that fails is not to become a pull request, and an
           # empty one fails. Workflow edits require the exact-repository
-          # exemption and the owned fork checked above, with Actions off.
+          # exemption and a head repository the target step admitted:
+          # the owned fork, with Actions off, or one accepting workflow
+          # pushes that is not the calling repository.
           # Unsigned, as above. No title prefix: the push handler would
           # take it for one the pull request's title must have.
           PUSH: '{"signed_commits": false, "fallback_as_pull_request": false, "if_no_changes": "error"}'
@@ -475,6 +486,10 @@ jobs:
         # only one policy admits; `protect_top_level_dot_folders` stays
         # true, so every other dot-folder stays protected there too. Push
         # additionally needs allow_workflows for this same exemption.
+        # A patch limit the bounds leave out is no limit: the pinned handlers
+        # would take a missing one for their own default (100 files, 4096
+        # KiB, also for the push's resulting files), so it is set to the
+        # largest integer they read exactly.
         # `checkout_mapping` tells the push handler that the output
         # repository's checkout is the workspace. From a caller in another
         # repository it would otherwise look for that checkout itself, and
@@ -528,9 +543,10 @@ jobs:
             exit 1
           fi
           jq --arg ready "${READY:-}" --arg repo "$OUTPUT_REPO" --arg base "$BASE" --arg branch "$BRANCH_PREFIX" --arg title "$PARTIAL$TITLE_PREFIX" \
-            --arg target "$COMMENT_TARGET" --arg item_repo "$ITEM_REPO" --arg action_repo "$REPO" --argjson pr "$PULL_REQUEST" --argjson push "$PUSH" --arg fork "$FORK" '
+            --arg target "$COMMENT_TARGET" --arg item_repo "$ITEM_REPO" --arg action_repo "$REPO" --argjson pr "$PULL_REQUEST" --argjson push "$PUSH" --arg fork "$FORK" \
+            --argjson unbounded 9007199254740991 '
             (if $fork == "" then del(.create_pull_request, .push_to_pull_request_branch) else . end)
-            | del(.own_branch_repos, .stack_max_steps)
+            | del(.own_branch_repos, .in_repo_pull_requests, .stack_max_steps)
             | (select(has("create_pull_request")).create_pull_request) |= (.draft = ($ready != "true") | del(.ready_when_complete, .protected_paths))
             | (select(has("push_to_pull_request_branch")).push_to_pull_request_branch) |= del(.ready_when_complete, .protected_paths)
             | (select(has("create_pull_request")).create_pull_request) |=
@@ -539,6 +555,8 @@ jobs:
             | (select(has("push_to_pull_request_branch")).push_to_pull_request_branch) |=
                 ((.unprotected_dot_folders // [] | map(select(. == ".github"))) as $excludes | del(.unprotected_dot_folders, .protected_dot_folder_excludes, .allow_workflows)
                  | if $excludes != [] then .protected_dot_folder_excludes = $excludes | .allow_workflows = true else . end)
+            | reduce ("create_pull_request", "push_to_pull_request_branch") as $type (.;
+                if has($type) then .[$type] |= (.max_patch_size //= $unbounded | .max_patch_files //= $unbounded) else . end)
             | (select(has("create_pull_request")).create_pull_request) += $pr
               + {"target-repo": $repo, base_branch: $base, branch_prefix: $branch, title_prefix: $title,
                  "head-repo": $fork, allowed_repos: [$fork]}
@@ -625,7 +643,7 @@ jobs:
           fi
           chmod +x "$RUNNER_TEMP/apply-binary/agentic-job"
           "$RUNNER_TEMP/apply-binary/agentic-job" link-issue --file "$GH_AW_TMP/agent_output.json" \
-            --item-repo "$ITEM_REPO" --output-repo "$OUTPUT_REPO" --issue "$ISSUE"
+            --item-repo "$ITEM_REPO" --output-repo "${STACK_REPO:-$OUTPUT_REPO}" --issue "$ISSUE"
       # Test evidence check accepted describes tests of the tree it names:
       # the trial above made the checked patch's, and any other stops the
       # job before anything is published. The pull request then counts each
@@ -691,6 +709,7 @@ jobs:
           chmod +x "$RUNNER_TEMP/apply-binary/agentic-job"
           "$RUNNER_TEMP/apply-binary/agentic-job" applied --dir "$GH_AW_TMP" --report "$REPORT" --made "$MADE" \
             --output-repo "$OUTPUT_REPO" --repo "$REPO" --item-repo "$ITEM_REPO" --comment-target "$COMMENT_TARGET" \
+            --pull-repo "${STACK_REPO:-$OUTPUT_REPO}" \
             --branch-prefix "$BRANCH_PREFIX" --artifact-prefix "$ARTIFACT_PREFIX" --fork "$FORK" --base "$BASE" \
             --tree "$TREE" --replacement-head "$REPLACEMENT_HEAD" --token-is-pat "$TOKEN_IS_PAT"
       # Every project field is read from the live project before either
@@ -793,6 +812,8 @@ jobs:
         if: ${{ fromJSON(inputs.policy).apply-staged != 'true' && steps.route.outputs.native == 'true' && steps.project.outcome == 'success' }}
         continue-on-error: true
         env:
+          GUARDED_PUSH: ${{ steps.applied.outputs.guarded-push }}
+          GUARDED_PUSH_MADE: ${{ steps.applied.outputs.guarded-push-made }}
           GH_TOKEN: ${{ inputs.role-bindings == '' && (secrets.SAFE_OUTPUTS_PAT || github.token) || secrets.PUBLICATION_TOKEN }}
           GH_AW_WORKFLOW_ID: agentic-job
           GH_AW_JOB_CHECK_RUN_ID: ${{ job.check_run_id }}
@@ -1165,7 +1186,7 @@ jobs:
           PR: ${{ needs.apply.outputs.pull-request }}
           # The status comment is on the item: a pull request of another
           # repository is named with it, or `#N` would link the item's own N.
-          PR_REPO: ${{ fromJSON(inputs.policy).item-repo != '' && (fromJSON(inputs.policy).output-repo || github.repository) || '' }}
+          PR_REPO: ${{ fromJSON(inputs.policy).stack-base-repo || (fromJSON(inputs.policy).item-repo != '' && (fromJSON(inputs.policy).output-repo || github.repository)) || '' }}
           NO_RESULT: ${{ needs.apply.outputs.no-result }}
           NO_RESULT_REASON: ${{ needs.apply.outputs.no-result-reason }}
           MISSING_DATA: ${{ needs.apply.outputs.missing-data }}

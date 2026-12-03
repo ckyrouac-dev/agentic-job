@@ -9,16 +9,28 @@ use serde_json::{Value, json};
 
 const BIN: &str = env!("CARGO_BIN_EXE_agentic-job");
 
-fn command(dir: &Path, args: &[&str]) -> Output {
-    Command::new(BIN)
+fn caller_command(program: &str, dir: &Path) -> Command {
+    let mut command = Command::new(program);
+    command
         .current_dir(dir)
-        .args(args)
         .env("GITHUB_REPOSITORY", "owner/caller")
         .env("GITHUB_RUN_ID", "90")
         .env("GITHUB_RUN_ATTEMPT", "1")
-        .env_remove("GH_TOKEN")
-        .output()
-        .unwrap()
+        .env_remove("GH_TOKEN");
+    command
+}
+
+fn command(dir: &Path, args: &[&str]) -> Output {
+    caller_command(BIN, dir).args(args).output().unwrap()
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    let hex: String = ring::digest::digest(&ring::digest::SHA256, bytes)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("sha256:{hex}")
 }
 
 fn status(output: &Output, expected: i32) {
@@ -31,15 +43,56 @@ fn status(output: &Output, expected: i32) {
     );
 }
 
-#[test]
-fn receipt_is_caller_owned_and_does_not_bypass_policy_check_or_detection() {
-    let dir = tempfile::tempdir().unwrap();
-    let dir = dir.path();
-    std::fs::write(dir.join("bounds.toml"), "hosts = ['github.com']\nrepos = ['owner/target']\nbases = ['main']\nmax_outputs = 2\nmax_patch_bytes = 1048576\nmax_patch_files = 50\n[github.outputs]\ncreate_pull_request = { max = 1 }\nnoop = { max = 1 }\n").unwrap();
-    let receipt = json!({
+const BOUNDS: &str = "hosts = ['github.com']\nrepos = ['owner/target']\nbases = ['main']\nmax_outputs = 2\nmax_patch_bytes = 1048576\nmax_patch_files = 50\n[github.outputs]\ncreate_pull_request = { max = 1 }\nnoop = { max = 1 }\n";
+
+/// The base commit the receipt records.
+const BASE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+const POLICY_ARGS: [&str; 19] = [
+    "policy",
+    "--allow",
+    "bounds.toml",
+    "--repo",
+    "owner/target",
+    "--clone-url",
+    "https://github.com/owner/target",
+    "--base",
+    "main",
+    "--kind",
+    "branch",
+    "--outputs",
+    "create_pull_request,noop",
+    "--max-outputs",
+    "2",
+    "--external-receipt",
+    "receipt.json",
+    "--output-repo",
+    "owner/target",
+];
+
+fn check_args(report: &str) -> [&str; 11] {
+    [
+        "check",
+        "--policy",
+        "policy.json",
+        "--outputs",
+        "raw",
+        "--collected",
+        "collected.json",
+        "--report",
+        report,
+        "--run-id",
+        "90",
+    ]
+}
+
+/// A receipt of external run 7, dispatched from caller run 90, for the
+/// raw files named in `files` with their digests.
+fn receipt(files: Value) -> Value {
+    json!({
         "record": {
             "dispatch_id":"0123456789abcdef0123456789abcdef", "caller_repository":"owner/caller", "caller_run_id":90,"caller_attempt":1,
-            "profile_commit":"a".repeat(40), "target_repository":"owner/target", "target_branch":"main", "base_commit":"b".repeat(40),"item":42,"kind":"implement",
+            "profile_commit":"a".repeat(40), "target_repository":"owner/target", "target_branch":"main", "base_commit":BASE,"item":42,"kind":"implement",
             "repository":"owner/external","repository_id":123,"workflow":".github/workflows/agent.yml","reference":"main","commit":"c".repeat(40),"triggering_actor_id":456,
             "agentic_job":"d".repeat(40),"actions":"e".repeat(40),"artifact_prefix":"external-","check_job":"check","detect_job":"detect",
             "actions_workflow":"example-org/wrapper/.github/workflows/run.yml",
@@ -47,35 +100,25 @@ fn receipt_is_caller_owned_and_does_not_bypass_policy_check_or_detection() {
             "check_workflow":"example-org/tool/.github/workflows/check.yml",
             "dispatched_at":"2026-11-09T12:00:00Z","deadline":"2026-11-09T13:00:00Z","returned_run_id":null
         },
-        "run_id":7,"attempt":1,"checked":{"id":10,"digest":format!("sha256:{}","a".repeat(64))},"raw":{"id":11,"digest":format!("sha256:{}","b".repeat(64))}
-    });
+        "run_id":7,"attempt":1,"checked":{"id":10,"digest":format!("sha256:{}","a".repeat(64))},"raw":{"id":11,"digest":format!("sha256:{}","b".repeat(64))},
+        "files":files
+    })
+}
+
+#[test]
+fn receipt_is_caller_owned_and_does_not_bypass_policy_check_or_detection() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    std::fs::write(dir.join("bounds.toml"), BOUNDS).unwrap();
+    let outputs = "{\"type\":\"noop\",\"message\":\"No change\"}\n";
+    let receipt = receipt(json!({"outputs.jsonl":sha256(outputs.as_bytes())}));
     std::fs::write(dir.join("receipt.json"), receipt.to_string()).unwrap();
-    let policy_args = [
-        "policy",
-        "--allow",
-        "bounds.toml",
-        "--repo",
-        "owner/target",
-        "--clone-url",
-        "https://github.com/owner/target",
-        "--base",
-        "main",
-        "--kind",
-        "branch",
-        "--outputs",
-        "create_pull_request,noop",
-        "--max-outputs",
-        "2",
-        "--external-receipt",
-        "receipt.json",
-        "--output-repo",
-        "owner/target",
-    ];
+    let policy_args = POLICY_ARGS;
     let compiled = command(dir, &policy_args);
     status(&compiled, 0);
     std::fs::write(dir.join("policy.json"), &compiled.stdout).unwrap();
     let policy: Value = serde_json::from_slice(&compiled.stdout).unwrap();
-    assert_eq!(policy["external"]["base_commit"], "b".repeat(40));
+    assert_eq!(policy["external"]["base_commit"], BASE);
     assert_eq!(policy["external"]["run_id"], 7);
     assert_eq!(
         policy["safe_outputs"]["create_pull_request"]["ready_when_complete"],
@@ -99,11 +142,7 @@ fn receipt_is_caller_owned_and_does_not_bypass_policy_check_or_detection() {
     std::fs::write(dir.join("receipt.json"), replay.to_string()).unwrap();
     status(&command(dir, &policy_args), 2);
     std::fs::create_dir(dir.join("raw")).unwrap();
-    std::fs::write(
-        dir.join("raw/outputs.jsonl"),
-        "{\"type\":\"noop\",\"message\":\"No change\"}\n",
-    )
-    .unwrap();
+    std::fs::write(dir.join("raw/outputs.jsonl"), outputs).unwrap();
     status(
         &command(
             dir,
@@ -119,19 +158,7 @@ fn receipt_is_caller_owned_and_does_not_bypass_policy_check_or_detection() {
         ),
         0,
     );
-    let check = [
-        "check",
-        "--policy",
-        "policy.json",
-        "--outputs",
-        "raw",
-        "--collected",
-        "collected.json",
-        "--report",
-        "report.json",
-        "--run-id",
-        "90",
-    ];
+    let check = check_args("report.json");
     status(&command(dir, &check), 0);
     for (result, expected) in [
         ("success", 0),
@@ -156,12 +183,89 @@ fn receipt_is_caller_owned_and_does_not_bypass_policy_check_or_detection() {
             expected,
         );
     }
+    // The checked files are the receipted ones: a request substituted
+    // between fetch and check is refused, however well-formed.
+    std::fs::write(
+        dir.join("raw/outputs.jsonl"),
+        "{\"type\":\"noop\",\"message\":\"Nothing to do\"}\n",
+    )
+    .unwrap();
+    let refused = |reason: &str| {
+        status(&command(dir, &check), 1);
+        let report: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
+        assert!(
+            report["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|error| error.as_str().unwrap().contains(reason)),
+            "{reason}: {report}"
+        );
+    };
+    refused("differs from the external receipt");
+    // Nor does the receipted directory lend its provenance to the
+    // collector's result for other, valid outputs.
+    std::fs::create_dir(dir.join("other")).unwrap();
+    std::fs::rename(
+        dir.join("raw/outputs.jsonl"),
+        dir.join("other/outputs.jsonl"),
+    )
+    .unwrap();
+    std::fs::write(dir.join("raw/outputs.jsonl"), outputs).unwrap();
+    status(
+        &command(
+            dir,
+            &[
+                "collect",
+                "--policy",
+                "policy.json",
+                "--outputs",
+                "other",
+                "--collected",
+                "collected.json",
+            ],
+        ),
+        0,
+    );
+    refused("the collector's result is not of the receipted outputs.jsonl");
+    status(
+        &command(
+            dir,
+            &[
+                "collect",
+                "--policy",
+                "policy.json",
+                "--outputs",
+                "raw",
+                "--collected",
+                "collected.json",
+            ],
+        ),
+        0,
+    );
+    status(&command(dir, &check), 0);
+    // A file the receipt does not name is refused before its content counts.
     std::fs::write(
         dir.join("raw/base.json"),
         json!({"repo":"owner/target","ref":"main","commit":"f".repeat(40)}).to_string(),
     )
     .unwrap();
+    refused("not in the external receipt");
+    std::fs::remove_file(dir.join("raw/base.json")).unwrap();
+    // Nor is one read: a large file the receipt never named spends none of
+    // the read or scan budget, and is the one refusal, not a size refusal.
+    let large = std::fs::File::create(dir.join("raw/test-evidence-1.log")).unwrap();
+    large.set_len(1 << 33).unwrap();
     status(&command(dir, &check), 1);
+    let report: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
+    assert_eq!(
+        report["errors"],
+        json!(["files not in the external receipt: test-evidence-1.log"])
+    );
+    std::fs::remove_file(dir.join("raw/test-evidence-1.log")).unwrap();
+    status(&command(dir, &check), 0);
     // Apply-only retries keep the same run's idempotency keys; another run
     // cannot borrow the checked policy even with a successful detector flag.
     let mut retry = Command::new(BIN);
@@ -180,4 +284,539 @@ fn receipt_is_caller_owned_and_does_not_bypass_policy_check_or_detection() {
         .env("GITHUB_RUN_ID", "91")
         .env("GITHUB_RUN_ATTEMPT", "1");
     status(&retry.output().unwrap(), 2);
+}
+
+/// Run the workflow's check step with the real binary and a caller-owned
+/// receipt. Staging must not depend on the workflow's external run ID.
+/// At the CLI boundary, a staging error is distinct from a refusal.
+#[test]
+fn check_stages_a_receipted_patch_and_log_or_refuses() {
+    const PATCH: &str = "aw-agent-run-7.patch";
+    const LOG: &str = "test-evidence-1.log";
+    const MANIFEST: &str = "test-evidence.json";
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    std::fs::write(
+        dir.join("bounds.toml"),
+        format!("{BOUNDS}[github.test_evidence]\n"),
+    )
+    .unwrap();
+    let item = json!({"type": "create_pull_request", "title": "Change", "body": "Why.", "branch": "agent-run-7"});
+    let patch = format!(
+        "From 2222222222222222222222222222222222222222 Mon Sep 17 00:00:00 2001\n\
+         X-GH-AW-Base-Commit: {BASE}\n\
+         From: agent <agent@localhost>\n\
+         Date: Tue, 6 Oct 2026 21:02:35 -0400\n\
+         Subject: [PATCH] Change things\n\
+         \n\
+         ---\n \
+         src/a.rs | 1 +\n\
+         \n\
+         diff --git a/src/a.rs b/src/a.rs\nnew file mode 100644\nindex 0000000..c600332\n\
+         --- /dev/null\n+++ b/src/a.rs\n@@ -0,0 +1 @@\n+x\n"
+    );
+    let manifest = json!({
+        "schema": "agentic-job/test-evidence/v1", "base": BASE, "head": BASE, "tree": "2".repeat(40),
+        "image": "quay.io/example/image@sha256:abc", "test": "unit", "command": "cargo test",
+        "profile": "small", "resources": {"cpus": 2, "memory_mib": 4096, "disk_gib": 10},
+        "planned_attempts": 1,
+        "attempts": [{"attempt": 1, "outcome": "pass", "duration_s": 60, "log": LOG}]
+    })
+    .to_string();
+    let files = [
+        ("outputs.jsonl", format!("{item}\n")),
+        (PATCH, patch),
+        (MANIFEST, manifest),
+        (LOG, "ok\n".to_owned()),
+        (
+            "base.json",
+            json!({"repo": "owner/target", "ref": "main", "commit": BASE}).to_string(),
+        ),
+    ];
+    std::fs::create_dir(dir.join("raw")).unwrap();
+    for (name, content) in &files {
+        std::fs::write(dir.join("raw").join(name), content).unwrap();
+    }
+    let digests: serde_json::Map<_, _> = files
+        .iter()
+        .map(|(name, content)| (name.to_string(), json!(sha256(content.as_bytes()))))
+        .collect();
+    std::fs::write(
+        dir.join("receipt.json"),
+        receipt(digests.into()).to_string(),
+    )
+    .unwrap();
+    let compiled = command(dir, &POLICY_ARGS);
+    status(&compiled, 0);
+    std::fs::write(dir.join("policy.json"), &compiled.stdout).unwrap();
+    status(
+        &command(
+            dir,
+            &[
+                "collect",
+                "--policy",
+                "policy.json",
+                "--outputs",
+                "raw",
+                "--collected",
+                "collected.json",
+            ],
+        ),
+        0,
+    );
+    let cli_stage = |stage: &str, expected: i32| {
+        let args = [&check_args("report.json")[..], &["--stage", stage]].concat();
+        let output = command(dir, &args);
+        status(&output, expected);
+        let report: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
+        assert_eq!(report["ok"], true, "{stage}: {report}");
+        assert_eq!(report["errors"], json!([]), "{stage}: {report}");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    std::fs::create_dir(dir.join("staged")).unwrap();
+    cli_stage("staged", 0);
+    for stage in ["staged", "missing"] {
+        let stderr = cli_stage(stage, 2);
+        assert!(
+            stderr.contains(&format!("creating {stage}/secondary")),
+            "{stage}: {stderr}"
+        );
+    }
+    // In particular, a report written at a patch destination must not be
+    // accepted as a successfully staged patch.
+    std::fs::create_dir(dir.join("overlap")).unwrap();
+    let report = format!("overlap/{PATCH}");
+    let output = command(
+        dir,
+        &[&check_args(&report)[..], &["--stage", "overlap"]].concat(),
+    );
+    status(&output, 2);
+    assert!(String::from_utf8_lossy(&output.stderr).contains(&format!("staging {report}")));
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let workflow = std::fs::read_to_string(root.join(".github/workflows/check.yml")).unwrap();
+    let doc = &yaml_rust2::YamlLoader::load_from_str(&workflow).unwrap()[0];
+    let step = doc["jobs"]["check"]["steps"]
+        .as_vec()
+        .unwrap()
+        .iter()
+        .find(|step| step["id"].as_str() == Some("checked"))
+        .unwrap();
+    let script = step["run"].as_str().unwrap();
+    std::fs::copy(BIN, dir.join("agentic-job")).unwrap();
+    std::fs::write(dir.join("public-base.json"), r#"{"patches":{}}"#).unwrap();
+    let raw = dir.join("safe-outputs");
+    std::fs::rename(dir.join("raw"), &raw).unwrap();
+    for external_run in ["", "7"] {
+        for (case, error) in [
+            ("accepted", None),
+            ("changed-patch", Some("differs from the external receipt")),
+            (
+                "missing-log",
+                Some("missing from the outputs: test-evidence-1.log"),
+            ),
+        ] {
+            for (name, content) in &files[1..4] {
+                std::fs::write(raw.join(name), content).unwrap();
+            }
+            match case {
+                "changed-patch" => {
+                    let changed = files[1].1.replace("\n+x\n", "\n+y\n");
+                    assert_ne!(changed, files[1].1);
+                    std::fs::write(raw.join(PATCH), changed).unwrap();
+                }
+                "missing-log" => std::fs::remove_file(raw.join(LOG)).unwrap(),
+                _ => {}
+            }
+            let tmp = tempfile::tempdir_in(dir).unwrap();
+            let tmp = tmp.path();
+            let step_output = tmp.join("step-output");
+            std::fs::copy(dir.join("collected.json"), tmp.join("agent_output.json")).unwrap();
+            let output = caller_command("bash", dir)
+                .args(["-e", "-c", script])
+                .env("JOB_DIR", dir)
+                .env("GH_AW_TMP", tmp)
+                .env("GITHUB_OUTPUT", &step_output)
+                .env("GITHUB_STEP_SUMMARY", tmp.join("summary"))
+                .env("COMMENT_TARGET", "")
+                .env("CONTINUATION", "")
+                .env("EXTERNAL_RUN", external_run)
+                .env("EXPECT_REFUSAL", if error.is_some() { "true" } else { "" })
+                .output()
+                .unwrap();
+            status(&output, 0);
+            let report: Value =
+                serde_json::from_slice(&std::fs::read(tmp.join("report.json")).unwrap()).unwrap();
+            let label = format!("{case}, external run {external_run:?}");
+            assert_eq!(report["ok"], error.is_none(), "{label}: {report}");
+            let step_output = std::fs::read_to_string(step_output).unwrap();
+            if let Some(error) = error {
+                assert!(
+                    step_output.lines().any(|line| line == "refused=true"),
+                    "{label}"
+                );
+                assert!(
+                    report["errors"][0].as_str().unwrap().contains(error),
+                    "{label}: {report}"
+                );
+                assert!(!tmp.join("secondary").exists(), "{label}");
+            } else {
+                assert_eq!(step_output, "has-patch=true\n", "{label}");
+                assert!(tmp.join("secondary").is_dir(), "{label}");
+            }
+            for (name, content) in &files[1..4] {
+                let file = tmp.join(name);
+                if error.is_some() {
+                    assert!(!file.exists(), "{label}: {name}");
+                } else {
+                    assert_eq!(
+                        std::fs::read(file).unwrap(),
+                        content.as_bytes(),
+                        "{label}: {name}"
+                    );
+                }
+            }
+            for name in ["outputs.jsonl", "base.json"] {
+                assert!(!tmp.join(name).exists(), "{label}: {name}");
+            }
+        }
+    }
+}
+
+/// Run in GitLab caller pipeline PIPELINE, with no GitHub context.
+fn gitlab_command(dir: &Path, pipeline: &str, args: &[&str]) -> Output {
+    Command::new(BIN)
+        .current_dir(dir)
+        .args(args)
+        .env_remove("GITHUB_REPOSITORY")
+        .env_remove("GITHUB_RUN_ID")
+        .env_remove("GITHUB_RUN_ATTEMPT")
+        .env("CI_SERVER_URL", "https://gitlab.example.com")
+        .env("CI_PROJECT_ID", "11")
+        .env("CI_PIPELINE_ID", pipeline)
+        .env_remove("GITLAB_READ_TOKEN")
+        .env_remove("GITLAB_TOKEN")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn gitlab_fetch_refuses_another_caller_pipeline_and_a_missing_token_before_any_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let now = chrono::Utc::now();
+    let record = json!({
+        "forge": "gitlab", "server": "https://gitlab.example.com",
+        "caller_project": "group/caller", "caller_project_id": 11, "caller_pipeline_id": 5001, "caller_job_id": 90001,
+        "profile_commit": "1".repeat(40), "kind": "implement", "target_repository": "group/sub/project",
+        "target_branch": "main", "base_commit": "2".repeat(40), "item": 7,
+        "project": "group/producer", "project_id": 12, "reference": "main", "commit": "3".repeat(40),
+        "ci_config_path": "", "pipeline_id": 5002, "user_id": 42,
+        "variables": {"AGENTIC_JOB_RELEASE": "v0.6.13", "AGENTIC_JOB_SHA256": "4".repeat(64)},
+        "agentic_job": "5".repeat(40), "agent_job": "agent", "check_job": "check", "detect_job": "detect",
+        "dispatched_at": now, "deadline": now + chrono::Duration::minutes(30)
+    });
+    std::fs::write(dir.join("record.json"), record.to_string()).unwrap();
+    let fetch = [
+        "external-fetch",
+        "--forge",
+        "gitlab",
+        "--record",
+        "record.json",
+        "--archive",
+        "raw.zip",
+        "--outputs",
+        "raw",
+        "--receipt",
+        "receipt.json",
+    ];
+    for (pipeline, reason) in [
+        ("5002", "another caller pipeline"),
+        ("5001", "GITLAB_READ_TOKEN is required"),
+    ] {
+        let output = gitlab_command(dir, pipeline, &fetch);
+        status(&output, 2);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(reason), "{stderr}");
+        assert!(!dir.join("receipt.json").exists());
+    }
+    // The GitHub default refuses a GitLab record.
+    let github = [&fetch[..1], &fetch[3..]].concat();
+    let output = command(dir, &github);
+    status(&output, 2);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("unknown field `forge`"), "{stderr}");
+}
+
+#[test]
+fn gitlab_receipt_binds_the_caller_pipeline_and_producer_branch_and_releases_on_detection() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    std::fs::write(dir.join("bounds.toml"), "hosts = ['gitlab.example.com']\nrepos = ['group/sub/project']\nbases = ['main', 'other']\nmax_outputs = 2\nmax_patch_bytes = 1048576\nmax_patch_files = 50\n[gitlab]\npush_repo = 'bot/project'\n[gitlab.outputs]\ncreate_pull_request = { max = 1 }\nnoop = { max = 1 }\n").unwrap();
+    let receipt = json!({
+        "record": {
+            "forge": "gitlab", "server": "https://gitlab.example.com",
+            "caller_project": "group/caller", "caller_project_id": 11, "caller_pipeline_id": 5001, "caller_job_id": 90001,
+            "profile_commit": "1".repeat(40), "kind": "implement", "target_repository": "group/sub/project",
+            "target_branch": "main", "base_commit": "2".repeat(40), "item": 7,
+            "project": "group/producer", "project_id": 12, "reference": "main", "commit": "3".repeat(40),
+            "ci_config_path": "", "pipeline_id": 5002, "user_id": 42,
+            "variables": {"AGENTIC_JOB_RELEASE": "v0.6.13", "AGENTIC_JOB_SHA256": "4".repeat(64)},
+            "agentic_job": "5".repeat(40), "agent_job": "agent", "check_job": "check", "detect_job": "detect",
+            "dispatched_at": "2026-11-13T10:00:00Z", "deadline": "2026-11-13T15:30:00Z"
+        },
+        "agent_job_id": 201, "check_job_id": 202, "detect_job_id": 203,
+        "raw": {"size": 100, "digest": format!("sha256:{}", "6".repeat(64))}
+    });
+    const NOOP: &str = "{\"type\":\"noop\",\"message\":\"No change\"}\n";
+    // The receipt fetch would write for raw FILES.
+    let receipted = |files: &[(&str, &str)]| {
+        let mut receipt = receipt.clone();
+        receipt["files"] = files
+            .iter()
+            .map(|(name, content)| (name.to_string(), json!(sha256(content.as_bytes()))))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+        std::fs::write(dir.join("receipt.json"), receipt.to_string()).unwrap();
+    };
+    receipted(&[("outputs.jsonl", NOOP)]);
+    let policy_args = [
+        "policy",
+        "--allow",
+        "bounds.toml",
+        "--repo",
+        "group/sub/project",
+        "--clone-url",
+        "https://gitlab.example.com/group/sub/project",
+        "--base",
+        "main",
+        "--kind",
+        "branch",
+        "--outputs",
+        "create_pull_request,noop",
+        "--max-outputs",
+        "2",
+        "--external-receipt",
+        "receipt.json",
+        "--output-repo",
+        "group/sub/project",
+    ];
+    // Another caller pipeline, or a GitHub-only environment, cannot use it.
+    for (output, reason) in [
+        (
+            gitlab_command(dir, "5002", &policy_args),
+            "another caller pipeline",
+        ),
+        (command(dir, &policy_args), "missing CI_SERVER_URL"),
+    ] {
+        status(&output, 2);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(reason), "{stderr}");
+    }
+    let compiled = gitlab_command(dir, "5001", &policy_args);
+    status(&compiled, 0);
+    std::fs::write(dir.join("policy.json"), &compiled.stdout).unwrap();
+    let policy: Value = serde_json::from_slice(&compiled.stdout).unwrap();
+    assert_eq!(
+        policy["external"],
+        json!({
+            "caller_repository": "group/caller", "caller_run_id": 5001, "caller_attempt": 1,
+            "repository": "group/producer", "run_id": 5002, "base_commit": "2".repeat(40),
+            "raw_digest": format!("sha256:{}", "6".repeat(64)),
+            "files": {"outputs.jsonl": sha256(NOOP.as_bytes())},
+            "gitlab": {"server": "https://gitlab.example.com", "caller_project_id": 11}
+        })
+    );
+    assert_eq!(policy["safe_outputs"]["create_pull_request"]["draft"], true);
+    // The receipt's target is the only one it admits, of those the bounds do.
+    let mut changed = policy_args.to_vec();
+    changed[8] = "other";
+    let other = gitlab_command(dir, "5001", &changed);
+    status(&other, 2);
+    let stderr = String::from_utf8_lossy(&other.stderr);
+    assert!(stderr.contains("exact implement target/base"), "{stderr}");
+    // Apply in caller PIPELINE, with the detection result FILE if any, in
+    // the directory holding the checked report.
+    let apply_in = |pipeline: &str, file: Option<&str>| {
+        let mut args = vec![
+            "apply",
+            "--forge",
+            "gitlab",
+            "--server",
+            "https://gitlab.example.com",
+            "--repo",
+            "group/sub/project",
+            "--policy",
+            "policy.json",
+            "--checked",
+            ".",
+            "--run-url",
+            "https://gitlab.example.com/group/caller/-/pipelines/5001",
+        ];
+        args.extend(file.iter().flat_map(|file| ["--detection-file", file]));
+        gitlab_command(dir, pipeline, &args)
+    };
+    let apply = |file| apply_in("5001", file);
+    // No publisher takes it without one, even if the caller leaves out
+    // external-release.
+    const NO_DETECTION: &str = "requires the GitLab caller's detection result";
+    let output = apply(None);
+    status(&output, 2);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(NO_DETECTION), "{stderr}");
+    // Check raw FILES, fetched and receipted as they are.
+    let check = |files: &[(&str, &str)]| {
+        let _ = std::fs::remove_dir_all(dir.join("raw"));
+        std::fs::create_dir(dir.join("raw")).unwrap();
+        for (name, content) in files {
+            std::fs::write(dir.join("raw").join(name), content).unwrap();
+        }
+        receipted(files);
+        let compiled = gitlab_command(dir, "5001", &policy_args);
+        status(&compiled, 0);
+        std::fs::write(dir.join("policy.json"), &compiled.stdout).unwrap();
+        for file in ["collected.json", "report.json"] {
+            let _ = std::fs::remove_file(dir.join(file));
+        }
+        status(
+            &gitlab_command(
+                dir,
+                "5001",
+                &[
+                    "collect",
+                    "--policy",
+                    "policy.json",
+                    "--outputs",
+                    "raw",
+                    "--collected",
+                    "collected.json",
+                ],
+            ),
+            0,
+        );
+        let output = gitlab_command(
+            dir,
+            "5001",
+            &[
+                "check",
+                "--policy",
+                "policy.json",
+                "--outputs",
+                "raw",
+                "--collected",
+                "collected.json",
+                "--report",
+                "report.json",
+                "--run-id",
+                "5001",
+            ],
+        );
+        let report: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
+        (output, report)
+    };
+    let (output, _) = check(&[("outputs.jsonl", NOOP)]);
+    status(&output, 0);
+    // The producer pipeline names the branch, not the caller's.
+    const BRANCH_ERROR: &str = "external request branch is not the trusted external run's";
+    for (branch, refused) in [("agent-run-5001", true), ("agent-run-5002", false)] {
+        let item = json!({"type": "create_pull_request", "title": "Change", "body": "Why.", "branch": branch});
+        let (_, report) = check(&[("outputs.jsonl", &format!("{item}\n"))]);
+        assert_eq!(
+            report["errors"].to_string().contains(BRANCH_ERROR),
+            refused,
+            "{branch}: {report}"
+        );
+    }
+    let (output, _) = check(&[("outputs.jsonl", NOOP)]);
+    status(&output, 0);
+    // The caller's detect job's result releases exactly this report in
+    // this pipeline. GitHub's --detection-result string does not.
+    let report = std::fs::read(dir.join("report.json")).unwrap();
+    let result = |outcome: &str, pipeline: u64, report: &[u8]| json!({"outcome": outcome, "caller_pipeline_id": pipeline, "report": sha256(report)});
+    for (detection, refusal) in [
+        (None, NO_DETECTION),
+        (Some(result("failure", 5001, &report)), "did not succeed"),
+        (Some(result("skipped", 5001, &report)), "did not succeed"),
+        (
+            Some(result("success", 5002, &report)),
+            "another caller pipeline",
+        ),
+        (
+            Some(result("success", 5001, b"{}")),
+            "another checked report",
+        ),
+        (Some(result("success", 5001, &report)), ""),
+    ] {
+        let _ = std::fs::remove_file(dir.join("detection.json"));
+        let mut args = vec![
+            "external-release",
+            "--policy",
+            "policy.json",
+            "--report",
+            "report.json",
+            "--detection-result",
+            "success",
+        ];
+        if let Some(detection) = &detection {
+            std::fs::write(dir.join("detection.json"), detection.to_string()).unwrap();
+            args.splice(5.., ["--detection-file", "detection.json"]);
+        }
+        let release = gitlab_command(dir, "5001", &args);
+        let stderr = String::from_utf8_lossy(&release.stderr);
+        status(&release, if refusal.is_empty() { 0 } else { 2 });
+        assert!(stderr.contains(refusal), "{stderr}");
+        // Apply holds itself to the same result, before reading a token.
+        let output = apply(detection.is_some().then_some("detection.json"));
+        status(&output, 2);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let refusal = if refusal.is_empty() {
+            "GITLAB_TOKEN is not set"
+        } else {
+            refusal
+        };
+        assert!(stderr.contains(refusal), "{stderr}");
+    }
+    // That complete bundle (policy, report and successful result), which
+    // this pipeline's apply takes up to the token, is refused in another
+    // pipeline, as external-release refuses it, before reading a token.
+    let output = apply_in("5009", Some("detection.json"));
+    status(&output, 2);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("external policy belongs to another caller pipeline")
+            && !stderr.contains("GITLAB_TOKEN"),
+        "{stderr}"
+    );
+    let base =
+        json!({"repo": "group/sub/project", "ref": "main", "commit": "f".repeat(40)}).to_string();
+    let (output, report) = check(&[("outputs.jsonl", NOOP), ("base.json", &base)]);
+    status(&output, 1);
+    assert!(
+        report["errors"]
+            .to_string()
+            .contains("differs from the trusted dispatch base"),
+        "{report}"
+    );
+    status(
+        &gitlab_command(
+            dir,
+            "5009",
+            &[
+                "check",
+                "--policy",
+                "policy.json",
+                "--outputs",
+                "raw",
+                "--collected",
+                "collected.json",
+                "--report",
+                "other.json",
+                "--run-id",
+                "5009",
+            ],
+        ),
+        2,
+    );
 }

@@ -106,6 +106,32 @@ pub struct Args {
     /// `run`'s summary.md, checked into the report for apply to post
     #[arg(long, value_name = "FILE")]
     pub run_summary: Option<PathBuf>,
+    /// Write an accepted hand-back's patch, its secondary patch (in
+    /// `secondary/`) and its test evidence into DIR, for upload: the bytes
+    /// check verified, each a new file. Use a fresh, existing private
+    /// directory with no `secondary/`. Require exit 0 as well as `ok: true`
+    /// in the report. A staging error exits 2 even if the report says
+    /// `ok: true`, and may leave partial staging; discard it
+    #[arg(long, value_name = "DIR")]
+    pub stage: Option<PathBuf>,
+    /// The trusted caller's word that the agent was stopped at a limit,
+    /// from its exit state: apply publishes no push of such a run, so its
+    /// replacement series is checked for recovery without requiring the
+    /// last commit's checkpoint
+    #[arg(long)]
+    pub stopped: bool,
+}
+
+/// Where [`stage`] puts the secondary pull request's patch, apart from
+/// the run's own: apply's trial of that one never takes it.
+const SECONDARY_DIR: &str = "secondary";
+
+#[cfg(test)]
+thread_local! {
+    /// Run once after check has read the hand-back: a test's change to the
+    /// outputs directory between check's read and its use of the bytes.
+    pub(crate) static AFTER_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The most of a run summary [`checked_run_summary`] keeps, in UTF-16
@@ -115,7 +141,6 @@ const MAX_RUN_SUMMARY_UNITS: usize = 900_000;
 
 /// Producer-reported provenance only: never an attestation or authorization.
 pub(crate) const HOST_ISOLATION_FILE: &str = "host-isolation.json";
-pub(crate) const EXTERNAL_ISOLATION_RECORD: &str = "{\"host_isolation\":\"external\"}\n";
 const MAX_HOST_ISOLATION_BYTES: u64 = 128;
 
 /// `run`'s summary.md at PATH as apply may post it: read without
@@ -147,9 +172,11 @@ pub struct Verdict {
     /// Independent required-job results, not semantic task completion or readiness.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unchanged_completion: Option<unchanged::Checked>,
-    /// A bounded producer declaration, not evidence of passed host controls.
+    /// Bounded producer provenance, not evidence of passed host controls.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_isolation: Option<crate::config::Isolation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) host_isolation_source: Option<crate::run::isolation::Source>,
 
     /// Identity checked against independent caller context; not completion evidence.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -209,6 +236,7 @@ impl Verdict {
         Self {
             unchanged_completion: None,
             host_isolation: None,
+            host_isolation_source: None,
             continuation: None,
             inline_target: None,
             ok: errors.is_empty(),
@@ -400,12 +428,12 @@ fn max_bytes_of(name: &str, policy: &Policy) -> u64 {
             .map_or(test_evidence::MAX_UNEXPECTED_LOG_BYTES, |rules| {
                 rules.max_log_bytes
             }),
-        replacement::REPLACEMENT_FILE => policy.max_patch_bytes,
+        replacement::REPLACEMENT_FILE => policy.replacement_read_limit(),
         _ => policy
             .secondary_pull_request
             .as_ref()
-            .map_or(policy.max_patch_bytes, |target| {
-                target.max_patch_bytes.max(policy.max_patch_bytes)
+            .map_or(policy.patch_read_limit(), |target| {
+                target.max_patch_bytes.max(policy.patch_read_limit())
             }),
     }
 }
@@ -456,12 +484,19 @@ pub(crate) fn check_run_outputs_with_public(
     run_id: &str,
     public: &PublicAddresses,
 ) -> Result<Verdict> {
-    // Producer-side feedback uses the policy's destination. The trusted check
-    // still supplies its independently admitted event destination.
+    // Producer-side feedback uses the policy's destination: an advisory
+    // run's, or the pull request an own_author run pushes to, the only one
+    // its comment may go to. The trusted check still supplies its
+    // independently admitted event destination.
     let comment = policy
         .advisory
         .as_ref()
-        .map(|advisory| (advisory.repo.as_str(), advisory.pull));
+        .map(|advisory| (advisory.repo.as_str(), advisory.pull))
+        .or_else(|| {
+            let push = policy.safe_outputs.push_to_pull_request_branch.as_ref()?;
+            push.author.as_ref()?;
+            Some((policy.repo.as_str(), push.target.parse().ok()?))
+        });
     check_outputs_with_public(
         dir,
         collected,
@@ -482,28 +517,30 @@ fn check_outputs_with_public(
     continuation: Option<&crate::policy::Continuation>,
     public: &PublicAddresses,
 ) -> Result<Verdict> {
-    let mut verdict = verdict_of(
-        dir,
-        collected,
-        policy,
+    let trusted = Trusted {
         comment,
         run_id,
         continuation,
-        public,
-    )?;
-    verdict.blocked = verdict.is_blocked();
+    };
+    let (mut verdict, _) = verdict_of(dir, collected, policy, trusted, false, public)?;
+    report_json(&mut verdict)?;
     Ok(verdict)
 }
 
+/// The verdict, and the hand-back's files as check read them, by name:
+/// what endpoint replay uses rather than reading the directory again.
+/// STOPPED is the trusted caller's [`Args::stopped`].
 fn verdict_of(
     dir: &Path,
     collected: &Path,
     policy: &Policy,
-    comment: Option<(&str, u64)>,
-    run_id: Option<&str>,
-    continuation: Option<&crate::policy::Continuation>,
+    trusted: Trusted<'_>,
+    stopped: bool,
     public: &PublicAddresses,
-) -> Result<Verdict> {
+) -> Result<(Verdict, BTreeMap<String, Vec<u8>>)> {
+    // Taken now, so that a check that stops early leaves none for the next.
+    #[cfg(test)]
+    let after_read = AFTER_READ.with_borrow_mut(Option::take);
     let mut errors = Vec::new();
     let mut names = std::fs::read_dir(dir)
         .and_then(|entries| {
@@ -514,6 +551,34 @@ fn verdict_of(
         .with_context(|| format!("reading the outputs directory {}", dir.display()))?;
     names.sort();
 
+    // An external hand-back is what the trusted fetch extracted and
+    // receipted, file for file, not whatever reached this directory since.
+    // Its names are held to the receipt before any file is opened, so a
+    // file the receipt never named spends none of the read or scan budget.
+    if let Some(external) = &policy.external {
+        let present: Vec<_> = names.iter().map(|name| name.to_string_lossy()).collect();
+        let present = present.iter().map(AsRef::as_ref).collect();
+        if let Err(error) = crate::external::names(&present, &external.files) {
+            return Ok((
+                Verdict::new(vec![format!("{error:#}")], Vec::new(), None),
+                BTreeMap::new(),
+            ));
+        }
+    }
+
+    // Refuse excess patch artifacts before reading any of them: per-file
+    // read bounds alone would allow unbounded aggregate memory use.
+    // The role of each patch is established later, from the requests.
+    const MAX_PATCH_ARTIFACTS: usize = 2;
+    let excess_patches = names
+        .iter()
+        .filter(|name| name.to_str().is_some_and(is_patch_file_name))
+        .count()
+        > MAX_PATCH_ARTIFACTS;
+    if excess_patches {
+        errors.push("the hand-back allows at most one primary and one secondary patch".into());
+    }
+
     let mut contents: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut warnings = Vec::new();
     for name in &names {
@@ -521,6 +586,9 @@ fn verdict_of(
             errors.push(format!("unexpected file {name:?}"));
             continue;
         };
+        if excess_patches && is_patch_file_name(name) {
+            continue;
+        }
         match files::read_regular(&dir.join(name), max_bytes_of(name, policy)) {
             Ok(content) => {
                 let allowed = if !policy.private && is_patch_file_name(name) {
@@ -564,19 +632,31 @@ fn verdict_of(
         }
     }
     warnings.truncate(redact::MAX_SHAPE_WARNINGS);
-    let host_isolation = contents.get(HOST_ISOLATION_FILE).and_then(|bytes| {
-        // Only this fixed declaration is supported. In particular a producer
+    #[cfg(test)]
+    if let Some(hook) = after_read {
+        hook();
+    }
+    // And each is the bytes it receipted: these, which check goes on to use.
+    if let Some(external) = &policy.external
+        && let Err(error) = crate::external::bound(&contents, &external.files)
+    {
+        errors.push(format!("{error:#}"));
+    }
+    let isolation = contents.get(HOST_ISOLATION_FILE).and_then(|bytes| {
+        // Only external provenance is supported. In particular a producer
         // cannot assert that managed isolation was proved. Missing provenance
         // on older hand-backs means unknown, never managed or attested.
-        if serde_json::from_slice::<Value>(bytes).ok()
-            == Some(serde_json::json!({"host_isolation": "external"}))
-        {
-            Some(crate::config::Isolation::External)
-        } else {
-            errors.push(format!(
-                "{HOST_ISOLATION_FILE}: expected only host_isolation = external"
-            ));
-            None
+        let record = (bytes.trim_ascii_start().first() == Some(&b'{'))
+            .then(|| serde_json::from_slice::<crate::run::isolation::Record>(bytes).ok())
+            .flatten();
+        match record {
+            Some(record) if record.host_isolation == crate::config::Isolation::External => Some(record),
+            _ => {
+                errors.push(format!(
+                    "{HOST_ISOLATION_FILE}: expected external isolation with a declared or detected source"
+                ));
+                None
+            }
         }
     });
     // Taken from a path of its own and never from `dir`, which the agent's
@@ -586,11 +666,31 @@ fn verdict_of(
     if redact::is_private_key(&collected_bytes) {
         errors.push("a secret-shaped string in the collected outputs: a private key".to_owned());
     }
+    // Nor are its requests whatever collector result came with it: they
+    // are what the collector makes of the receipted bytes read above.
+    if errors.is_empty() && policy.external.is_some() {
+        let outputs = contents.get(OUTPUTS_FILE).map_or(&[][..], Vec::as_slice);
+        let outputs =
+            std::str::from_utf8(outputs).with_context(|| format!("{OUTPUTS_FILE} is not UTF-8"))?;
+        let expected = serde_json::to_value(crate::collect::collect_text(outputs, policy)?)?;
+        let given: Value = serde_json::from_slice(&collected_bytes).with_context(|| {
+            format!(
+                "{} is not the result of gh-aw's collector",
+                collected.display()
+            )
+        })?;
+        if given != expected {
+            errors.push(format!(
+                "the collector's result is not of the receipted {OUTPUTS_FILE}"
+            ));
+        }
+    }
     if !errors.is_empty() {
-        return Ok(Verdict {
+        let verdict = Verdict {
             warnings,
             ..Verdict::new(errors, Vec::new(), None)
-        });
+        };
+        return Ok((verdict, contents));
     }
 
     let collected: Collected = serde_json::from_slice(&collected_bytes).with_context(|| {
@@ -615,6 +715,7 @@ fn verdict_of(
     // The run's own checks, where the library's order puts them: before
     // a replacement's, so that memory goes with either.
     let mut checkpoint = None;
+    let mut request_error = None;
     let mut memory = None;
     let lifecycle = |request: Option<&Map<String, Value>>| {
         let mut errors = Vec::new();
@@ -622,13 +723,15 @@ fn verdict_of(
         // `ready_when_complete` opens every pull request as a draft anyway.
         if let Some(item) = request.filter(|_| policy.safe_outputs.ready_when_complete()) {
             let output = item_type(item);
-            let key = if output == PUSH_TO_PULL_REQUEST_BRANCH {
-                "message"
-            } else {
-                "body"
-            };
+            let push = output == PUSH_TO_PULL_REQUEST_BRANCH;
+            let key = if push { "message" } else { "body" };
             match checkpoint::find(item.get(key).and_then(Value::as_str).unwrap_or_default()) {
                 Ok(found) => checkpoint = found,
+                // A replacement's request is read below, before collection
+                // can cut through its checkpoint, and its last commit decides.
+                Err(err) if push && handback.replacement.is_some() => {
+                    request_error = Some(format!("the {output}'s {key}: {err:#}"));
+                }
                 Err(err) => errors.push(format!("the {output}'s {key}: {err:#}")),
             }
         }
@@ -643,13 +746,45 @@ fn verdict_of(
         }
         errors
     };
-    let trusted = Trusted {
-        comment,
-        run_id,
-        continuation,
-    };
     let mut checked =
         safe_outputs::check::check(&handback, collected, policy, trusted, &Apply, lifecycle);
+    // Apply ignores the push request's message for a replacement. Do not
+    // publish unfinished work whose new head would look complete to a poller.
+    if policy.safe_outputs.ready_when_complete()
+        && checked.errors.is_empty()
+        && checked
+            .patch
+            .as_ref()
+            .is_some_and(|patch| patch.commit_files.is_some())
+        && let Some(content) = handback.replacement
+    {
+        let head = (|| -> Result<_> {
+            if stopped {
+                // Never published, only kept for recovery: neither a head
+                // the checkpoint parser refuses nor a request whose
+                // checkpoint collection cut loses the series.
+                let head = checkpoint::replacement_head(content).ok().flatten();
+                return Ok(head.or_else(|| checkpoint.clone()));
+            }
+            let head = checkpoint::replacement_head(content)
+                .context("the last replacement commit's checkpoint")?;
+            let request_open = checkpoint.is_some()
+                || checkpoint::push_declares_open(handback.outputs.unwrap_or_default())?;
+            anyhow::ensure!(
+                !request_open || head.is_some(),
+                "the push request has an open checkpoint but the last replacement commit does not; \
+                 amend its message to include the checkpoint and rerun `agentic-job handback replace`"
+            );
+            Ok(head)
+        })();
+        match head {
+            Ok(head) => checkpoint = head,
+            Err(err) => checked.errors.push(format!("{err:#}")),
+        }
+    } else {
+        // Refused for something else: report it with the rest.
+        checked.errors.extend(request_error);
+    }
     if let Some(bytes) = contents.get(unchanged::FILE) {
         let candidate = (|| -> Result<()> {
             let identity = policy
@@ -695,8 +830,9 @@ fn verdict_of(
             .items
             .iter()
             .all(|item| item_type(item) != PUSH_TO_PULL_REQUEST_BRANCH);
-    Ok(Verdict {
-        host_isolation,
+    let mut verdict = Verdict {
+        host_isolation: isolation.as_ref().map(|record| record.host_isolation),
+        host_isolation_source: isolation.map(|record| record.host_isolation_source),
         secondary_patch: checked.secondary_patch,
         checkpoint,
         warnings,
@@ -704,7 +840,9 @@ fn verdict_of(
         test_evidence,
         test_evidence_missing,
         ..Verdict::new(checked.errors, checked.items, checked.patch)
-    })
+    };
+    verdict.blocked = verdict.is_blocked();
+    Ok((verdict, contents))
 }
 
 /// The hand-back's test evidence, if any, held to the policy and bound to
@@ -783,19 +921,23 @@ pub fn run(args: &Args) -> Result<Exit> {
         })
         .transpose()?
         .unwrap_or_default();
-    let mut verdict = check_outputs_with_public(
+    let trusted = Trusted {
+        comment,
+        run_id: args.run_id.as_deref(),
+        continuation: continuation.as_ref(),
+    };
+    let (mut verdict, contents) = verdict_of(
         &args.outputs,
         &args.collected,
         &policy,
-        comment,
-        args.run_id.as_deref(),
-        continuation.as_ref(),
+        trusted,
+        args.stopped,
         &public,
     )?;
     if verdict.ok
         && let Err(error) = replay::check(
             &mut verdict,
-            &args.outputs,
+            &contents,
             &policy,
             public
                 .replay
@@ -810,10 +952,16 @@ pub fn run(args: &Args) -> Result<Exit> {
         for item in &mut verdict.items {
             if item_type(item) == crate::policy::CREATE_PULL_REQUEST {
                 let body = item.get("body").and_then(Value::as_str).unwrap_or_default();
-                let provenance = format!(
-                    "{body}\n\nExternal run: https://github.com/{}/actions/runs/{} (attempt 1).\nRaw hand-back API digest: `{}` (transfer integrity, not test provenance).",
-                    external.repository, external.run_id, external.raw_digest
-                );
+                let provenance = match &external.gitlab {
+                    Some(gitlab) => format!(
+                        "{body}\n\nExternal pipeline: {}/{}/-/pipelines/{}.\nRaw hand-back digest: `{}` (computed by the caller's fetch, not test provenance).",
+                        gitlab.server, external.repository, external.run_id, external.raw_digest
+                    ),
+                    None => format!(
+                        "{body}\n\nExternal run: https://github.com/{}/actions/runs/{} (attempt 1).\nRaw hand-back API digest: `{}` (transfer integrity, not test provenance).",
+                        external.repository, external.run_id, external.raw_digest
+                    ),
+                };
                 if provenance.encode_utf16().count() > 60_000 {
                     verdict
                         .errors
@@ -872,10 +1020,13 @@ pub fn run(args: &Args) -> Result<Exit> {
     if verdict.ok {
         verdict.continuation = continuation;
     }
+    let json = report_json(&mut verdict)?;
     if let Some(report) = &args.report {
-        let json = serde_json::to_string_pretty(&verdict).context("writing the verdict")?;
-        std::fs::write(report, json + "\n")
+        std::fs::write(report, json)
             .with_context(|| format!("writing the report {}", report.display()))?;
+    }
+    if let Some(dir) = args.stage.as_deref().filter(|_| verdict.ok) {
+        stage(dir, &verdict, &contents)?;
     }
     for error in &verdict.errors {
         eprintln!("error: {}", one_line(error));
@@ -884,11 +1035,85 @@ pub fn run(args: &Args) -> Result<Exit> {
         eprintln!("warning: a secret-shaped string in {warning}");
     }
     print!("{}", verdict.markdown(&policy));
+    if verdict.ok {
+        for patch in verdict.patch.iter().chain(&verdict.secondary_patch) {
+            // Log only the identity of the bounded bytes check verified,
+            // never patch text that could expose data or issue CI log commands.
+            let bytes = contents
+                .get(&patch.file)
+                .with_context(|| format!("digesting {}: not read by check", patch.file))?;
+            println!(
+                "- patch `{}` digest: {}",
+                patch.file,
+                crate::external::sha256(bytes)
+            );
+        }
+    }
     Ok(if verdict.ok {
         Exit::Success
     } else {
         Exit::Failure
     })
+}
+
+/// Writes into DIR what apply takes of an accepted VERDICT: its patch, its
+/// secondary patch in [`SECONDARY_DIR`], and its test evidence with every
+/// log. Each is written from CONTENTS, the bytes check read and verified
+/// (an external hand-back's against its receipt), never copied from the
+/// outputs directory: a file replaced or removed there since is not what
+/// check vouched for, nor what apply's artifact digest should. A file check
+/// did not read refuses the staging, and none is written over.
+fn stage(dir: &Path, verdict: &Verdict, contents: &BTreeMap<String, Vec<u8>>) -> Result<()> {
+    use std::io::Write;
+    let secondary = dir.join(SECONDARY_DIR);
+    std::fs::create_dir(&secondary).with_context(|| format!("creating {}", secondary.display()))?;
+    let mut staged: Vec<(&Path, &str)> = Vec::new();
+    staged.extend(verdict.patch.iter().map(|info| (dir, info.file.as_str())));
+    staged.extend(
+        verdict
+            .secondary_patch
+            .iter()
+            .map(|info| (secondary.as_path(), info.file.as_str())),
+    );
+    if verdict.test_evidence.is_some() {
+        staged.push((dir, test_evidence::TEST_EVIDENCE_FILE));
+        staged.extend(
+            contents
+                .keys()
+                .filter(|name| test_evidence::is_log_name(name))
+                .map(|name| (dir, name.as_str())),
+        );
+    }
+    for (to, name) in staged {
+        let bytes = contents
+            .get(name)
+            .with_context(|| format!("staging {name}: not read by check"))?;
+        let path = to.join(name);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .and_then(|mut file| file.write_all(bytes))
+            .with_context(|| format!("staging {}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Refuse a checked result apply could not read, without uploading its
+/// oversized path lists or diagnostics as a refusal report either.
+fn report_json(verdict: &mut Verdict) -> Result<String> {
+    let mut json = serde_json::to_string_pretty(verdict).context("writing the verdict")?;
+    let max = safe_outputs::apply::MAX_REPORT_BYTES;
+    if json.len() as u64 >= max {
+        *verdict = Verdict::new(
+            vec![format!("the check report exceeds {max} bytes")],
+            Vec::new(),
+            None,
+        );
+        json = serde_json::to_string_pretty(verdict).context("writing the refusal")?;
+    }
+    json.push('\n');
+    Ok(json)
 }
 
 #[cfg(test)]
@@ -905,6 +1130,11 @@ mod tests {
 
     const BASE: &str = "1111111111111111111111111111111111111111";
     const RUN_ID: &str = "7";
+    const RUN_TRUSTED: Trusted<'static> = Trusted {
+        comment: None,
+        run_id: Some(RUN_ID),
+        continuation: None,
+    };
     const BRANCH: &str = "agent-run-7";
     const PATCH_NAME: &str = "aw-agent-run-7.patch";
 
@@ -1143,7 +1373,18 @@ mod tests {
 
         fn check_against(&self, policy: &Policy) -> Verdict {
             let dir = tempfile::tempdir().unwrap();
-            let out = dir.path().join("out");
+            let (out, collected) = self.write(dir.path());
+            if self.no_run_id {
+                check_outputs(&out, &collected, policy).unwrap()
+            } else {
+                check_run_outputs(&out, &collected, policy, RUN_ID).unwrap()
+            }
+        }
+
+        /// Writes the hand-back into `out` in ROOT and the collector's
+        /// result beside it, and returns their paths.
+        fn write(&self, root: &Path) -> (PathBuf, PathBuf) {
+            let out = root.join("out");
             std::fs::create_dir(&out).unwrap();
             if !self.no_outputs {
                 let lines: String = self.items.iter().map(|item| format!("{item}\n")).collect();
@@ -1152,16 +1393,12 @@ mod tests {
             for (name, content) in &self.files {
                 std::fs::write(out.join(name), content).unwrap();
             }
-            let collected = dir.path().join("agent_output.json");
+            let collected = root.join("agent_output.json");
             let mut items = self.items.clone();
             items.extend(self.incomplete.then(incomplete));
             let result = json!({"items": items, "errors": self.refused});
             std::fs::write(&collected, result.to_string()).unwrap();
-            if self.no_run_id {
-                check_outputs(&out, &collected, policy).unwrap()
-            } else {
-                check_run_outputs(&out, &collected, policy, RUN_ID).unwrap()
-            }
+            (out, collected)
         }
     }
 
@@ -1428,7 +1665,7 @@ mod tests {
         // Patches are read within the larger budget, a secondary's here,
         // but the run's own is still held to its own.
         let mut wider = secondary_policy();
-        wider.max_patch_bytes = 2048;
+        wider.max_patch_bytes = Some(2048);
         wider
             .secondary_pull_request
             .as_mut()
@@ -1818,9 +2055,9 @@ mod tests {
             std::fs::create_dir(&repo).unwrap();
             let run = |args: &[&str]| git(&repo, args).unwrap();
             run(&["init", "-q", "--initial-branch=main"]);
-            let commit = |file: &str| {
+            let commit = |file: &str, message: &str| {
                 std::fs::write(repo.join(file), format!("{file}\n")).unwrap();
-                run(&["add", file]);
+                run(&["add", "."]);
                 run(&[
                     "-c",
                     "user.name=Test",
@@ -1828,15 +2065,18 @@ mod tests {
                     "user.email=test@example.com",
                     "commit",
                     "-qm",
-                    file,
+                    message,
                 ]);
                 run(&["rev-parse", "HEAD"])
             };
-            let older = commit("older.txt");
-            let pinned = commit("pinned.txt");
-            let base = commit("base.txt");
+            let older = commit("older.txt", "An older base");
+            let pinned = commit("pinned.txt", "The pinned base");
+            let base = commit("base.txt", "A newer base");
             run(&["checkout", "-qb", "proposal"]);
-            commit("a.txt");
+            for n in 0..101 {
+                std::fs::write(repo.join(format!("wide-{n:03}.txt")), "new\n").unwrap();
+            }
+            commit("a.txt", "First change");
             let first = run(&[
                 "format-patch",
                 "--stdout",
@@ -1844,7 +2084,19 @@ mod tests {
                 "--no-renames",
                 "-1",
             ]) + "\n";
-            commit("b.txt");
+            let open = checkpoint::Checkpoint {
+                reason: "incomplete".into(),
+                done: "parser".into(),
+                left: "tests".into(),
+                next: "add tests".into(),
+            };
+            commit(
+                "b.txt",
+                &format!(
+                    "Second change\n\n{}\n\n------------------------ >8 ------------------------\n\nStill part of the message.",
+                    open.markdown()
+                ),
+            );
             let second = run(&[
                 "format-patch",
                 "--stdout",
@@ -1855,7 +2107,7 @@ mod tests {
             let tree = run(&["rev-parse", "HEAD^{tree}"]);
             let proposal_head = run(&["rev-parse", "HEAD"]);
             run(&["checkout", "-q", "main"]);
-            let current = commit("advanced.txt");
+            let current = commit("advanced.txt", "Base advances again");
 
             let mut policy = push_policy();
             let config = policy
@@ -1865,15 +2117,25 @@ mod tests {
                 .unwrap();
             config.replacement_max_commits = 2;
             config.replacement_base = Some(pinned.clone());
+            config.ready_when_complete = true;
             config.head = proposal_head.clone();
             let series = json!({"base_commit": base, "commits": [first, second]});
-            let verdict = Handback {
+            let handback = Handback {
                 items: vec![push()],
                 files: vec![(replacement::REPLACEMENT_FILE, series.to_string())],
                 ..Handback::default()
-            }
-            .check_against(&policy);
+            };
+            config.max_patch_files = Some(100);
+            assert!(!handback.check_against(&policy).ok);
+            policy
+                .safe_outputs
+                .push_to_pull_request_branch
+                .as_mut()
+                .unwrap()
+                .max_patch_files = None;
+            let verdict = handback.check_against(&policy);
             assert!(verdict.ok, "{:?}", verdict.errors);
+            assert_eq!(verdict.checkpoint.as_ref(), Some(&open));
             let report = temp.path().join("report.json");
             std::fs::write(&report, serde_json::to_vec(&verdict).unwrap()).unwrap();
             let series_file = temp.path().join("replacement.json");
@@ -1892,8 +2154,13 @@ mod tests {
                 remote: repo.to_str().unwrap().into(),
                 temp: temp.path().into(),
             };
+            run(&["config", "mailinfo.scissors", "true"]);
             let built = trial(&args, &repo, &crate::apply::read_checked).unwrap();
             assert_eq!(built.tree, tree);
+            assert_eq!(
+                checkpoint::find(&run(&["show", "-s", "--format=%B", &built.head])).unwrap(),
+                Some(open)
+            );
             assert_eq!(
                 run(&["rev-list", "--count", &format!("{base}..{}", built.head)]),
                 "2"
@@ -1925,6 +2192,191 @@ mod tests {
                 let error = trial(&args, &repo, &crate::apply::read_checked).unwrap_err();
                 assert!(error.to_string().contains(reason), "{error:#}");
             }
+        }
+
+        #[test]
+        fn replacement_feedback_distinguishes_divergence_from_an_old_target_tip() {
+            use crate::run::{enter::Unconfined, handback::ReplacementBases};
+            use safe_outputs::apply::replacement::{TrialArgs, git, trial};
+
+            let temp = tempfile::tempdir().unwrap();
+            let repo = temp.path().join("producer");
+            let consumer = temp.path().join("apply");
+            for dir in [&repo, &consumer] {
+                std::fs::create_dir(dir).unwrap();
+                git(dir, &["init", "-q", "--initial-branch=main"]).unwrap();
+            }
+            let run = |args: &[&str]| git(&repo, args).unwrap();
+            run(&["config", "user.name", "Test"]);
+            run(&["config", "user.email", "test@example.com"]);
+            let commit = |file: &str, message: &str| {
+                std::fs::write(repo.join(file), format!("{file}\n")).unwrap();
+                run(&["add", file]);
+                run(&["commit", "-qm", message]);
+                run(&["rev-parse", "HEAD"])
+            };
+            let mail = || {
+                run(&[
+                    "format-patch",
+                    "--stdout",
+                    "--no-signature",
+                    "--no-renames",
+                    "-1",
+                ]) + "\n"
+            };
+
+            // The PR diverged before the old target tip, and policy pinned
+            // a still newer tip. The old target tip is not the PR's base.
+            let divergence = commit("common.txt", "Common history");
+            let intermediate = commit("old-target.txt", "Old target tip");
+            let pinned = commit("new-target.txt", "Policy target tip");
+            run(&["checkout", "-qb", "proposal", &divergence]);
+            let head = commit("pr.txt", "Original PR commit");
+            run(&["checkout", "-q", "--detach", &head]);
+            run(&[
+                "commit",
+                "--amend",
+                "-qm",
+                "Rewrite PR commit\n\nReviewed-by: Reviewer <reviewer@example.com>",
+            ]);
+            let rewritten = run(&["rev-parse", "HEAD"]);
+            let same_base_tree = run(&["rev-parse", "HEAD^{tree}"]);
+            let same_base_mail = mail();
+            run(&["checkout", "-q", "--detach", &pinned]);
+            run(&["cherry-pick", &rewritten]);
+            let rebased_tree = run(&["rev-parse", "HEAD^{tree}"]);
+            let rebased_mail = mail();
+            run(&["checkout", "-q", "--orphan", "unrelated"]);
+            run(&["rm", "-qrf", "."]);
+            let unrelated = commit("unrelated.txt", "Unrelated history");
+
+            let mut policy = push_policy();
+            let config = policy
+                .safe_outputs
+                .push_to_pull_request_branch
+                .as_mut()
+                .unwrap();
+            config.replacement_max_commits = 2;
+            config.replacement_base = Some(pinned.clone());
+            config.head.clone_from(&head);
+            let shallow = |depth: &str, name: &str| {
+                run(&[
+                    "clone",
+                    "-q",
+                    "--depth",
+                    depth,
+                    "--no-single-branch",
+                    "-b",
+                    "main",
+                    &format!("file://{}", repo.display()),
+                    temp.path().join(name).to_str().unwrap(),
+                ]);
+                temp.path().join(name)
+            };
+            let limited = shallow("2", "limited");
+            let limited_bases = ReplacementBases::new(&Unconfined, &limited, &policy).unwrap();
+            assert!(
+                limited_bases
+                    .guidance()
+                    .contains("No unique merge base was proved")
+            );
+            assert!(limited_bases.warning(&intermediate).is_none()); // Leave unknown ancestry to apply.
+            let checkout = shallow("3", "checkout");
+            let bases = ReplacementBases::new(&Unconfined, &checkout, &policy).unwrap();
+            let guidance = bases.guidance();
+            assert!(guidance.contains(&divergence) && guidance.contains(&pinned));
+            assert!(!guidance.contains(&intermediate));
+            let warning = bases.warning(&intermediate).unwrap();
+            assert!(
+                warning.contains(&intermediate)
+                    && warning.contains(&divergence)
+                    && warning.contains(&pinned)
+            );
+
+            let args = TrialArgs {
+                report: temp.path().join("report.json"),
+                series: temp.path().join("replacement.json"),
+                config: temp.path().join("config.json"),
+                current_base: pinned.clone(),
+                remote: repo.to_str().unwrap().into(),
+                temp: temp.path().into(),
+            };
+            std::fs::write(
+                &args.config,
+                serde_json::to_vec(&policy.safe_outputs).unwrap(),
+            )
+            .unwrap();
+            let submit = |args: &TrialArgs, base: &str, mail: &str| {
+                let series = json!({"base_commit": base, "commits": [mail]}).to_string();
+                let verdict = Handback {
+                    items: vec![push()],
+                    files: vec![(replacement::REPLACEMENT_FILE, series.clone())],
+                    ..Handback::default()
+                }
+                .check_against(&policy);
+                // The offline artifact check has no repository; bypassing
+                // producer feedback must not bypass apply's ancestry proof.
+                assert!(verdict.ok, "{:?}", verdict.errors);
+                std::fs::write(&args.report, serde_json::to_vec(&verdict).unwrap()).unwrap();
+                std::fs::write(&args.series, series).unwrap();
+                trial(args, &consumer, &crate::apply::read_checked)
+            };
+            for invalid in [&intermediate, &head, &unrelated] {
+                let error = submit(&args, invalid, &same_base_mail)
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.contains("does not descend from the policy snapshot"),
+                    "{error}"
+                );
+                for expected in [
+                    invalid.as_str(),
+                    &pinned,
+                    &divergence,
+                    "handback replace --base",
+                ] {
+                    assert!(error.contains(expected), "{error}");
+                }
+            }
+            for (base, mail, tree) in [
+                (&divergence, &same_base_mail, same_base_tree),
+                (&pinned, &rebased_mail, rebased_tree),
+            ] {
+                assert!(bases.warning(base).is_none());
+                let built = submit(&args, base, mail).unwrap();
+                assert_eq!(built.tree, tree);
+                assert_eq!(
+                    git(&consumer, &["show", "-s", "--format=%P", &built.head]).unwrap(),
+                    *base
+                );
+                assert!(
+                    git(&consumer, &["show", "-s", "--format=%B", &built.head])
+                        .unwrap()
+                        .contains("Reviewed-by: Reviewer <reviewer@example.com>")
+                );
+                run(&["update-ref", "refs/heads/proposal", &rewritten]);
+                let error = safe_outputs::apply::replacement::push(
+                    &consumer,
+                    &args.remote,
+                    "proposal",
+                    &head,
+                    &built.head,
+                )
+                .unwrap_err();
+                assert!(error.to_string().contains("branch moved"), "{error:#}");
+                assert_eq!(run(&["rev-parse", "proposal"]), rewritten);
+            }
+            // Only apply can tell if the target was rewound after policy pinned it.
+            run(&["update-ref", "refs/heads/main", &intermediate]);
+            let rewound = TrialArgs {
+                current_base: run(&["rev-parse", "main"]),
+                ..args
+            };
+            let built = submit(&rewound, &intermediate, &same_base_mail).unwrap();
+            assert_eq!(
+                git(&consumer, &["show", "-s", "--format=%P", &built.head]).unwrap(),
+                intermediate
+            );
         }
 
         #[test]
@@ -1990,14 +2442,14 @@ mod tests {
                 .replacement_max_commits = 0;
             assert!(!proposal(series.clone()).check_against(&off).ok);
             let mut small = policy.clone();
-            small.max_patch_bytes = 10;
+            small.max_patch_bytes = Some(10);
             assert!(!proposal(series.clone()).check_against(&small).ok);
             policy
                 .safe_outputs
                 .push_to_pull_request_branch
                 .as_mut()
                 .unwrap()
-                .max_patch_files = 1;
+                .max_patch_files = Some(1);
             assert!(!proposal(series).check_against(&policy).ok);
         }
 
@@ -2039,6 +2491,112 @@ mod tests {
             let verdict = with_item(json!({"message": message})).check_against(&policy);
             assert_eq!(verdict.errors, Vec::<String>::new());
             assert_eq!(verdict.checkpoint.unwrap().reason, "runtime");
+        }
+
+        #[test]
+        fn replacement_requires_an_open_checkpoint_on_its_head() {
+            let open = checkpoint::Checkpoint {
+                reason: "incomplete".into(),
+                done: "parser".into(),
+                left: "tests".into(),
+                next: "add tests".into(),
+            };
+            let block = open.markdown();
+            let mail = |path, body: &str| {
+                patch_of(path)
+                    .replace(&format!("{BASE_COMMIT_HEADER}: {BASE}\n"), "")
+                    .replacen("\n\n---\n", &format!("\n\n{body}\n\n---\n"), 1)
+            };
+            let head = mail("b.txt", &block);
+            let plain = mail("b.txt", "Done.");
+            // This fence is after the format-patch separator, not in the message.
+            let diffstat = plain.replacen("\n---\n", &format!("\n---\n{block}\n"), 1);
+            let malformed = mail("b.txt", checkpoint::FENCE);
+            let subject_fence = plain.replace("[PATCH] Change things", "[PATCH] ```checkpoint");
+            let duplicate = mail("b.txt", &format!("{block}\n\n{block}"));
+            let first = mail("a.txt", &block);
+            let mut policy = push_policy();
+            let config = policy
+                .safe_outputs
+                .push_to_pull_request_branch
+                .as_mut()
+                .unwrap();
+            config.replacement_max_commits = 2;
+            config.replacement_base = Some(BASE.into());
+            config.ready_when_complete = true;
+            let mut off = policy.clone();
+            off.safe_outputs
+                .push_to_pull_request_branch
+                .as_mut()
+                .unwrap()
+                .ready_when_complete = false;
+            for (name, policy, request_open, last, expected) in [
+                ("open on head", &policy, true, &head, Ok(Some(&open))),
+                ("head only", &policy, false, &head, Ok(Some(&open))),
+                ("complete", &policy, false, &plain, Ok(None)),
+                ("opt-out", &off, true, &plain, Ok(None)),
+                (
+                    "subject fence",
+                    &policy,
+                    false,
+                    &subject_fence,
+                    Err("closing fence"),
+                ),
+                (
+                    "earlier only",
+                    &policy,
+                    true,
+                    &plain,
+                    Err("last replacement commit does not"),
+                ),
+                (
+                    "after separator",
+                    &policy,
+                    true,
+                    &diffstat,
+                    Err("last replacement commit does not"),
+                ),
+                (
+                    "malformed head",
+                    &policy,
+                    false,
+                    &malformed,
+                    Err("closing fence"),
+                ),
+                (
+                    "duplicate on head",
+                    &policy,
+                    true,
+                    &duplicate,
+                    Err("more than one checkpoint"),
+                ),
+            ] {
+                let mut item = push();
+                if request_open {
+                    item["message"] = format!("Fix the thing\n\n{block}").into();
+                }
+                let series = json!({"base_commit": BASE, "commits": [first, last]});
+                let verdict = Handback {
+                    items: vec![item],
+                    files: vec![(replacement::REPLACEMENT_FILE, series.to_string())],
+                    ..Handback::default()
+                }
+                .check_against(policy);
+                match expected {
+                    Ok(checkpoint) => {
+                        assert!(verdict.ok, "{name}: {:?}", verdict.errors);
+                        assert_eq!(verdict.checkpoint.as_ref(), checkpoint, "{name}");
+                    }
+                    Err(why) => {
+                        assert!(!verdict.ok, "{name}");
+                        assert!(
+                            verdict.errors.iter().any(|e| e.contains(why)),
+                            "{name}: {:?}",
+                            verdict.errors
+                        );
+                    }
+                }
+            }
         }
 
         fn with_item(fields: Value) -> Handback {
@@ -3042,6 +3600,12 @@ mod tests {
                 "needs exactly one patch",
             ),
             (
+                "more patch artifacts than the checker can read",
+                pr().with("aw-other.patch", Some(patch_of("a.rs")))
+                    .with("aw-third.patch", Some(patch_of("b.rs"))),
+                "at most one primary and one secondary patch",
+            ),
+            (
                 "a patch without a pull request",
                 Handback {
                     items: vec![noop()],
@@ -3545,6 +4109,167 @@ mod tests {
                 said
             );
         }
+    }
+
+    /// `check --stage` writes the bytes check verified: a patch swapped or
+    /// a log removed in the outputs after check's read changes nothing
+    /// staged, for a hosted policy or one with an external receipt. The
+    /// real binary's staging is tested in tests/external.rs; this hook
+    /// times the swap between check's read and its use of the bytes.
+    #[test]
+    fn the_upload_is_staged_from_the_bytes_check_verified() {
+        use test_evidence::tests::{manifest, rules};
+        const LOG: &str = "test-evidence-2.log";
+        let tested = Handback::pull_request()
+            .with(
+                test_evidence::TEST_EVIDENCE_FILE,
+                Some(manifest().to_string()),
+            )
+            .with("test-evidence-1.log", Some("1".into()))
+            .with(LOG, Some("22".into()))
+            .with("test-evidence-3.log", Some("333".into()));
+        let mut hosted = policy();
+        hosted.test_evidence = Some(rules());
+        let receipted = |handback: &Handback| {
+            let mut policy = hosted.clone();
+            let mut files: BTreeMap<_, _> = handback
+                .files
+                .iter()
+                .map(|(name, content)| {
+                    (
+                        (*name).to_owned(),
+                        crate::external::sha256(content.as_bytes()),
+                    )
+                })
+                .collect();
+            let outputs: String = handback
+                .items
+                .iter()
+                .map(|item| format!("{item}\n"))
+                .collect();
+            files.insert(
+                OUTPUTS_FILE.to_owned(),
+                crate::external::sha256(outputs.as_bytes()),
+            );
+            policy.external = Some(crate::policy::ExternalRun {
+                caller_repository: "example-org/caller".into(),
+                caller_run_id: 90,
+                caller_attempt: 1,
+                repository: "example-org/external".into(),
+                run_id: RUN_ID.parse().unwrap(),
+                base_commit: BASE.into(),
+                raw_digest: format!("sha256:{}", "a".repeat(64)),
+                files,
+                gitlab: None,
+            });
+            policy
+        };
+        // (the case, the hand-back, the policy)
+        let cases = [
+            ("hosted", tested.clone(), hosted.clone()),
+            ("receipted", tested.clone(), receipted(&tested)),
+            ("secondary", both(), secondary_policy()),
+        ];
+        for (what, handback, policy) in &cases {
+            let dir = tempfile::tempdir().unwrap();
+            let (out, collected) = handback.write(dir.path());
+            if policy.external.is_some() {
+                let outputs = std::fs::read_to_string(out.join(OUTPUTS_FILE)).unwrap();
+                let result = crate::collect::collect_text(&outputs, policy).unwrap();
+                std::fs::write(&collected, serde_json::to_vec(&result).unwrap()).unwrap();
+            }
+            let original = |name: &str| {
+                let (_, content) = handback
+                    .files
+                    .iter()
+                    .find(|(file, _)| *file == name)
+                    .unwrap();
+                content.clone()
+            };
+            AFTER_READ.set(Some(Box::new({
+                let out = out.clone();
+                move || {
+                    std::fs::write(out.join(PATCH_NAME), patch_of("src/swapped.rs")).unwrap();
+                    std::fs::remove_file(out.join(LOG)).ok();
+                }
+            })));
+            let public = PublicAddresses::default();
+            let (verdict, contents) =
+                verdict_of(&out, &collected, policy, RUN_TRUSTED, false, &public).unwrap();
+            assert!(verdict.ok, "{what}: {:?}", verdict.errors);
+            let tmp = dir.path().join("gh-aw");
+            std::fs::create_dir(&tmp).unwrap();
+            stage(&tmp, &verdict, &contents).unwrap();
+            let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+            assert_eq!(read(&tmp.join(PATCH_NAME)), original(PATCH_NAME), "{what}");
+            if *what == "secondary" {
+                let staged = tmp.join(SECONDARY_DIR).join(TOOL_PATCH);
+                assert_eq!(read(&staged), original(TOOL_PATCH), "{what}");
+                assert!(!tmp.join(TOOL_PATCH).exists(), "{what}");
+                assert!(
+                    !tmp.join(test_evidence::TEST_EVIDENCE_FILE).exists(),
+                    "{what}"
+                );
+            } else {
+                for name in [test_evidence::TEST_EVIDENCE_FILE, LOG] {
+                    assert_eq!(read(&tmp.join(name)), original(name), "{what}: {name}");
+                }
+            }
+            // Nothing is written over, and nothing check did not read is
+            // staged.
+            let again = dir.path().join("again");
+            std::fs::create_dir(&again).unwrap();
+            std::fs::write(again.join(PATCH_NAME), "").unwrap();
+            assert!(stage(&again, &verdict, &contents).is_err(), "{what}");
+            let mut unread = contents.clone();
+            unread.remove(PATCH_NAME);
+            let fresh = dir.path().join("fresh");
+            std::fs::create_dir(&fresh).unwrap();
+            let error = stage(&fresh, &verdict, &unread).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("not read by check"),
+                "{what}: {error:#}"
+            );
+        }
+        // A log already missing when check reads is refused, so nothing is
+        // staged without it.
+        let missing = tested.clone().with(LOG, None);
+        for policy in [&hosted, &receipted(&tested)] {
+            let verdict = missing.check_against(policy);
+            assert!(!verdict.ok);
+        }
+        // A replacement series is reported, staged and read by apply as
+        // `replacement.json`.
+        let mut push = crate::policy::tests::push_policy();
+        let config = push
+            .safe_outputs
+            .push_to_pull_request_branch
+            .as_mut()
+            .unwrap();
+        config.replacement_max_commits = 1;
+        config.replacement_base = Some(BASE.into());
+        let mail = patch_of("src/a.rs").replace(&format!("{BASE_COMMIT_HEADER}: {BASE}\n"), "");
+        let series = json!({"base_commit": BASE, "commits": [mail]}).to_string();
+        let replacing = Handback {
+            items: vec![
+                json!({"type": PUSH_TO_PULL_REQUEST_BRANCH, "message": "Fix\n\nWhy.", "branch": "agent-run-12"}),
+            ],
+            files: vec![(replacement::REPLACEMENT_FILE, series.clone())],
+            ..Handback::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (out, collected) = replacing.write(dir.path());
+        let public = PublicAddresses::default();
+        let (verdict, contents) =
+            verdict_of(&out, &collected, &push, RUN_TRUSTED, false, &public).unwrap();
+        assert!(verdict.ok, "{:?}", verdict.errors);
+        let tmp = dir.path().join("gh-aw");
+        std::fs::create_dir(&tmp).unwrap();
+        stage(&tmp, &verdict, &contents).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(tmp.join(replacement::REPLACEMENT_FILE)).unwrap(),
+            series
+        );
     }
 
     #[test]

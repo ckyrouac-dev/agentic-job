@@ -23,16 +23,18 @@ const KIB: usize = 1 << 10;
 /// What `check` refuses by path whatever the policy says
 /// (`check::patch`), in words: an agent is not shown the pattern.
 const ALWAYS_PROTECTED: &str = "any file or directory whose name starts with `.git`, in any \
-                                directory (`.gitignore`, `.gitattributes`, `.gitkeep`, \
-                                and the top-level `.github/` unless exempted above), \
+                                directory (`.gitattributes`, `.gitkeep`, and the top-level \
+                                `.github/` unless exempted above), except an exact `.gitignore` \
+                                filename outside protected directories; \
                                 `CODEOWNERS`, the merge policy \
                                 `.github/agentic-job/merge.toml`, and the configuration \
                                 of hooks, shells, editors and CI systems (`.husky/`, `lefthook.yml`, `.envrc`, \
                                 `.vscode/`, `.pre-commit-config.yaml`, `.travis.yml`)";
 
 /// What `check` refuses of a change's files whatever their names.
-const REFUSED_KINDS: &str = "adds an executable, adds, changes or deletes a symbolic link, a \
-                             submodule or a binary file, changes a file's mode, or has a path \
+const REFUSED_KINDS: &str = "adds, changes or deletes a symbolic link, a submodule or a binary \
+                             file, changes a file's mode other than making it executable (755) \
+                             or not (644), or has a path \
                              with a character other than ASCII letters, digits and `_.+@=,-` in \
                              it (no spaces, brackets or parentheses) or a part that starts with \
                              `-`";
@@ -89,14 +91,16 @@ fn patch_rules(rules: &PatchRules<'_>) -> String {
             globs.join(", ")
         );
     }
+    let file_refusal = rules.max_patch_files.map_or_else(String::new, |max| {
+        format!("a change to more than {max} files, and ")
+    });
     let _ = write!(
         text,
-        "{ALWAYS_PROTECTED}. So is a change to more than {} files, and one that \
+        "{ALWAYS_PROTECTED}. So is {file_refusal}one that \
          {REFUSED_KINDS}. Where the task asks for a change that would be refused, leave that \
          part out and say so in your report; but if it is all the task asks for, make it \
          anyway, so that the run fails naming the file instead of ending well with nothing \
-         handed back.",
-        rules.max_patch_files
+         handed back."
     );
     text
 }
@@ -237,7 +241,7 @@ pub fn hand_back(
             text,
             "- Change: what you change, add or delete in `{}` (ignored files excepted), left \
              uncommitted and unpushed, is {} as one patch against the commit you started \
-             from, of at most {} KiB and {} files. A protected path or a refused kind of file \
+             from, of at most {} KiB{}. A protected path or a refused kind of file \
              gets the whole change refused: leave that part out and say so, unless it is all \
              the task asks for.",
             checkout.display(),
@@ -245,8 +249,10 @@ pub fn hand_back(
                 Some(push) => format!("pushed to pull request #{}'s branch", push.target),
                 None => "proposed as a pull request".to_owned(),
             },
-            policy.max_patch_bytes / (KIB as u64),
-            rules.max_patch_files,
+            policy.patch_read_limit() / (KIB as u64),
+            rules
+                .max_patch_files
+                .map_or_else(String::new, |max| format!(" and {max} files")),
         ),
         _ => writeln!(
             text,
@@ -306,8 +312,8 @@ pub fn hand_back(
                 " A `push_to_pull_request_branch` line's `message` is the commit's; credit no tool or model in it."
             }
             (Some(_), None) => {
-                " A `create_pull_request` line's `title` and `body` are the pull request's and \
-                 its commit's; credit no tool or model in them."
+                " A `create_pull_request` line's `title` alone is the commit's message; credit \
+                 no tool or model in it or its `body`."
             }
             _ => "",
         };
@@ -408,7 +414,7 @@ pub fn guide(
             "everything you change, add or delete in it (ignored files excepted) is collected \
              when you finish, as one patch of at most {} KiB against the commit you started \
              from, and {proposed}. Leave your changes uncommitted, and do not push.{}",
-            policy.max_patch_bytes / (KIB as u64),
+            policy.patch_read_limit() / (KIB as u64),
             patch_rules(rules)
         )
     } else {
@@ -494,12 +500,14 @@ pub fn guide(
     }
     if push.is_some() {
         if let Some(push) = push.filter(|push| push.replacement_max_commits > 0) {
+            let total_files = push.replacement_files().map_or_else(String::new, |max| {
+                format!(" The series touches at most {max} files in all.")
+            });
             let _ = writeln!(
                 text,
-                "  Alternatively, run `agentic-job handback replace --base {}` in your checkout (optional final argument: a revision range, default BASE..HEAD). Do not construct replacement mails or JSON by hand. The command builds `out/replacement.json` under your home, preserves format-patch bytes and validates the series with git am in a scratch repository before writing it. This replaces the entire branch with at most {} nonempty commits, including all original commits you want to keep. You may instead use the unique merge base of the run's pinned PR head and this target snapshot, or fetch a newer target-branch snapshot; trusted apply verifies its ancestry. For a fork-to-upstream PR, use the upstream target, not the fork's main. Every commit passes the same path rules and file limit, the series touches at most {} files in all, and the whole JSON fits the patch byte limit. Include a `push_to_pull_request_branch` request; do not also propose a working-tree patch. A moved branch is refused with an exact lease. Commit messages and existing trailers are preserved; no trailers are added.",
-                push.replacement_base.as_deref().unwrap_or("unresolved"),
+                "  Alternatively, run `agentic-job handback replace --base BASE` in your checkout (optional final argument: a revision range, default BASE..HEAD). Do not construct replacement mails or JSON by hand. The command builds `out/replacement.json` under your home, preserves format-patch bytes and validates the series with git am in a scratch repository before writing it. This replaces the entire branch with at most {} nonempty commits, including all original commits you want to keep. Every commit passes the same path rules and any per-patch file limit.{total_files} The whole JSON fits {} KiB. Include a `push_to_pull_request_branch` request; do not also propose a working-tree patch. A moved branch is refused with an exact lease. Commit messages and existing trailers are preserved; no trailers are added.",
                 push.replacement_max_commits,
-                push.replacement_files()
+                policy.replacement_read_limit() / (KIB as u64)
             );
         }
         text.push_str(
@@ -507,13 +515,13 @@ pub fn guide(
              \"message\": \"...\"}`: the message's first line is the commit's subject and the \
              rest its body. Put no line in it that credits a tool or a model (\"Generated with \
              ...\", `Co-Authored-By:`): the run's own configuration adds the commit's trailers. \
-             Without one, the message is made from the `summary` below.\n",
+             Without one, the commit's message is a title made from the `summary` below.\n",
         );
     } else if carrier.is_some() {
         text.push_str(
             "  To word the pull request yourself, write `{\"type\": \"create_pull_request\", \
-             \"title\": \"...\", \"body\": \"...\"}`: the title and the body are also the \
-             message of the commit. Put no line in either that credits a tool or a model \
+             \"title\": \"...\", \"body\": \"...\"}`: the title is also the message of the \
+             commit, which has no body. Put no line in either that credits a tool or a model \
              (\"Generated with ...\", `Co-Authored-By:`): the run's own configuration adds the \
              commit's trailers. Without one, a pull request is made from the `summary` \
              below. A run for issue N gets `Closes #N` added to the body; if your change \
@@ -526,8 +534,8 @@ pub fn guide(
             text,
             "  For the second working tree's change, write `{{\"type\": \"create_pull_request\", \
              \"repo\": \"{}\", \"title\": \"...\", \"body\": \"...\"}}` as well: its title and \
-             body are that pull request's and its commit's, under the same rules, and nothing is \
-             made up for it. It is always a draft, and counts toward the requests in all.",
+             body are that pull request's, and its title alone its commit's message, under the \
+             same rules, and nothing is made up for it. It is always a draft, and counts toward the requests in all.",
             target.repo
         );
     }
@@ -549,6 +557,13 @@ pub fn guide(
              two, gets all of your requests refused.",
             REASONS.join(", ")
         );
+        if push.is_some_and(|push| push.replacement_max_commits > 0) {
+            text.push_str(
+                "  For a replacement series, put the open checkpoint in the last commit's \
+                 message before running `agentic-job handback replace`. The push request's \
+                 message is not published as a commit; a checkpoint there alone is refused.\n",
+            );
+        }
     }
     let _ = writeln!(
         text,
@@ -626,6 +641,7 @@ mod tests {
         Policy {
             external: None,
             continuation: None,
+            stack_base: None,
             advisory: None,
             context: Vec::new(),
             repo: "o/r".into(),
@@ -633,7 +649,7 @@ mod tests {
             base: "main".into(),
             kind,
             max_outputs: 3,
-            max_patch_bytes: 1 << 20,
+            max_patch_bytes: Some(1 << 20),
             safe_outputs: serde_json::from_value::<SafeOutputs>(outputs).unwrap(),
             commit_author: None,
             push_repo: None,
@@ -646,6 +662,7 @@ mod tests {
             contract: crate::policy::CONTRACT,
             secondary_pull_request: None,
             native_handlers: Vec::new(),
+            provenance_footer: None,
         }
     }
 
@@ -794,7 +811,7 @@ mod tests {
             "At most 1024 KiB, 1000 lines and 3 requests in all",
             "This run allows: `create_pull_request` (at most 1), `noop` (at most 1).",
             "{\"type\": \"create_pull_request\", \"title\": \"...\", \"body\": \"...\"}",
-            "the message of the commit",
+            "the title is also the message of the commit, which has no body",
             "start a line of the body with `Part of #N`",
             "`/home/agent/out/outcome.json`: your report",
             "one JSON object of at most 64 KiB",
@@ -929,7 +946,7 @@ mod tests {
                 "A change is refused whole",
                 "name starts with `.git`",
                 "`.envrc`",
-                "adds an executable, adds, changes or deletes a symbolic link",
+                "adds, changes or deletes a symbolic link",
                 "digits and `_.+@=,-`",
                 "`CODEOWNERS`",
                 "`.github/agentic-job/merge.toml`",
@@ -1034,6 +1051,7 @@ mod brief_tests {
         Policy {
             external: None,
             continuation: None,
+            stack_base: None,
             advisory: None,
             context: Vec::new(),
             repo: "o/r".into(),
@@ -1041,7 +1059,7 @@ mod brief_tests {
             base: "main".into(),
             kind: Kind::Branch,
             max_outputs: 3,
-            max_patch_bytes: 1 << 20,
+            max_patch_bytes: Some(1 << 20),
             safe_outputs: serde_json::from_value::<SafeOutputs>(outputs).unwrap(),
             commit_author: None,
             push_repo: None,
@@ -1054,6 +1072,7 @@ mod brief_tests {
             contract: crate::policy::CONTRACT,
             secondary_pull_request: None,
             native_handlers: Vec::new(),
+            provenance_footer: None,
         }
     }
 
@@ -1081,7 +1100,7 @@ mod brief_tests {
             "`/home/agent/out/safe-outputs.jsonl`",
             "at most 3 in all: `create_pull_request` (1), `missing_data` (1), \
              `missing_tool` (1), `noop` (1).",
-            "`title` and `body`",
+            "`title` alone is the commit's message",
             "credit no tool or model",
             "`/home/agent/out/outcome.json`",
             "\"exit_code\": 0",

@@ -10,7 +10,7 @@ agentic-job runs a coding agent in CI with no write token and no
 model key in its reach, and has another machine check what it
 produced before anything with a write token acts on it.
 
-[Get started](../docs/try-it.md), or read [how it works](../docs/workflow.md).
+[Get started](../docs/quickstart.md), or read [how it works](overview.md).
 
 ## Agent security is just CI security
 
@@ -46,24 +46,27 @@ your tokens. agentic-job gives all three the same defence.
 
 ## Try it in a workflow
 
-Any job can harden its runner with one step, as in the
-[host guide](../docs/secure-host.md#example-harden-a-deterministic-job); pin `COMMIT` to a commit you have
-read. Everything that needs root goes before it.
+Start with a fresh, trusted runner as described in the
+[host guide](../docs/secure-host.md#example-harden-a-deterministic-job).
+Replace `COMMIT` with a reviewed commit and `make check` with your test
+command. Install any system packages before hardening the runner.
 
 ```yaml
+on: pull_request
+permissions:
+  contents: read
 jobs:
   build:
     runs-on: ubuntu-26.04
     steps:
-      - run: sudo apt-get install -y libfoo-dev   # root: before the step
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: ckyrouac/actions/secure-host@COMMIT
-      - run: make check                           # runner's user, no sudo
+        with:
+          egress: write-policy
+      - run: make check
 ```
-
-To run an agent, follow [Getting started](../docs/try-it.md): a local check
-and a minimal GitHub caller, with no model or broker needed. Unlike this
-repository's own deployment callers, it needs no project-specific settings.
 
 ## Compared with GitHub Agentic Workflows
 
@@ -90,6 +93,5 @@ agentic-job callers instead write [ordinary workflow YAML](../docs/workflow.md).
 
 ## Read more
 
-- [Quickstart](../docs/try-it.md): a first run with the scripted agent, no model needed.
 - [Running it on GitHub](../docs/workflow.md): the reusable workflow, its jobs and tokens.
 - [Inference through a proxy](../docs/inference.md): reaching a model without holding its key.

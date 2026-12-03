@@ -146,7 +146,10 @@ fn read_host(config: &Path) -> Result<Plan<Host>> {
 /// Where setup leaves the address a client reaches [`Plan::served_port`]
 /// at, `wss://NAME/` for the runner's tailnet name, for the job to
 /// publish: agentic-job's session bridge.
-pub const SERVE_ENDPOINT: &str = "/etc/agentic-job/session-endpoint";
+pub const SERVE_ENDPOINT: &str = crate::runtime::name(
+    "/etc/secure-host/session-endpoint",
+    "/etc/agentic-job/session-endpoint",
+);
 
 pub const HTTPS_DISABLED: &str =
     "the tailnet has HTTPS certificates disabled; enable them in the admin console";
@@ -193,7 +196,10 @@ fn tailnet_name(status: &serde_json::Value) -> Result<&str> {
 
 /// Root's: the configuration `run` reads, and what else setup leaves for
 /// the supervisor. That it exists also says setup ran here before.
-pub const CONFIG_DIR: &str = "/etc/agentic-job";
+pub const CONFIG_DIR: &str = crate::runtime::name(
+    crate::runtime::CONFIG_DIRS[0],
+    crate::runtime::CONFIG_DIRS[1],
+);
 
 /// The copy of this program that the helper's sudo rule names, at the
 /// path callers know.
@@ -202,10 +208,16 @@ pub use crate::helper::SELF_COPY;
 /// Root-owned, world-writable and not sticky, on the root filesystem, with
 /// [`WORLD_WRITE_PROBE_FILE`] in it: what the world-write policy must keep
 /// every other user from changing, which `sandbox check` tries.
-pub const WORLD_WRITE_PROBE_DIR: &str = "/etc/agentic-job/world-write-probe";
+pub const WORLD_WRITE_PROBE_DIR: &str = crate::runtime::name(
+    "/etc/secure-host/world-write-probe",
+    "/etc/agentic-job/world-write-probe",
+);
 
 /// Root-owned, mode 0666.
-pub const WORLD_WRITE_PROBE_FILE: &str = "/etc/agentic-job/world-write-probe/file";
+pub const WORLD_WRITE_PROBE_FILE: &str = crate::runtime::name(
+    "/etc/secure-host/world-write-probe/file",
+    "/etc/agentic-job/world-write-probe/file",
+);
 
 /// Where secure-host's loader (`secure-host world-write`) pins the
 /// world-write policy, and its programs' links.
@@ -213,7 +225,10 @@ pub use crate::world_write::{WORLD_WRITE_LINKS, WORLD_WRITE_PIN};
 
 /// The last matching sudoers rule wins, and this file is read last.
 /// No dot in the name: sudo skips such files.
-const SUDOERS_DENY: &str = "/etc/sudoers.d/zz-agentic-job-sandbox";
+const SUDOERS_DENY: &str = crate::runtime::name(
+    "/etc/sudoers.d/zz-secure-host-sandbox",
+    "/etc/sudoers.d/zz-agentic-job-sandbox",
+);
 
 const VISUDO_CHECK: &[&str] = &["visudo", "-q", "-c", "-f"];
 
@@ -221,7 +236,12 @@ const VISUDO_CHECK: &[&str] = &["visudo", "-q", "-c", "-f"];
 /// that also covers `pkexec`, and lingering, which is a polkit action.
 const POLKIT_RULES_DIR: &str = "/etc/polkit-1/rules.d";
 
-const POLKIT_DENY: &str = "/etc/polkit-1/rules.d/00-agentic-job-sandbox.rules";
+/// polkit sorts rule files by name, bytewise; the neutral name sorts before
+/// the legacy one, so it precedes every host rule that one preceded.
+const POLKIT_DENY: &str = crate::runtime::name(
+    "/etc/polkit-1/rules.d/00-0-secure-host-sandbox.rules",
+    "/etc/polkit-1/rules.d/00-agentic-job-sandbox.rules",
+);
 
 /// A group that is root by another name, through a daemon that does as
 /// its members ask or a device they may write. A process keeps the groups
@@ -375,9 +395,23 @@ const INSTALL_ATTEMPTS: u32 = 4;
 
 const INSTALL_PAUSE: Duration = Duration::from_secs(20);
 
-/// One budget for apt's downloads and index refresh, including DNS waits.
-/// Leave five seconds for timeout's forced cleanup, below one minute total.
-const APT_DOWNLOAD_SECONDS: u64 = 45;
+/// One budget for apt's downloads and index refresh, DNS waits included:
+/// about 90 MB of toolchain at 150 kB/s. A 45-second one failed every run
+/// while the main archive was slow but still sending (tracker#1769). Once
+/// the `apt` stage has run, a stalled connection fails sooner, on the
+/// transport timeout it configures ([`crate::apt::NETWORK_CONFIG`]).
+const APT_DOWNLOAD_SECONDS: u64 = 600;
+
+/// What timeout gives a command that ignores TERM, past the budget, before
+/// it kills it.
+const APT_KILL_AFTER_SECONDS: u64 = 5;
+
+/// What apt's bounded acquisition fails with when its deadline passes, in
+/// its error and its failure annotation.
+pub const APT_DEADLINE_EXCEEDED: &str = "apt download deadline exceeded";
+
+/// What it fails with when apt itself fails, likewise.
+pub const APT_DOWNLOAD_FAILED: &str = "apt download failed";
 
 /// Sets the host up. READ reads and checks the program's configuration
 /// as the preflight's first step; EGRESS_IMAGE is the podman image ID,
@@ -443,10 +477,7 @@ fn setup<P: Program>(
         rustix::process::umask(Mode::from_raw_mode(ROOT_UMASK));
         // Before anything else is decided: a machine that was set up before
         // is refused whoever asks, and however.
-        ensure!(
-            !Path::new(CONFIG_DIR).exists(),
-            "{CONFIG_DIR} already exists: `sandbox setup` ran on this machine before, and the sandbox needs a fresh one for every job"
-        );
+        crate::runtime::refuse_prepared(prepared_markers())?;
         // Every refusal comes before the first change.
         let runner = runner_user(config)?;
         plan.program.preflight()?;
@@ -781,6 +812,16 @@ fn close_private_dirs(config: &Sandbox, runner: &User) -> Result<()> {
     Ok(())
 }
 
+/// What setup refuses to find: either layout's setup marker, and the other
+/// layout's policy pins. Its own pins are the loader's, which it requires.
+fn prepared_markers() -> impl Iterator<Item = &'static str> {
+    crate::runtime::CONFIG_DIRS.into_iter().chain(
+        crate::runtime::PIN_DIRS
+            .into_iter()
+            .filter(|pin| *pin != WORLD_WRITE_PIN),
+    )
+}
+
 /// Nothing in setup takes world write away: the world-write policy,
 /// loaded before it, refuses another user's change at access time. A
 /// host without it is refused, as the walk that did this before refused
@@ -793,7 +834,7 @@ fn require_world_write_policy(pin: &Path) -> Result<()> {
         .collect();
     ensure!(
         missing.is_empty(),
-        "the world-write policy is not loaded ({} has no link for {}): load it first, as secure-host does with `agentic-job secure-host world-write`",
+        "the world-write policy is not loaded ({} has no link for {}): load it first with `secure-host world-write`",
         pin.display(),
         missing.join(", ")
     );
@@ -1378,19 +1419,24 @@ fn plain_deb_name(package: &str) -> bool {
 }
 
 /// Bound acquisition, not dpkg: killing an install could leave half-configured
-/// packages. Both commands share a deadline, so a DNS failure cannot multiply
+/// packages. Both commands share a deadline, so a slow mirror cannot multiply
 /// the wait by the number of packages, mirrors or outer retries.
 fn download_apt_packages(download: &Command, refresh: &Command) -> Result<()> {
+    download_apt_packages_within(download, refresh, Duration::from_secs(APT_DOWNLOAD_SECONDS))
+}
+
+fn download_apt_packages_within(
+    download: &Command,
+    refresh: &Command,
+    budget: Duration,
+) -> Result<()> {
     let started = Instant::now();
-    let budget = Duration::from_secs(APT_DOWNLOAD_SECONDS);
     for (command, is_download) in [(download, true), (refresh, false), (download, true)] {
         let remaining = budget.saturating_sub(started.elapsed());
-        ensure!(
-            !remaining.is_zero(),
-            "packages: apt download deadline exceeded ({APT_DOWNLOAD_SECONDS}s); check mirror name resolution/DNS and connectivity; not retrying"
-        );
+        ensure!(!remaining.is_zero(), "{}", apt_deadline_exceeded(budget));
         let status = Command::new("timeout")
-            .args(["--kill-after=5", &remaining.as_secs_f64().to_string()])
+            .arg(format!("--kill-after={APT_KILL_AFTER_SECONDS}"))
+            .arg(remaining.as_secs_f64().to_string())
             .arg(command.get_program())
             .args(command.get_args())
             .envs(
@@ -1402,14 +1448,25 @@ fn download_apt_packages(download: &Command, refresh: &Command) -> Result<()> {
             .context("packages: running bounded apt download/refresh")?;
         ensure!(
             started.elapsed() < budget && !matches!(status.code(), Some(124 | 137)),
-            "packages: apt download deadline exceeded ({APT_DOWNLOAD_SECONDS}s); check mirror name resolution/DNS and connectivity; not retrying"
+            "{}",
+            apt_deadline_exceeded(budget)
         );
         if is_download && status.success() {
             return Ok(());
         }
     }
     bail!(
-        "packages: apt download failed; check mirror name resolution/DNS and connectivity (see apt output above); not retrying"
+        "packages: {APT_DOWNLOAD_FAILED}; check mirror name resolution/DNS and connectivity (see apt output above); not retrying"
+    )
+}
+
+/// The deadline names no cause: apt may have been downloading slowly,
+/// processing indexes or running a hook as well as waiting on a name or a
+/// connection.
+fn apt_deadline_exceeded(budget: Duration) -> String {
+    format!(
+        "packages: {APT_DEADLINE_EXCEEDED} ({}s, then up to {APT_KILL_AFTER_SECONDS}s to stop apt); see apt output above for what it was doing; not retrying",
+        budget.as_secs()
     )
 }
 
@@ -1507,6 +1564,19 @@ pub fn install_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_refuses_either_layouts_setup_and_the_other_layouts_pins() {
+        let other_pins = if cfg!(feature = "legacy-runtime") {
+            "/sys/fs/bpf/secure-host-world-write"
+        } else {
+            "/sys/fs/bpf/agentic-job-world-write"
+        };
+        assert_eq!(
+            prepared_markers().collect::<Vec<_>>(),
+            ["/etc/secure-host", "/etc/agentic-job", other_pins]
+        );
+    }
 
     /// With `[host.prepared]` the helper is the program's file, and
     /// setup refuses rather than go on without one, or through a link:
@@ -1778,12 +1848,18 @@ mod tests {
         // The lock alone: there is no second user to write a rule for.
         assert_eq!(
             sudoers_rules("runner"),
-            "runner ALL=(ALL:ALL) !ALL\nrunner ALL=(root) NOPASSWD: /usr/local/libexec/agentic-job helper *\n"
+            format!(
+                "runner ALL=(ALL:ALL) !ALL\nrunner ALL=(root) NOPASSWD: {} helper *\n",
+                helper::SELF_COPY
+            )
         );
         assert_eq!(
             polkit_deny(&["runner"]),
             "polkit.addRule(function(action, subject) {\n  if (subject.user == \"runner\") return polkit.Result.NO;\n});\n"
         );
+        // A host's allow rule the legacy deny preceded must not answer first.
+        assert!(POLKIT_DENY <= "/etc/polkit-1/rules.d/00-agentic-job-sandbox.rules");
+        assert!(POLKIT_DENY < "/etc/polkit-1/rules.d/00-ci-allow.rules");
     }
 
     #[test]
@@ -1854,7 +1930,7 @@ mod tests {
             runner_sudo_rules(),
             [
                 "(ALL : ALL) !ALL",
-                "(root) NOPASSWD: /usr/local/libexec/agentic-job helper *"
+                &format!("(root) NOPASSWD: {} helper *", helper::SELF_COPY)
             ]
         );
     }
@@ -1959,7 +2035,11 @@ mod tests {
         ]);
         download.arg(dir.path().join("package.deb"));
         let started = Instant::now();
-        let error = download_apt_packages(&download, &Command::new("true")).unwrap_err();
+        // A resolver that hangs instead of failing waits out this budget,
+        // not production's.
+        let error =
+            download_apt_packages_within(&download, &Command::new("true"), Duration::from_secs(45))
+                .unwrap_err();
         eprintln!(
             "Real apt DNS failure: {error}; stopped after {:.3?}",
             started.elapsed()
@@ -1968,19 +2048,48 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(55));
     }
 
-    /// Exercise the production deadline with a DNS-failing acquisition method
-    /// that stays stuck and ignores TERM. Never run dpkg or change the host.
+    /// A shell command running SCRIPT with ARGS as `$1`...
+    fn sh(script: &str, args: &[&Path]) -> Command {
+        let mut command = Command::new("sh");
+        command.args(["-c", script, "sh"]).args(args);
+        command
+    }
+
+    /// Exercise the deadline, shortened, with a DNS-failing acquisition
+    /// method that stays stuck and ignores TERM. Never run dpkg or change
+    /// the host.
     #[test]
-    fn apt_download_dns_failure_harness_stops_within_a_minute() {
-        let mut download = Command::new("sh");
-        download.args(["-c", "trap '' TERM; printf \"Temporary failure resolving 'mirror.invalid' (harness)\\n\" >&2; exec sleep 120"]);
+    fn apt_download_dns_failure_harness_stops_at_the_deadline() {
+        let download = sh(
+            "trap '' TERM; printf \"Temporary failure resolving 'mirror.invalid' (harness)\\n\" >&2; exec sleep 120",
+            &[],
+        );
         let refresh = Command::new("false");
+        let budget = Duration::from_secs(2);
         let started = Instant::now();
-        let error = download_apt_packages(&download, &refresh).unwrap_err();
+        let error = download_apt_packages_within(&download, &refresh, budget).unwrap_err();
         let elapsed = started.elapsed();
         eprintln!("DNS failure harness: {error}; stopped after {elapsed:.3?}");
-        assert!(error.to_string().contains("apt download deadline exceeded"));
-        assert!(elapsed < Duration::from_secs(55), "{elapsed:?}");
+        assert!(error.to_string().contains(APT_DEADLINE_EXCEEDED), "{error}");
+        assert!(
+            elapsed < budget + Duration::from_secs(APT_KILL_AFTER_SECONDS + 3),
+            "{elapsed:?}"
+        );
+    }
+
+    /// Only the deadline stops a step that works for a while without
+    /// writing where apt usually does, as a download to a relocated cache or
+    /// a refresh running a slow hook would.
+    #[test]
+    fn apt_download_quiet_steps_run_to_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let attempted = dir.path().join("attempted");
+        let download = sh(
+            "sleep 2; if test -e \"$1\"; then exit 0; fi; touch \"$1\"; exit 100",
+            &[&attempted],
+        );
+        let refresh = sh("sleep 2", &[]);
+        download_apt_packages_within(&download, &refresh, Duration::from_secs(30)).unwrap();
     }
 
     #[test]

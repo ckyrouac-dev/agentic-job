@@ -68,6 +68,10 @@ on:
         description: Review task file in the trusted base checkout, never the review head
         type: string
         default: ""
+      review-shared-task:
+        description: Public GitHub OWNER/REPO@COMMIT providing workflow/review.md; review-task becomes optional caller-base additions
+        type: string
+        default: ""
       review-item:
         description: Positive pull request number for an operator-dispatched review (not an event run)
         type: string
@@ -75,7 +79,7 @@ on:
       review-head:
         description: >-
           With `review-item`, the full commit SHA its pull request must still be at, not a draft;
-          the review's task is then `review-task`, and `agent` and `model` must be set
+          the review's task is then rendered by policy, and `agent` and `model` must be set
         type: string
         default: ""
       push-item:
@@ -372,6 +376,13 @@ on:
           docs/requirements.md#actors-and-trust
         type: string
         default: runner
+      runner-gate:
+        description: >-
+          Refuse to start the agent while its host shows a credential within the runner uid's
+          reach (`github-reads` among them) or egress not held to the write policy
+          (docs/secure-host.md#the-runner-only-launch-gate). Off until a hosted runner passes it
+        type: boolean
+        default: false
       secure-host-image-artifact-id:
         description: >-
           For testing an unreleased secure-host image: the ID of an artifact of the calling run
@@ -483,6 +494,7 @@ jobs:
       review: ${{ inputs.review }}
       advisory: ${{ inputs.advisory }}
       review-task: ${{ inputs.review-task }}
+      review-shared-task: ${{ inputs.review-shared-task }}
       review-item: ${{ inputs.review-item }}
       review-head: ${{ inputs.review-head }}
       push-item: ${{ inputs.push-item }}
@@ -658,6 +670,7 @@ jobs:
       network-tags: ${{ inputs.network-tags }}
       secure-host-image-artifact-id: ${{ inputs.secure-host-image-artifact-id }}
       agent-user: ${{ inputs.agent-user }}
+      runner-gate: ${{ inputs.runner-gate }}
 
   check:
     needs: [policy, agent]
@@ -670,12 +683,14 @@ jobs:
       # Only check.yml's separate detector job uses OIDC, not the checker.
       id-token: write
     # No secrets cross this read-only boundary; trusted IDs come directly
-    # from policy, and only the proposals' ID and digest from the agent job.
+    # from policy, and only the proposals' ID and digest and the exit state
+    # apply is also given from the agent job.
     uses: ./.github/workflows/check.yml # zizmor: ignore[self-repository] Call the reusable workflow from this revision.
     with:
       policy: ${{ toJSON(needs.policy.outputs) }}
       safe-outputs-artifact-id: ${{ needs.agent.outputs.safe-outputs-artifact-id }}
       safe-outputs-artifact-digest: ${{ needs.agent.outputs.safe-outputs-artifact-digest }}
+      agent-exit: ${{ needs.agent.outputs.exit }}
 
   # Also after a cancelled or failed run, for its conclusion; its jobs
   # decide from the results whether anything is applied.

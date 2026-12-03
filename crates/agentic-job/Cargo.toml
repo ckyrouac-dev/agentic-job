@@ -24,10 +24,11 @@ regex.workspace = true
 ring.workspace = true
 rustix.workspace = true
 safe-outputs = { path = "../safe-outputs", features = ["clap"] }
-secure-host = { path = "../secure-host" }
+# Keep the layout of the digest-pinned image until its release and readers migrate.
+secure-host = { path = "../secure-host", features = ["legacy-runtime"] }
 serde.workspace = true
 # Numbers read as JavaScript reads them, for apply's applied names.
-serde_json = { workspace = true, features = ["float_roundtrip"] }
+serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }
 tar.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
@@ -41,6 +42,8 @@ zstd.workspace = true
 zip = { version = "6", default-features = false, features = ["deflate-flate2"] }
 
 [dev-dependencies]
+# A loopback HTTPS server's certificate, trusted by the test alone.
+rcgen.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 safe-outputs = { path = "../safe-outputs", features = ["clap", "test-support"] }
 secure-host = { path = "../secure-host", features = ["test-support"] }

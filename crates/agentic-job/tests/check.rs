@@ -549,23 +549,115 @@ impl Run {
     }
 
     fn check(&self, collected: &Path) -> Output {
-        Command::new(BIN)
-            .arg("check")
-            .arg("--policy")
-            .arg(self.path("policy.json"))
-            .arg("--outputs")
-            .arg(self.path("out"))
-            .arg("--collected")
-            .arg(collected)
+        self.check_command(collected)
             .arg("--report")
             .arg(self.path("verdict.json"))
             .output()
             .expect("running agentic-job")
     }
 
+    fn check_command(&self, collected: &Path) -> Command {
+        let mut command = Command::new(BIN);
+        command
+            .arg("check")
+            .arg("--policy")
+            .arg(self.path("policy.json"))
+            .arg("--outputs")
+            .arg(self.path("out"))
+            .arg("--collected")
+            .arg(collected);
+        command
+    }
+
     fn verdict(&self) -> Value {
         let report = std::fs::read(self.path("verdict.json")).expect("the report was written");
         serde_json::from_slice(&report).expect("the report is JSON")
+    }
+}
+
+#[test]
+fn collected_pull_requests_require_one_patch_bound_to_their_branch_and_base() {
+    for (case, refusal) in [
+        ("valid", None),
+        ("missing patch", Some("needs exactly one patch")),
+        ("extra patch", Some("needs exactly one patch")),
+        ("renamed patch", Some("needs exactly one patch")),
+        ("other branch", Some("needs exactly one patch")),
+        ("no request", Some("patch without a create_pull_request")),
+        ("missing base", Some("base.json is not")),
+        ("other repository", Some("base.json is not")),
+        ("other ref", Some("base.json is not")),
+        ("other commit", Some("X-GH-AW-Base-Commit")),
+    ] {
+        let run = Run::new();
+        let patch = run.path("out/aw-agent-run-7.patch");
+        let base = run.path("out/base.json");
+        let outputs = run.path("out/outputs.jsonl");
+        let change = |path: &Path, key: &str, value: &str| {
+            let mut json: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            json[key] = value.into();
+            std::fs::write(path, json.to_string()).unwrap();
+        };
+        match case {
+            "valid" => {}
+            "missing patch" => std::fs::remove_file(&patch).unwrap(),
+            "extra patch" => {
+                std::fs::copy(&patch, run.path("out/aw-other.patch")).unwrap();
+            }
+            "renamed patch" => std::fs::rename(&patch, run.path("out/aw-other.patch")).unwrap(),
+            "other branch" => change(&outputs, "branch", "other"),
+            "no request" => std::fs::write(&outputs, "").unwrap(),
+            "missing base" => std::fs::remove_file(&base).unwrap(),
+            "other repository" => change(&base, "repo", "example/other"),
+            "other ref" => change(&base, "ref", "other"),
+            "other commit" => change(&base, "commit", &"0".repeat(40)),
+            _ => unreachable!(),
+        }
+        // Collection must succeed: these are association refusals in check,
+        // not malformed request refusals from the collector.
+        let collected = run.path("collected.json");
+        let ingest = Command::new(BIN)
+            .args(["collect", "--policy"])
+            .arg(run.path("policy.json"))
+            .arg("--outputs")
+            .arg(run.path("out"))
+            .arg("--collected")
+            .arg(&collected)
+            .output()
+            .unwrap();
+        assert_eq!(ingest.status.code(), Some(0), "{case}: {ingest:?}");
+        let output = run.check(&collected);
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(refusal.is_some())),
+            "{case}: {output:?}"
+        );
+        let verdict = run.verdict();
+        assert_eq!(verdict["ok"], refusal.is_none(), "{case}: {verdict}");
+        let errors = verdict["errors"].as_array().unwrap();
+        let log = String::from_utf8_lossy(&output.stdout);
+        if let Some(refusal) = refusal {
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.as_str().unwrap().contains(refusal)),
+                "{case}: {verdict}"
+            );
+            assert!(!log.contains("digest: sha256:"), "{case}: {log}");
+        } else {
+            assert!(errors.is_empty(), "{verdict}");
+            assert_eq!(verdict["items"].as_array().unwrap().len(), 1);
+            assert_eq!(verdict["patch"]["file"], "aw-agent-run-7.patch");
+            assert!(
+                log.lines().any(|line| line
+                    == concat!(
+                        "- patch `aw-agent-run-7.patch` digest: sha256:",
+                        "2143e45af1dbc7b1079391d3482b1254be40ebd5fef1ef8d72117a7276b78c7a",
+                    )),
+                "{log}"
+            );
+            assert!(!log.contains("diff --git"), "{log}");
+        }
     }
 }
 
@@ -595,150 +687,18 @@ fn a_hand_back_within_the_policy_is_accepted() {
     );
 }
 
-/// Keep the legacy corpus's executable exceptions narrow through the CLI,
-/// not only the patch reader: existing executables may change or disappear.
-#[test]
-fn executable_patch_admission_through_collect_and_check() {
-    use std::os::unix::fs::PermissionsExt;
-
-    for (case, refusal) in [
-        ("edit", None),
-        ("delete", None),
-        ("add", Some("new symlink, submodule, executable")),
-        ("promote", Some("mode change")),
-        ("demote", Some("mode change")),
-    ] {
-        let run = Run::new();
-        let repo = run.path("repo");
-        std::fs::create_dir(&repo).unwrap();
-        let git = |args: &[&str]| {
-            let output = Command::new("git")
-                .current_dir(&repo)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_AUTHOR_NAME", "Test")
-                .env("GIT_AUTHOR_EMAIL", "test@example.test")
-                .env("GIT_COMMITTER_NAME", "Test")
-                .env("GIT_COMMITTER_EMAIL", "test@example.test")
-                .args([
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                    "-c",
-                    "commit.gpgsign=false",
-                ])
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{case} {args:?}: {output:?}");
-            String::from_utf8(output.stdout).unwrap()
-        };
-        git(&["init", "-q", "-b", "main"]);
-        git(&["config", "core.fileMode", "true"]);
-        let file = repo.join("run.sh");
-        std::fs::write(&file, "#!/bin/sh\nexit 0\n").unwrap();
-        let base_mode = if case == "promote" { 0o644 } else { 0o755 };
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(base_mode)).unwrap();
-        git(&["add", "."]);
-        git(&["commit", "-qm", "Base"]);
-        let base = git(&["rev-parse", "HEAD"]).trim().to_owned();
-        match case {
-            "edit" => std::fs::write(&file, "#!/bin/sh\nexit 1\n").unwrap(),
-            "delete" => std::fs::remove_file(&file).unwrap(),
-            "add" => {
-                let added = repo.join("new.sh");
-                std::fs::write(&added, "#!/bin/sh\nexit 0\n").unwrap();
-                std::fs::set_permissions(&added, std::fs::Permissions::from_mode(0o755)).unwrap();
-            }
-            "promote" | "demote" => {
-                let mode = if case == "promote" { 0o755 } else { 0o644 };
-                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
-            }
-            _ => unreachable!(),
-        }
-        git(&["add", "--all"]);
-        git(&["commit", "-qm", "Change"]);
-        let patch = git(&[
-            "format-patch",
-            "-1",
-            "--stdout",
-            "--no-signature",
-            &format!("--add-header=X-GH-AW-Base-Commit: {base}"),
-        ]);
-        std::fs::write(run.path("out/aw-agent-run-7.patch"), patch).unwrap();
-        let mut metadata: Value =
-            serde_json::from_slice(&std::fs::read(run.path("out/base.json")).unwrap()).unwrap();
-        metadata["commit"] = base.clone().into();
-        std::fs::write(run.path("out/base.json"), metadata.to_string()).unwrap();
-        let collected = run.path("collected.json");
-        let output = Command::new(BIN)
-            .args(["collect", "--policy"])
-            .arg(run.path("policy.json"))
-            .arg("--outputs")
-            .arg(run.path("out"))
-            .arg("--collected")
-            .arg(&collected)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{case}: {output:?}");
-        let output = run.check(&collected);
-        let verdict = run.verdict();
-        assert_eq!(
-            output.status.code(),
-            Some(i32::from(refusal.is_some())),
-            "{case}: {output:?}"
-        );
-        assert_eq!(verdict["ok"], refusal.is_none(), "{case}: {verdict}");
-        if let Some(reason) = refusal {
-            assert!(
-                verdict["errors"].to_string().contains(reason),
-                "{case}: {verdict}"
-            );
-            assert!(
-                String::from_utf8_lossy(&output.stderr).contains(reason),
-                "{case}: {output:?}"
-            );
-        } else {
-            assert_eq!(verdict["errors"], serde_json::json!([]));
-            assert_eq!(verdict["patch"]["files"], serde_json::json!(["run.sh"]));
-            assert_eq!(verdict["patch"]["base_commit"], base);
-            git(&["reset", "--hard", &base]);
-            git(&["am", run.path("out/aw-agent-run-7.patch").to_str().unwrap()]);
-            if case == "delete" {
-                assert!(!file.exists());
-                assert!(git(&["ls-files", "run.sh"]).is_empty());
-            } else {
-                assert_eq!(std::fs::read(&file).unwrap(), b"#!/bin/sh\nexit 1\n");
-                assert!(git(&["ls-files", "--stage", "run.sh"]).starts_with("100755 "));
-            }
-        }
-    }
-}
-
+/// Executables may be added, edited, deleted and made so or not, through
+/// the CLI, and `git am` then makes the tree the agent committed.
 #[test]
 fn executable_patch_modes_survive_collection_and_check() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    for (case, before, after, diagnostic) in [
-        ("edit", Some(0o755), Some(0o755), None),
-        ("delete", Some(0o755), None, None),
-        (
-            "create",
-            None,
-            Some(0o755),
-            Some("new symlink, submodule, executable"),
-        ),
-        (
-            "make executable",
-            Some(0o644),
-            Some(0o755),
-            Some("mode change"),
-        ),
-        (
-            "make nonexecutable",
-            Some(0o755),
-            Some(0o644),
-            Some("mode change"),
-        ),
+    for (case, before, after) in [
+        ("edit", Some(0o755), Some(0o755)),
+        ("delete", Some(0o755), None),
+        ("create", None, Some(0o755)),
+        ("make executable", Some(0o644), Some(0o755)),
+        ("make nonexecutable", Some(0o755), Some(0o644)),
     ] {
         let run = Run::new();
         let repo = run.path("repo");
@@ -803,35 +763,194 @@ fn executable_patch_modes_survive_collection_and_check() {
         let verdict = run.verdict();
         assert_eq!(
             checked.status.code(),
-            Some(i32::from(diagnostic.is_some())),
+            Some(0),
             "{case}: {checked:?}; {verdict}"
         );
-        assert_eq!(verdict["ok"], diagnostic.is_none(), "{case}: {verdict}");
-        if let Some(want) = diagnostic {
-            assert!(
-                String::from_utf8_lossy(&checked.stderr).contains(want),
-                "{case}: {checked:?}"
-            );
+        assert_eq!(verdict["ok"], true, "{case}: {verdict}");
+        assert_eq!(verdict["errors"], serde_json::json!([]));
+        assert_eq!(verdict["patch"]["files"], serde_json::json!(["run.sh"]));
+        assert_eq!(verdict["patch"]["base_commit"], base);
+        let expected_tree = git(&["rev-parse", "HEAD^{tree}"]);
+        git(&["reset", "--hard", &base]);
+        git(&[
+            "am",
+            "--quiet",
+            run.path("out/aw-agent-run-7.patch").to_str().unwrap(),
+        ]);
+        assert_eq!(git(&["rev-parse", "HEAD^{tree}"]), expected_tree, "{case}");
+    }
+}
+
+/// The corpus's patch-size boundaries, through serialized policy and the real
+/// collector/checker rather than only the patch reader. Keep the input fixed
+/// while moving each bound so the refusal cannot be attributed to a bad patch.
+#[test]
+fn collected_patches_obey_exact_byte_and_file_limits() {
+    use serde_json::json;
+
+    // The bounds parser requires at least 1024 bytes. Ordinary commit-message
+    // prose counts toward the budget just as the diff does.
+    let patch = std::fs::read_to_string(data("check/handback/aw-agent-run-7.patch"))
+        .unwrap()
+        .replacen(
+            "\n---\n",
+            &format!("\n{}\n\n---\n", "Context. ".repeat(128)),
+            1,
+        );
+    let bytes = patch.len();
+    // Within no caller limit, but its paths alone fill more than the
+    // report apply reads.
+    let wide = (0..18_000).fold(patch.clone(), |mut wide, n| {
+        let path = format!("wide/{}{n}", "x".repeat(240));
+        wide.push_str(&format!(
+            "diff --git a/{path} b/{path}\nnew file mode 100644\nindex 0000000..587be6b\n\
+             --- /dev/null\n+++ b/{path}\n@@ -0,0 +1 @@\n+x\n"
+        ));
+        wide
+    });
+    for (name, patch, max_bytes, max_files, refusal) in [
+        ("no caller limits", &patch, None, None, None),
+        ("bytes below limit", &patch, Some(bytes + 1), Some(2), None),
+        ("bytes at limit", &patch, Some(bytes), Some(2), None),
+        (
+            "bytes over limit",
+            &patch,
+            Some(bytes - 1),
+            None,
+            Some(format!("is {bytes} bytes, over {}", bytes - 1)),
+        ),
+        ("files below limit", &patch, Some(bytes + 1), Some(3), None),
+        ("files at limit", &patch, Some(bytes + 1), Some(2), None),
+        (
+            "files over limit",
+            &patch,
+            None,
+            Some(1),
+            Some("the patch touches 2 files, over 1".to_owned()),
+        ),
+        (
+            "report over its limit",
+            &wide,
+            None,
+            None,
+            Some(format!(
+                "the check report exceeds {} bytes",
+                safe_outputs::apply::MAX_REPORT_BYTES
+            )),
+        ),
+    ] {
+        let run = Run {
+            dir: tempfile::tempdir().unwrap(),
+        };
+        std::fs::create_dir(run.path("out")).unwrap();
+        std::fs::write(run.path("out/aw-agent-run-7.patch"), patch).unwrap();
+        std::fs::copy(
+            data("check/handback/outputs.jsonl"),
+            run.path("out/outputs.jsonl"),
+        )
+        .unwrap();
+        let mut base: Value =
+            serde_json::from_slice(&std::fs::read(data("check/handback/base.json")).unwrap())
+                .unwrap();
+        base["repo"] = json!("example/repo");
+        std::fs::write(run.path("out/base.json"), base.to_string()).unwrap();
+        let mut bounds =
+            "hosts = ['github.com']\nrepos = ['example/repo']\nbases = ['main']\nmax_outputs = 1\n"
+                .to_owned();
+        for (key, value) in [
+            ("max_patch_bytes", max_bytes),
+            ("max_patch_files", max_files),
+        ] {
+            if let Some(value) = value {
+                bounds.push_str(&format!("{key} = {value}\n"));
+            }
+        }
+        bounds.push_str("[github.outputs]\ncreate_pull_request = { max = 1 }\n");
+        std::fs::write(run.path("bounds.toml"), bounds).unwrap();
+        let policy = Command::new(BIN)
+            .args([
+                "policy",
+                "--repo",
+                "example/repo",
+                "--clone-url",
+                "https://github.com/example/repo",
+                "--base",
+                "main",
+                "--kind",
+                "branch",
+                "--outputs",
+                "create_pull_request",
+                "--max-outputs",
+                "1",
+                "--allow",
+            ])
+            .arg(run.path("bounds.toml"))
+            .output()
+            .unwrap();
+        assert_eq!(policy.status.code(), Some(0), "{name}: {policy:?}");
+        let serialized: Value = serde_json::from_slice(&policy.stdout).unwrap();
+        let pr = &serialized["safe_outputs"]["create_pull_request"];
+        assert_eq!(
+            serialized.get("max_patch_bytes").cloned(),
+            max_bytes.map(|n| json!(n)),
+            "{name}"
+        );
+        assert_eq!(
+            pr.get("max_patch_size").cloned(),
+            max_bytes.map(|n| json!(n / 1024)),
+            "{name}"
+        );
+        assert_eq!(
+            pr.get("max_patch_files").cloned(),
+            max_files.map(|n| json!(n)),
+            "{name}"
+        );
+        std::fs::write(run.path("policy.json"), policy.stdout).unwrap();
+        let collected = run.path("collected.json");
+        let ingest = Command::new(BIN)
+            .args(["collect", "--policy"])
+            .arg(run.path("policy.json"))
+            .arg("--outputs")
+            .arg(run.path("out"))
+            .arg("--collected")
+            .arg(&collected)
+            .output()
+            .unwrap();
+        assert_eq!(ingest.status.code(), Some(0), "{name}: {ingest:?}");
+        let checked = run.check(&collected);
+        let without_report = run.check_command(&collected).output().unwrap();
+        assert_eq!(without_report.status, checked.status, "{name}");
+        assert_eq!(without_report.stderr, checked.stderr, "{name}");
+        let verdict = run.verdict();
+        assert_eq!(
+            checked.status.code(),
+            Some(i32::from(refusal.is_some())),
+            "{name}: {checked:?}; {verdict}"
+        );
+        assert!(
+            std::fs::metadata(run.path("verdict.json")).unwrap().len()
+                < safe_outputs::apply::MAX_REPORT_BYTES,
+            "{name}"
+        );
+        assert_eq!(verdict["ok"], refusal.is_none(), "{name}: {verdict}");
+        if let Some(refusal) = refusal {
             assert!(
                 verdict["errors"]
                     .as_array()
                     .unwrap()
                     .iter()
-                    .any(|e| e.as_str().unwrap().contains(want)),
-                "{case}: {verdict}"
+                    .any(|error| error.as_str().unwrap().contains(&refusal)),
+                "{name}: {verdict}"
             );
         } else {
-            assert_eq!(verdict["errors"], serde_json::json!([]));
-            assert_eq!(verdict["patch"]["files"], serde_json::json!(["run.sh"]));
-            assert_eq!(verdict["patch"]["base_commit"], base);
-            let expected_tree = git(&["rev-parse", "HEAD^{tree}"]);
-            git(&["reset", "--hard", &base]);
-            git(&[
-                "am",
-                "--quiet",
-                run.path("out/aw-agent-run-7.patch").to_str().unwrap(),
-            ]);
-            assert_eq!(git(&["rev-parse", "HEAD^{tree}"]), expected_tree, "{case}");
+            assert_eq!(verdict["errors"], json!([]), "{name}: {verdict}");
+            assert_eq!(verdict["items"].as_array().unwrap().len(), 1, "{name}");
+            assert_eq!(verdict["patch"]["bytes"], json!(bytes), "{name}");
+            assert_eq!(
+                verdict["patch"]["files"],
+                json!(["src/lib.rs", "src/new.rs"]),
+                "{name}"
+            );
         }
     }
 }
@@ -1124,6 +1243,53 @@ fn public_base_evidence_cannot_complete_an_incomplete_key() {
                     .any(|error| { error.as_str().unwrap().contains("private key") }),
                 "{}",
                 run.verdict()
+            );
+        }
+    }
+}
+
+#[test]
+fn output_jsonl_obeys_the_exact_byte_limit() {
+    const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+
+    for size in [MAX_OUTPUT_BYTES - 1, MAX_OUTPUT_BYTES, MAX_OUTPUT_BYTES + 1] {
+        let run = Run::new();
+        let path = run.path("out/outputs.jsonl");
+        let mut bytes = std::fs::read(&path).unwrap();
+        // Pad the existing valid request, not its message or its item count:
+        // only the file byte limit should distinguish these hand-backs.
+        bytes.resize(size, b' ');
+        std::fs::write(&path, &bytes).unwrap();
+        let output = run.check(&data("check/collected.json"));
+        let accepted = size <= MAX_OUTPUT_BYTES;
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(!accepted)),
+            "{size}: {output:?}"
+        );
+        let verdict = run.verdict();
+        assert_eq!(verdict["ok"], accepted, "{size}: {verdict}");
+        if accepted {
+            assert_eq!(
+                verdict["items"].as_array().unwrap().len(),
+                1,
+                "{size}: {verdict}"
+            );
+            assert_eq!(
+                verdict["errors"],
+                serde_json::json!([]),
+                "{size}: {verdict}"
+            );
+        } else {
+            let diagnostic = format!("outputs.jsonl is {size} bytes, over {MAX_OUTPUT_BYTES}");
+            assert_eq!(
+                verdict["errors"],
+                serde_json::json!([diagnostic]),
+                "{verdict}"
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(&diagnostic),
+                "{output:?}"
             );
         }
     }

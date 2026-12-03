@@ -1,26 +1,37 @@
 //! `agentic-job apply` against a real Forgejo, where the unit tests of
 //! `apply::forgejo` have recorded answers: the API, its token scopes and
-//! the git push to a fork, as a release of the forge has them.
+//! the git push to a fork, as a release of the forge has them. Also the
+//! Forgejo caller's credential lint and its scripted producer and check
+//! steps, which end at check.
 //!
 //! Needs a fresh Forgejo at `AGENTIC_JOB_TEST_FORGEJO` (`http://127.0.0.1:3000`)
 //! running in the container `AGENTIC_JOB_TEST_FORGEJO_CONTAINER`, where
 //! `docker exec` makes its admin; a second run needs a new container.
-//! CI's `forgejo` job starts one and runs:
+//! The caller's dispatch through Forgejo Actions also needs Docker on the
+//! host and a `forgejo-runner` binary at `AGENTIC_JOB_TEST_FORGEJO_RUNNER`.
+//! CI's `forgejo` job provides them and runs:
 //!
 //! ```text
-//! cargo test --test forgejo -- --ignored --nocapture
+//! cargo test --locked --test forgejo -- --include-ignored --nocapture
 //! ```
 
 // Helpers outside a #[test] function are still test code.
 #![allow(clippy::unwrap_used)]
 
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
+use yaml_rust2::{Yaml, YamlLoader};
 
 const BIN: &str = env!("CARGO_BIN_EXE_agentic-job");
 
@@ -30,6 +41,16 @@ use support::{PROXY_VARS, assert_success, checked_items};
 
 const SERVER_VAR: &str = "AGENTIC_JOB_TEST_FORGEJO";
 const CONTAINER_VAR: &str = "AGENTIC_JOB_TEST_FORGEJO_CONTAINER";
+const RUNNER_VAR: &str = "AGENTIC_JOB_TEST_FORGEJO_RUNNER";
+
+/// A second fresh server, with authorized integrations (Forgejo 17 and
+/// later), its container, and a forgejo-runner binary to serve its Actions
+/// jobs on this host.
+const OIDC_SERVER_VAR: &str = "AGENTIC_JOB_TEST_FORGEJO_OIDC";
+const OIDC_CONTAINER_VAR: &str = "AGENTIC_JOB_TEST_FORGEJO_OIDC_CONTAINER";
+
+/// How long a dispatched run has to finish.
+const RUN_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// How long a starting server has to answer its health check.
 const STARTUP: Duration = Duration::from_secs(120);
@@ -46,6 +67,639 @@ const SCOPES: &[&str] = &["write:repository", "write:issue"];
 const NAME: &str = "target";
 const RUN_URL: &str = "https://ci.example/runs/1";
 
+fn dispatch_source() -> String {
+    std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workflow/forgejo/dispatch.yml"),
+    )
+    .unwrap()
+}
+
+fn dispatch(source: &str) -> Yaml {
+    let mut docs = YamlLoader::load_from_str(source).unwrap();
+    assert_eq!(docs.len(), 1);
+    docs.remove(0)
+}
+
+fn step<'a>(doc: &'a Yaml, job: &str, id: &str) -> &'a Yaml {
+    doc["jobs"][job]["steps"]
+        .as_vec()
+        .unwrap()
+        .iter()
+        .find(|step| step["id"].as_str() == Some(id))
+        .unwrap()
+}
+
+/// What step ID of the caller's JOB wrote to `FORGEJO_OUTPUT`, by name.
+type Outputs = HashMap<String, String>;
+
+/// Runs step ID of JOB as a runner would, in the job's own TEMP, with
+/// ENV over the caller's environment, and no proxy, job token or role
+/// bindings. The checkout's binary is not on `PATH`: the job runs the one
+/// its install step placed in TEMP.
+fn run_step(
+    doc: &Yaml,
+    job: &str,
+    id: &str,
+    temp: &Path,
+    env: &[(&str, String)],
+) -> (Output, Outputs) {
+    let file = temp.join(format!("{id}.output"));
+    std::fs::write(&file, "").unwrap();
+    let mut command = Command::new("bash");
+    for name in PROXY_VARS {
+        command.env_remove(name);
+    }
+    let output = command
+        .args([
+            "-eo",
+            "pipefail",
+            "-c",
+            step(doc, job, id)["run"].as_str().unwrap(),
+        ])
+        .env_remove("FORGEJO_TOKEN")
+        .env_remove("APPLY_ROLE_BINDINGS")
+        .env_remove("AGENT_RETAIN_DIR")
+        .env_remove("AGENT_BOUNDS_SHA256")
+        .env("RUNNER_TEMP", temp)
+        .env("FORGEJO_OUTPUT", &file)
+        .envs(env.iter().map(|(name, value)| (name, value)))
+        .output()
+        .unwrap();
+    let outputs: Outputs = std::fs::read_to_string(&file)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let (name, value) = line.split_once('=').unwrap();
+            (name.to_owned(), value.to_owned())
+        })
+        .collect();
+    // The runner logs each output unless the step masked it first.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for (name, value) in &outputs {
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line == format!("::add-mask::{value}")),
+            "{id} does not mask {name}"
+        );
+    }
+    (output, outputs)
+}
+
+/// ENV as [`run_step`] takes it.
+fn borrowed(env: &[(String, String)]) -> Vec<(&str, String)> {
+    env.iter()
+        .map(|(name, value)| (name.as_str(), value.clone()))
+        .collect()
+}
+
+/// The environment of step ID of JOB that names the outputs of the job it
+/// needs, resolved through that job's `outputs` to what its step wrote,
+/// in WRITTEN by step ID: the hand-off as the workflow wires it.
+fn needs_env(
+    doc: &Yaml,
+    job: &str,
+    id: &str,
+    written: &HashMap<String, Outputs>,
+) -> Vec<(String, String)> {
+    let needs = regex::Regex::new(r"^\$\{\{ needs\.([a-z]+)\.outputs\.([a-z]+) \}\}$").unwrap();
+    let steps = regex::Regex::new(r"^\$\{\{ steps\.([a-z]+)\.outputs\.([a-z]+) \}\}$").unwrap();
+    let mut env = Vec::new();
+    for (name, value) in step(doc, job, id)["env"].as_hash().into_iter().flatten() {
+        let Some(needed) = needs.captures(value.as_str().unwrap()) else {
+            continue;
+        };
+        assert_eq!(doc["jobs"][job]["needs"].as_str(), Some(&needed[1]));
+        let source = doc["jobs"][&needed[1]]["outputs"][&needed[2]]
+            .as_str()
+            .unwrap();
+        let source = steps.captures(source).unwrap();
+        assert!(step(doc, &needed[1], &source[1])["run"].as_str().is_some());
+        let value = written
+            .get(&source[1])
+            .and_then(|outputs| outputs.get(&source[2]))
+            .unwrap_or_else(|| {
+                panic!(
+                    "{job} needs {} that {} did not write",
+                    &source[2], &source[1]
+                )
+            });
+        env.push((name.as_str().unwrap().to_owned(), value.clone()));
+    }
+    env
+}
+
+/// Reject explicit publishing credentials wherever they are wired: a
+/// tripwire for wiring one in, not a test of what a job can reach. The
+/// automatic job token is separate and is not a publication credential.
+fn no_publishing_credentials(node: &Yaml, credential: &regex::Regex) -> bool {
+    match node {
+        Yaml::Hash(map) => map.iter().all(|(key, value)| {
+            no_publishing_credentials(key, credential)
+                && no_publishing_credentials(value, credential)
+        }),
+        Yaml::Array(items) => items
+            .iter()
+            .all(|node| no_publishing_credentials(node, credential)),
+        Yaml::String(text) => !credential.is_match(text),
+        _ => true,
+    }
+}
+
+/// Only the publish job may request an OIDC token, and it hands apply that
+/// token alone; [`dispatch_publishes_only_from_its_publish_job`] tests what
+/// the jobs can reach.
+#[test]
+fn forgejo_dispatch_places_the_publishing_credential() {
+    let source = dispatch_source();
+    let doc = dispatch(&source);
+    // Any token spelling, `.token` aliases of the automatic one included.
+    let credential =
+        regex::Regex::new(r"(?i)\bsecrets\b|token|openid|\bforgejo_apply_runner\b").unwrap();
+    for (key, value) in doc.as_hash().unwrap() {
+        if key.as_str() != Some("jobs") {
+            assert!(no_publishing_credentials(value, &credential), "{key:?}");
+        }
+    }
+    let jobs: Vec<&str> = doc["jobs"]
+        .as_hash()
+        .unwrap()
+        .keys()
+        .map(|job| job.as_str().unwrap())
+        .collect();
+    assert_eq!(jobs, ["produce", "check", "publish"]);
+    for job in ["produce", "check"] {
+        let job = &doc["jobs"][job];
+        assert!(no_publishing_credentials(job, &credential));
+        assert!(job["if"].is_badvalue());
+        assert!(job["continue-on-error"].is_badvalue());
+    }
+    let publish = &doc["jobs"]["publish"];
+    assert_eq!(publish["enable-openid-connect"].as_bool(), Some(true));
+    // Off by default: on only once the caller names its integration.
+    assert_eq!(
+        publish["if"].as_str(),
+        Some("${{ vars.TRIAL_PUBLISH_AUDIENCE != '' }}")
+    );
+    assert!(publish["continue-on-error"].is_badvalue());
+    let other = regex::Regex::new(r"(?i)\bsecrets\b|\.token\b|\bforgejo_apply_runner\b").unwrap();
+    assert!(no_publishing_credentials(publish, &other));
+    // The runner sets FORGEJO_TOKEN to the automatic token in every job.
+    let script = step(&doc, "publish", "publish")["run"].as_str().unwrap();
+    assert!(script.contains("FORGEJO_TOKEN=\"$id_token\" \"$RUNNER_TEMP/bin/agentic-job\" apply "));
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, bytes)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The jobs of the trial, each of which installs `agentic-job`.
+const JOBS: [&str; 3] = ["produce", "check", "publish"];
+
+/// A `PATH` with the tools the install step needs, as on a stock image
+/// that supplies no `agentic-job`.
+const STOCK_PATH: &str = "/usr/bin:/bin";
+
+/// Runs JOB's install step into `runner_temp`, from there, on a stock
+/// image, with `overrides` in place of its own environment where given.
+fn install(doc: &Yaml, job: &str, runner_temp: &Path, overrides: &[(&str, &str)]) -> Output {
+    let step = step(doc, job, "install");
+    let mut command = Command::new("bash");
+    command
+        .args(["-eo", "pipefail", "-c", step["run"].as_str().unwrap()])
+        .current_dir(runner_temp)
+        .env("RUNNER_TEMP", runner_temp)
+        .env("PATH", STOCK_PATH);
+    for (name, value) in step["env"].as_hash().unwrap() {
+        command.env(name.as_str().unwrap(), value.as_str().unwrap());
+    }
+    command.envs(overrides.iter().copied());
+    command.output().unwrap()
+}
+
+/// What a mirror serving the checkout's binary at `url` sets in place of
+/// the release's URL, digest and size cap. A debug build is larger than
+/// the cap allows a release.
+fn checkout_mirror(url: &str) -> [(&'static str, String); 3] {
+    let bin = std::fs::read(BIN).unwrap();
+    [
+        ("AGENTIC_JOB_URL", url.to_owned()),
+        ("AGENTIC_JOB_SHA256", sha256_hex(&bin)),
+        ("MAX_BYTES", bin.len().to_string()),
+    ]
+}
+
+/// Installs the checkout's binary through JOB's install step, as a mirror
+/// would serve a release.
+fn install_checkout_binary(doc: &Yaml, job: &str, runner_temp: &Path) {
+    let mirror = checkout_mirror(&format!("file://{BIN}"));
+    let overrides: Vec<(&str, &str)> = mirror
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect();
+    let output = install(doc, job, runner_temp, &overrides);
+    assert_success("install", &output);
+    assert_downloaded(runner_temp);
+}
+
+/// Asserts that the install step into `runner_temp` downloaded its
+/// binary rather than linking an image's.
+fn assert_downloaded(runner_temp: &Path) {
+    let installed = runner_temp.join("bin/agentic-job");
+    let meta = std::fs::symlink_metadata(&installed).unwrap();
+    assert!(meta.is_file(), "{installed:?}: {meta:?}");
+}
+
+/// The workflow as a caller mirroring the checkout's binary at `url`
+/// commits it.
+fn mirrored_dispatch_source(url: &str) -> String {
+    let mut source = dispatch_source();
+    for (name, value) in checkout_mirror(url) {
+        let pinned = regex::Regex::new(&format!("(?m)^( +{name}: ).*$")).unwrap();
+        assert_eq!(pinned.find_iter(&source).count(), JOBS.len(), "{name}");
+        source = pinned
+            .replace_all(&source, format!("${{1}}'{value}'"))
+            .into_owned();
+    }
+    let doc = dispatch(&source);
+    for job in JOBS {
+        assert_eq!(
+            step(&doc, job, "install")["env"]["AGENTIC_JOB_URL"].as_str(),
+            Some(url)
+        );
+    }
+    source
+}
+
+#[test]
+fn forgejo_dispatch_installs_only_the_pinned_binary() {
+    let doc = dispatch(&dispatch_source());
+    // Every job installs the same release, so one pin moves them all.
+    let produce = step(&doc, "produce", "install");
+    for job in JOBS {
+        let install = step(&doc, job, "install");
+        assert_eq!(install["env"], produce["env"], "{job}");
+        assert_eq!(install["run"], produce["run"], "{job}");
+    }
+    let pinned = produce["env"]["AGENTIC_JOB_SHA256"].as_str().unwrap();
+    assert!(
+        regex::Regex::new("^[0-9a-f]{64}$")
+            .unwrap()
+            .is_match(pinned)
+    );
+    let temp = tempfile::tempdir().unwrap();
+    // A mirror the workflow names installs without overrides.
+    let mirrored = dispatch(&mirrored_dispatch_source(&format!("file://{BIN}")));
+    let mirror = temp.path().join("mirror");
+    std::fs::create_dir(&mirror).unwrap();
+    assert_success("mirror", &install(&mirrored, "publish", &mirror, &[]));
+    assert_downloaded(&mirror);
+    let impostor = temp.path().join("impostor");
+    std::fs::write(&impostor, "#!/bin/sh\n").unwrap();
+    let impostor_url = format!("file://{}", impostor.display());
+    // An image's own binary is used as it is, without a download, whether
+    // PATH names its directory absolutely or relative to the step's.
+    for case in ["absolute", "relative"] {
+        let linked = temp.path().join(case);
+        let image = linked.join("image");
+        std::fs::create_dir_all(&image).unwrap();
+        let image_bin = image.join("agentic-job");
+        std::fs::write(&image_bin, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&image_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let entry = match case {
+            "absolute" => image.display().to_string(),
+            _ => "image".to_owned(),
+        };
+        let image_path = format!("{entry}:{STOCK_PATH}");
+        let output = install(
+            &doc,
+            "check",
+            &linked,
+            &[("PATH", &image_path), ("AGENTIC_JOB_URL", &impostor_url)],
+        );
+        assert_success(case, &output);
+        let installed = linked.join("bin/agentic-job");
+        assert_eq!(std::fs::read_link(&installed).unwrap(), image_bin, "{case}");
+        assert!(!linked.join("bin/download").exists(), "{case}");
+        // Later steps run it from elsewhere.
+        assert_success(case, &Command::new(&installed).output().unwrap());
+    }
+    let bin_url = format!("file://{BIN}");
+    let bin_digest = sha256_hex(&std::fs::read(BIN).unwrap());
+    type Overrides<'a> = &'a [(&'a str, &'a str)];
+    let cases: [(&str, Overrides, &str); 2] = [
+        (
+            "wrong digest",
+            &[("AGENTIC_JOB_URL", &impostor_url)],
+            "is not the pinned agentic-job",
+        ),
+        (
+            "over the size cap",
+            &[
+                ("AGENTIC_JOB_URL", &bin_url),
+                ("AGENTIC_JOB_SHA256", &bin_digest),
+                ("MAX_BYTES", "1024"),
+            ],
+            "Exceeded the maximum allowed file size",
+        ),
+    ];
+    for (case, overrides, message) in cases {
+        let runner_temp = temp.path().join(case.replace(' ', "-"));
+        std::fs::create_dir(&runner_temp).unwrap();
+        let output = install(&doc, "produce", &runner_temp, overrides);
+        assert!(!output.status.success(), "{case}: {output:?}");
+        let said = [&output.stdout, &output.stderr].map(|out| String::from_utf8_lossy(out));
+        assert!(
+            said.iter().any(|s| s.contains(message)),
+            "{case}: {output:?}"
+        );
+        let bin = runner_temp.join("bin");
+        assert!(!bin.join("agentic-job").exists(), "{case}");
+        // Never made executable.
+        if let Ok(meta) = std::fs::metadata(bin.join("download")) {
+            assert_eq!(meta.permissions().mode() & 0o111, 0, "{case}");
+        }
+    }
+}
+
+/// Writes bounds without a byte limit under TEMP, pinned by the runner's
+/// configuration; their path and the environment the trial's jobs see.
+fn trial_without_a_byte_limit(temp: &Path) -> (PathBuf, Vec<(&'static str, String)>) {
+    let bounds = temp.join("bounds.toml");
+    std::fs::write(
+        &bounds,
+        r#"hosts = ["forge.example"]
+repos = ["example/target"]
+bases = ["main"]
+max_outputs = 1
+max_patch_files = 1
+
+[forgejo]
+push_repo = "bot/target"
+
+[forgejo.outputs]
+create_pull_request = { max = 1 }
+"#,
+    )
+    .unwrap();
+    let bounds_digest = sha256_hex(&std::fs::read(&bounds).unwrap());
+    // Stub only the remote base lookup; policy, collect and check use the
+    // binary the install step placed.
+    let stub = temp.join("stub");
+    std::fs::create_dir(&stub).unwrap();
+    let git = stub.join("git");
+    std::fs::write(&git, "#!/bin/sh\nprintf '%040d\\trefs/heads/main\\n' 1\n").unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let path =
+        std::env::join_paths([stub].into_iter().chain(std::env::split_paths(&path))).unwrap();
+    let env = vec![
+        ("PATH", path.into_string().unwrap()),
+        ("AGENT_BOUNDS", bounds.to_str().unwrap().to_owned()),
+        ("AGENT_BOUNDS_SHA256", bounds_digest),
+        ("FORGEJO_URL", "https://forge.example".to_owned()),
+        ("TARGET_REPO", "example/target".to_owned()),
+        ("TARGET_BASE", "main".to_owned()),
+        ("FORGEJO_RUN_ID", "451".to_owned()),
+        ("FORGEJO_REPOSITORY", "example/dispatch".to_owned()),
+        ("SCRIPTED", "true".to_owned()),
+        ("KIND", "implement".to_owned()),
+        ("DEFAULT_BRANCH", "main".to_owned()),
+        ("FORGEJO_REF", "refs/heads/main".to_owned()),
+    ];
+    (bounds, env)
+}
+
+/// What the trial's produce and check steps wrote and logged, by step ID,
+/// run with ENV in PRODUCE and CHECK, where each job's install step ran;
+/// asserts that check accepted one draft.
+fn accepted_trial(
+    doc: &Yaml,
+    env: &[(&str, String)],
+    produce: &Path,
+    check: &Path,
+) -> (HashMap<String, Outputs>, HashMap<&'static str, Vec<u8>>) {
+    let mut written = HashMap::new();
+    let mut logs = HashMap::new();
+    for (job, id, temp) in [
+        ("produce", "admit", produce),
+        ("produce", "produce", produce),
+        ("check", "verify", check),
+    ] {
+        let needed = needs_env(doc, job, id, &written);
+        let mut env = env.to_vec();
+        env.extend(borrowed(&needed));
+        let (output, outputs) = run_step(doc, job, id, temp, &env);
+        assert_success(id, &output);
+        written.insert(id.to_owned(), outputs);
+        logs.insert(id, output.stdout);
+    }
+    let checked = check.join("checked");
+    let report: Value =
+        serde_json::from_slice(&std::fs::read(checked.join("report.json")).unwrap()).unwrap();
+    assert_eq!(report["ok"], true, "{report}");
+    assert_eq!(report["items"][0]["draft"], true, "{report}");
+    assert!(checked.join("aw-agent-run-451.patch").is_file());
+    (written, logs)
+}
+
+/// The workflow as shipped, with its pinned release fetched from where it
+/// names, accepts bounds the release supports.
+#[test]
+#[ignore = "downloads the pinned release; CI's forgejo job runs it"]
+fn forgejo_dispatch_pinned_release_accepts_bounds() {
+    let doc = dispatch(&dispatch_source());
+    let temp = tempfile::tempdir().unwrap();
+    let (_, env) = trial_without_a_byte_limit(temp.path());
+    let produce = temp.path().join("produce");
+    let check = temp.path().join("check");
+    for (job, temp) in [("produce", &produce), ("check", &check)] {
+        std::fs::create_dir(temp).unwrap();
+        assert_success("install", &install(&doc, job, temp, &[]));
+        assert_downloaded(temp);
+    }
+    accepted_trial(&doc, &env, &produce, &check);
+}
+
+#[test]
+fn forgejo_dispatch_accepts_bounds_without_a_byte_limit() {
+    let doc = dispatch(&dispatch_source());
+    let temp = tempfile::tempdir().unwrap();
+    let (bounds, env) = trial_without_a_byte_limit(temp.path());
+    // Each job has a temporary directory of its own.
+    let produce = temp.path().join("produce");
+    let check = temp.path().join("check");
+    for (job, temp) in [("produce", &produce), ("check", &check)] {
+        std::fs::create_dir(temp).unwrap();
+        install_checkout_binary(&doc, job, temp);
+    }
+
+    // The pin holds for the file `policy` reads, whatever path names it:
+    // other valid bounds at a newline-suffixed name are refused.
+    let mut other = bounds.clone().into_os_string();
+    other.push("\n");
+    let other = PathBuf::from(other);
+    let widened = std::fs::read_to_string(&bounds)
+        .unwrap()
+        .replace("max_outputs = 1", "max_outputs = 2");
+    std::fs::write(&other, widened).unwrap();
+    let mut redirected = env.to_vec();
+    redirected.push(("AGENT_BOUNDS", other.to_str().unwrap().to_owned()));
+    let (refused, _) = run_step(&doc, "produce", "produce", &produce, &redirected);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("not the pinned"),
+        "{refused:?}"
+    );
+    assert!(!produce.join("handback").exists(), "{refused:?}");
+
+    let (written, logs) = accepted_trial(&doc, &env, &produce, &check);
+    let checked = check.join("checked");
+
+    // Retention is off unless the runner names a directory.
+    let run = |id: &str, retain: Option<&Path>| {
+        let mut env = env.to_vec();
+        env.extend(retain.map(|retain| ("AGENT_RETAIN_DIR", retain.to_str().unwrap().to_owned())));
+        run_step(&doc, "check", id, &check, &env).0
+    };
+    let retain = temp.path().join("retain");
+    let unset = run("retain", None);
+    assert_success("retain unset", &unset);
+    assert!(unset.stdout.is_empty(), "{unset:?}");
+    std::fs::create_dir(&retain).unwrap();
+    for bad in [Path::new("retain"), &temp.path().join("missing")] {
+        let refused = run("retain", Some(bad));
+        assert!(!refused.status.success(), "{bad:?}: {refused:?}");
+    }
+    assert_success("retain", &run("retain", Some(&retain)));
+    let retained = retain.join("run-451");
+    let mut names: Vec<_> = std::fs::read_dir(&retained)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["aw-agent-run-451.patch", "report.json"]);
+    for name in &names {
+        assert_eq!(
+            std::fs::read(retained.join(name)).unwrap(),
+            std::fs::read(checked.join(name)).unwrap(),
+            "{name}"
+        );
+    }
+    // The retained patch is the one whose digest check logged.
+    let digest: String = ring::digest::digest(
+        &ring::digest::SHA256,
+        &std::fs::read(retained.join("aw-agent-run-451.patch")).unwrap(),
+    )
+    .as_ref()
+    .iter()
+    .map(|b| format!("{b:02x}"))
+    .collect();
+    let log = String::from_utf8_lossy(&logs["verify"]);
+    assert!(
+        log.lines()
+            .any(|line| line == format!("- patch `aw-agent-run-451.patch` digest: sha256:{digest}")),
+        "{log}"
+    );
+    // A later run with the same ID never overwrites what was kept.
+    std::fs::write(retained.join("report.json"), "kept").unwrap();
+    let refused = run("retain", Some(&retain));
+    assert!(!refused.status.success(), "{refused:?}");
+    assert_eq!(
+        std::fs::read_to_string(retained.join("report.json")).unwrap(),
+        "kept"
+    );
+    assert_eq!(std::fs::read_dir(&retain).unwrap().count(), 1);
+
+    // The check job hands the publisher what it checked, byte for byte.
+    for (name, file) in [
+        ("policy", "policy.json"),
+        ("report", "report.json"),
+        ("patch", "aw-agent-run-451.patch"),
+    ] {
+        assert_eq!(
+            STANDARD.decode(&written["verify"][name]).unwrap(),
+            std::fs::read(checked.join(file)).unwrap(),
+            "{name}"
+        );
+    }
+
+    // The publisher sends its tokens to the issuing Forgejo alone, never
+    // to the clone address, which bounds may admit over plain HTTP.
+    let (clone, cloned) = listener(None);
+    let (issuer, issued) = listener(Some(r#"{"value":"inert-marker"}"#));
+    let internal = "http://forge.internal:3000".to_owned();
+    let needed = needs_env(&doc, "publish", "publish", &written);
+    for (server, request, published) in [
+        (&internal, &issuer, false),
+        (&issuer, &clone, false),
+        (&issuer, &issuer, true),
+    ] {
+        let publish = temp.path().join("publish");
+        std::fs::create_dir(&publish).unwrap();
+        install_checkout_binary(&doc, "publish", &publish);
+        let mut env = env.to_vec();
+        env.extend(borrowed(&needed));
+        env.extend([
+            ("FORGEJO_URL", clone.clone()),
+            ("FORGEJO_SERVER_URL", server.clone()),
+            (
+                "ACTIONS_ID_TOKEN_REQUEST_URL",
+                format!("{request}/api/actions/idtoken?api-version=2.0"),
+            ),
+            ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "inert-request".to_owned()),
+            ("AUDIENCE", "inert-audience".to_owned()),
+            ("FORGEJO_RUN_NUMBER", "1".to_owned()),
+        ]);
+        let before = issued.load(Ordering::SeqCst);
+        let (output, _) = run_step(&doc, "publish", "publish", &publish, &env);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // Past the gate, apply fails on the mock's answers.
+        assert!(!output.status.success(), "{server} {request}: {stdout}");
+        assert_eq!(
+            stdout.contains("::error::Publishing needs"),
+            !published,
+            "{server} {request}: {stdout}"
+        );
+        assert_eq!(issued.load(Ordering::SeqCst) > before, published);
+        std::fs::remove_dir_all(&publish).unwrap();
+    }
+    assert_eq!(cloned.load(Ordering::SeqCst), 0);
+}
+
+/// A loopback HTTP server that counts its connections and answers each
+/// request with ANSWER as JSON, or closes it unanswered; its URL and count.
+fn listener(answer: Option<&'static str>) -> (String, Arc<AtomicUsize>) {
+    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", socket.local_addr().unwrap());
+    let count = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&count);
+    std::thread::spawn(move || {
+        for mut stream in socket.incoming().map_while(Result::ok) {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let Some(answer) = answer else { continue };
+            let mut request = Vec::new();
+            let mut buf = [0; 4096];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => request.extend_from_slice(&buf[..n]),
+                }
+            }
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                answer.len()
+            );
+        }
+    });
+    (url, count)
+}
+
 /// One user's way in to the API.
 enum Auth<'a> {
     Basic(&'a str),
@@ -54,10 +708,20 @@ enum Auth<'a> {
 
 struct Forge {
     server: String,
+    container: String,
     http: ureq::Agent,
 }
 
 impl Forge {
+    /// Runs the server's own CLI with ARGS, as its user, not root.
+    fn cli(&self, args: &[&str]) -> Output {
+        Command::new("docker")
+            .args(["exec", "--user", "git", &self.container, "forgejo"])
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
     /// Sends METHOD to PATH under the API, with BODY, and returns the
     /// status and the JSON answer.
     fn call(&self, auth: &Auth, method: &str, path: &str, body: Option<&Value>) -> (u16, Value) {
@@ -81,6 +745,12 @@ impl Forge {
             ("POST", Some(body)) => self
                 .http
                 .post(&url)
+                .header("authorization", &authorization)
+                .header("content-type", "application/json")
+                .send(body.to_string().as_bytes()),
+            ("PATCH", Some(body)) => self
+                .http
+                .patch(&url)
                 .header("authorization", &authorization)
                 .header("content-type", "application/json")
                 .send(body.to_string().as_bytes()),
@@ -108,18 +778,31 @@ impl Forge {
     }
 }
 
-/// A server that answers, with its admin made.
+fn var(name: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"))
+}
+
+/// The LTS server, answering, with its admin made.
 fn forge() -> Forge {
-    let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
-    let server = var(SERVER_VAR).trim_end_matches('/').to_owned();
-    let container = var(CONTAINER_VAR);
+    forge_at(SERVER_VAR, CONTAINER_VAR)
+}
+
+/// The server at the address in SERVER, running in the container named in
+/// CONTAINER, answering, with its admin made.
+fn forge_at(server: &str, container: &str) -> Forge {
+    let server = var(server).trim_end_matches('/').to_owned();
+    let container = var(container);
     let http = ureq::Agent::config_builder()
         .proxy(None)
         .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(30)))
         .build()
         .into();
-    let forge = Forge { server, http };
+    let forge = Forge {
+        server,
+        container,
+        http,
+    };
     let start = Instant::now();
     loop {
         let healthy = forge
@@ -137,19 +820,20 @@ fn forge() -> Forge {
         );
         std::thread::sleep(Duration::from_secs(2));
     }
-    // The API makes no first admin; the server's own CLI does, as its
-    // user, not root.
-    let output = Command::new("docker")
-        .args(["exec", "--user", "git", &container])
-        .args(["forgejo", "admin", "user", "create", "--admin"])
-        .args(["--username", ADMIN, "--password", PASSWORD])
-        .args([
-            "--email",
-            "admin@example.org",
-            "--must-change-password=false",
-        ])
-        .output()
-        .unwrap();
+    // The API makes no first admin; the server's own CLI does.
+    let output = forge.cli(&[
+        "admin",
+        "user",
+        "create",
+        "--admin",
+        "--username",
+        ADMIN,
+        "--password",
+        PASSWORD,
+        "--email",
+        "admin@example.org",
+        "--must-change-password=false",
+    ]);
     assert_success("forgejo admin user create", &output);
     forge
 }
@@ -170,11 +854,20 @@ remove_labels = { max = 2, allowed = ["bug", "area/apply"], blocked = ["status/p
 /// What `policy` writes in DIR as NAME for this server's target, from
 /// bounds that name the bot's fork and allow OUTPUTS.
 fn policy(forge: &Forge, dir: &Path, name: &str, outputs: &str) -> PathBuf {
-    let authority = forge.server.strip_prefix("http://").unwrap();
+    policy_at(&forge.server, dir, name, outputs)
+}
+
+/// [`policy`] for the target at SERVER, whose bounds have `allow_http`
+/// only for an `http://` SERVER.
+fn policy_at(server: &str, dir: &Path, name: &str, outputs: &str) -> PathBuf {
+    let (authority, allow_http) = match server.strip_prefix("http://") {
+        Some(authority) => (authority, format!("allow_http = [\"{authority}\"]")),
+        None => (server.strip_prefix("https://").unwrap(), String::new()),
+    };
     let bounds = format!(
         r#"
 hosts = ["{authority}"]
-allow_http = ["{authority}"]
+{allow_http}
 repos = ["{ADMIN}/{NAME}"]
 bases = ["main"]
 max_outputs = 2
@@ -199,7 +892,7 @@ push_repo = "{BOT}/{NAME}"
         .arg("--allow")
         .arg(&allow)
         .args(["--repo", &format!("{ADMIN}/{NAME}")])
-        .args(["--clone-url", &format!("{}/{ADMIN}/{NAME}", forge.server)])
+        .args(["--clone-url", &format!("{server}/{ADMIN}/{NAME}")])
         .args(["--base", "main", "--kind", "branch"])
         .args(["--outputs", &types.join(",")])
         .args(["--max-outputs", "max"])
@@ -209,6 +902,88 @@ push_repo = "{BOT}/{NAME}"
     let path = dir.join(format!("{name}.json"));
     std::fs::write(&path, &output.stdout).unwrap();
     path
+}
+
+/// An HTTPS front for the forge on loopback, whose certificate only the
+/// file `ca` makes git trust: the service itself speaks plain HTTP.
+struct Https {
+    url: String,
+    ca: PathBuf,
+    /// Relays connections until it is dropped.
+    _runtime: tokio::runtime::Runtime,
+}
+
+fn https_front(forge: &Forge, dir: &Path) -> Https {
+    use tokio_rustls::rustls::{self, pki_types};
+    let key = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
+    let ca = dir.join("front.pem");
+    std::fs::write(&ca, key.cert.pem()).unwrap();
+    let private = pki_types::PrivatePkcs8KeyDer::from(key.signing_key.serialize_der());
+    let config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![key.cert.der().clone()], private.into())
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+    let upstream = forge.server.strip_prefix("http://").unwrap().to_owned();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let url = format!("https://{}", listener.local_addr().unwrap());
+    runtime.spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let (acceptor, upstream) = (acceptor.clone(), upstream.clone());
+            tokio::spawn(async move {
+                let (Ok(mut client), Ok(mut server)) = (
+                    acceptor.accept(client).await,
+                    tokio::net::TcpStream::connect(&upstream).await,
+                ) else {
+                    return;
+                };
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+            });
+        }
+    });
+    Https {
+        url,
+        ca,
+        _runtime: runtime,
+    }
+}
+
+/// The target's clone as `run` makes it, over HTTPS from bounds without
+/// `allow_http`: the path a forge with a TLS name takes, which the
+/// plain-HTTP service alone does not exercise. It must start at BASE.
+fn https_clone(forge: &Forge, dir: &Path, base: &str) {
+    let front = https_front(forge, dir);
+    let path = policy_at(&front.url, dir, "https", PUBLISHING);
+    let policy: agentic_job::policy::Policy =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(policy.allow_http.is_empty(), "{:?}", policy.allow_http);
+    let checkout = dir.join("https-clone");
+    let args = agentic_job::run::clone::target_clone_args(&policy, checkout.to_str().unwrap(), &[])
+        .unwrap();
+    assert!(args.contains(&"protocol.https.allow=always".to_owned()));
+    assert!(!args.iter().any(|arg| arg.starts_with("protocol.http.")));
+    let mut command = Command::new(&args[0]);
+    for name in PROXY_VARS {
+        command.env_remove(name);
+    }
+    let output = command
+        .args(&args[1..])
+        .env("GIT_SSL_CAINFO", &front.ca)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .unwrap();
+    assert_success("git clone over https", &output);
+    let head = Command::new("git")
+        .arg("-C")
+        .arg(&checkout)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    assert_success("git rev-parse", &head);
+    assert_eq!(String::from_utf8(head.stdout).unwrap().trim(), base);
 }
 
 /// A checked upload in DIR, as check's job leaves it: a comment, and a
@@ -484,6 +1259,429 @@ fn branches(forge: &Forge, auth: &Auth, repo: &str) -> Vec<String> {
     names
 }
 
+/// Execute the trial's produce and check scripts outside Actions, where
+/// the producer reads the base and the checker refuses what bounds do.
+fn scripted_dispatch(forge: &Forge, dir: &Path) {
+    let target = format!("{ADMIN}/{NAME}");
+    let doc = dispatch(&dispatch_source());
+    // Each job has a temporary directory of its own.
+    let temp = dir.join("produce");
+    let check = dir.join("check");
+    std::fs::create_dir(&temp).unwrap();
+    install_checkout_binary(&doc, "produce", &temp);
+
+    let caller = [
+        ("FORGEJO_URL", forge.server.clone()),
+        (
+            "AGENT_BOUNDS",
+            dir.join("publishing.toml").to_str().unwrap().to_owned(),
+        ),
+        ("TARGET_REPO", target.clone()),
+        ("TARGET_BASE", "main".to_owned()),
+        ("FORGEJO_RUN_ID", "450".to_owned()),
+        ("FORGEJO_REPOSITORY", "example/dispatch".to_owned()),
+    ];
+    let with = |extra: &[(&str, String)]| -> Vec<(String, String)> {
+        caller
+            .iter()
+            .chain(extra)
+            .map(|(name, value)| ((*name).to_owned(), value.clone()))
+            .collect()
+    };
+    let run_with = |id: &str, inherited: &[(&str, String)]| {
+        run_step(&doc, "produce", id, &temp, &borrowed(&with(inherited)))
+    };
+    let run = |id: &str| run_with(id, &[]).0;
+    // The check job, given the hand-off HANDBACK.
+    let verify = |handback: &Outputs| {
+        std::fs::create_dir(&check).unwrap();
+        install_checkout_binary(&doc, "check", &check);
+        let written = HashMap::from([("produce".to_owned(), handback.clone())]);
+        let needed = needs_env(&doc, "check", "verify", &written);
+        let env = with(&borrowed(&needed));
+        run_step(&doc, "check", "verify", &check, &borrowed(&env))
+    };
+
+    let edit = |name: &str, change: Value| {
+        let (status, answer) = forge.call(
+            &Auth::Basic(ADMIN),
+            "PATCH",
+            &format!("/repos/{ADMIN}/{name}"),
+            Some(&change),
+        );
+        assert_eq!(status, 200, "edit {name} with {change}: {answer}");
+    };
+
+    // The base lookup is anonymous: a private target is refused even when
+    // the runner's Git configuration, netrc (by `HOME` or `NETRC`) or
+    // askpass holds a credential for it.
+    let header = format!(
+        "Authorization: Basic {}",
+        STANDARD.encode(format!("{ADMIN}:{PASSWORD}"))
+    );
+    let creds = dir.join("creds");
+    let config_home = creds.join("config-home");
+    let xdg_home = creds.join("xdg-home");
+    let netrc_home = creds.join("netrc-home");
+    let repo = creds.join("repo");
+    for path in [&config_home, &xdg_home.join("git"), &netrc_home, &repo] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let gitconfig = config_home.join(".gitconfig");
+    std::fs::write(&gitconfig, format!("[http]\n\textraHeader = {header}\n")).unwrap();
+    std::fs::copy(&gitconfig, xdg_home.join("git/config")).unwrap();
+    let askpass = creds.join("askpass");
+    std::fs::write(
+        &askpass,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in Username*) echo {ADMIN} ;; *) echo {PASSWORD} ;; esac\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&askpass, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let host = forge.server.strip_prefix("http://").unwrap();
+    let host = host.split(':').next().unwrap();
+    std::fs::write(
+        netrc_home.join(".netrc"),
+        format!("machine {host} login {ADMIN} password {PASSWORD}\n"),
+    )
+    .unwrap();
+    for args in [
+        &["init", "--quiet"][..],
+        &["config", "http.extraHeader", &header],
+    ] {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert_success("git init", &output);
+    }
+    let path = |path: &Path| path.to_str().unwrap().to_owned();
+    let inherited: [(&str, Vec<(&str, String)>); 9] = [
+        ("global", vec![("HOME", path(&config_home))]),
+        ("xdg", vec![("XDG_CONFIG_HOME", path(&xdg_home))]),
+        ("askpass", vec![("GIT_ASKPASS", path(&askpass))]),
+        ("system", vec![("GIT_CONFIG_SYSTEM", path(&gitconfig))]),
+        ("repository", vec![("GIT_DIR", path(&repo.join(".git")))]),
+        (
+            "environment",
+            vec![
+                ("GIT_CONFIG_COUNT", "1".to_owned()),
+                ("GIT_CONFIG_KEY_0", "http.extraHeader".to_owned()),
+                ("GIT_CONFIG_VALUE_0", header.clone()),
+            ],
+        ),
+        (
+            "parameters",
+            vec![(
+                "GIT_CONFIG_PARAMETERS",
+                format!("'http.extraheader'='{header}'"),
+            )],
+        ),
+        ("netrc", vec![("HOME", path(&netrc_home))]),
+        (
+            "netrc-path",
+            vec![("NETRC", path(&netrc_home.join(".netrc")))],
+        ),
+    ];
+    let clone_url = format!("{}/{target}", forge.server);
+    edit(NAME, json!({"private": true}));
+    for (case, env) in &inherited {
+        // The credential works where the lookup does not shed it.
+        let mut git = Command::new("git");
+        for name in PROXY_VARS {
+            git.env_remove(name);
+        }
+        let reachable = git
+            .args([
+                "ls-remote",
+                "--exit-code",
+                "--",
+                &clone_url,
+                "refs/heads/main",
+            ])
+            .current_dir(&creds)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .envs(env.iter().map(|(name, value)| (name, value)))
+            .output()
+            .unwrap();
+        assert_success(&format!("{case} credential"), &reachable);
+        let refused = run_with("produce", env).0;
+        assert!(!refused.status.success(), "{case}: {refused:?}");
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            stderr.contains("terminal prompts disabled"),
+            "{case}: {stderr}"
+        );
+        assert!(!temp.join("handback").exists(), "{case}: {refused:?}");
+    }
+    edit(NAME, json!({"private": false}));
+
+    // A renamed target redirects from the name the bounds allow; the
+    // producer must not read the new name's base through it.
+    edit(NAME, json!({"name": "renamed"}));
+    let redirected = run("produce");
+    edit("renamed", json!({"name": NAME}));
+    assert!(!redirected.status.success(), "{redirected:?}");
+    // Git's own refusal, not the separation check or a missing repository.
+    let stderr = String::from_utf8_lossy(&redirected.stderr);
+    assert!(
+        stderr.contains("The requested URL returned error: 30"),
+        "{stderr}"
+    );
+    assert!(temp.join("policy.json").exists(), "{redirected:?}");
+    assert!(!temp.join("handback").exists(), "{redirected:?}");
+
+    // Bounds held to the pin the runner's configuration sets.
+    let digest = sha256_hex(&std::fs::read(dir.join("publishing.toml")).unwrap());
+    let pinned = [("AGENT_BOUNDS_SHA256", digest)];
+    // A pin set but empty is refused, not dropped.
+    for (pin, refusal) in [
+        ("0".repeat(64), "not the pinned"),
+        (String::new(), "lowercase hex"),
+    ] {
+        let refused = run_with("produce", &[("AGENT_BOUNDS_SHA256", pin)]).0;
+        assert!(!refused.status.success(), "{refused:?}");
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains(refusal),
+            "{refused:?}"
+        );
+        assert!(!temp.join("handback").exists(), "{refused:?}");
+    }
+    let (produced, handback) = run_with("produce", &pinned);
+    assert_success("Forgejo producer", &produced);
+
+    let original = STANDARD.decode(&handback["patch"]).unwrap();
+    assert_eq!(
+        original,
+        std::fs::read(temp.join("handback/aw-agent-run-450.patch")).unwrap()
+    );
+    let mut oversized = original.clone();
+    oversized.extend(std::iter::repeat_n(b'x', 65536));
+    let mut tampered = handback.clone();
+    tampered.insert("patch".to_owned(), STANDARD.encode(oversized));
+    let (refused, sent) = verify(&tampered);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(sent.is_empty(), "{sent:?}");
+    let checked = check.join("checked");
+    let report: Value =
+        serde_json::from_slice(&std::fs::read(checked.join("report.json")).unwrap()).unwrap();
+    assert_eq!(report["ok"], false, "{report}");
+    assert!(!checked.join("aw-agent-run-450.patch").exists());
+    std::fs::remove_dir_all(&check).unwrap();
+
+    let (checked_ok, sent) = verify(&handback);
+    assert_success("Forgejo check", &checked_ok);
+    let policy: Value = serde_json::from_slice(&STANDARD.decode(&sent["policy"]).unwrap()).unwrap();
+    assert_eq!(policy["push_repo"], format!("{BOT}/{NAME}"), "{policy}");
+    let report: Value =
+        serde_json::from_slice(&std::fs::read(checked.join("report.json")).unwrap()).unwrap();
+    assert_eq!(report["ok"], true, "{report}");
+    // Outside Actions no draft is opened, so the checked request is what
+    // the publish job would publish.
+    assert_eq!(
+        report["items"],
+        json!([{
+            "type": "create_pull_request",
+            "branch": "agent-run-450",
+            "title": "Exercise the Forgejo caller",
+            "body": "Deterministic publishing trial.",
+            "draft": true,
+        }]),
+        "{report}"
+    );
+    assert_eq!(
+        std::fs::read(checked.join("aw-agent-run-450.patch")).unwrap(),
+        original
+    );
+    assert!(!checked.join("outputs.jsonl").exists());
+}
+
+/// How long a dispatched trial has to finish, its image already built.
+const TRIAL_RUN: Duration = Duration::from_secs(240);
+
+/// Ubuntu 26.04, as CI's host, so the checkout's `agentic-job` runs in it.
+const TRIAL_BASE_IMAGE: &str = "docker.io/library/ubuntu@sha256:0d5255be560e2d2ddcfbfda88549e9e815ef29e7cd7fc62183d5709e6e2963c6";
+
+const TRIAL_IMAGE: &str = "agentic-job-trial:test";
+
+/// Where the job image holds the bounds, as docs/dispatch.md has it.
+const TRIAL_BOUNDS: &str = "/etc/agentic-job/bounds.toml";
+
+/// The trial dispatched through Forgejo Actions to a Docker job container
+/// whose image holds the bounds, on a runner whose `runner.envs` pins
+/// their digest (docs/dispatch.md#bounds-the-runner-pins): accepted with
+/// the bounds' digest, and refused at `policy` with another one, which
+/// fails if the job never receives the runner's setting.
+fn runner_dispatch(forge: &Forge, dir: &Path) {
+    let runner = var(RUNNER_VAR);
+    let admin = Auth::Basic(ADMIN);
+    let repo = format!("{ADMIN}/{DISPATCH}");
+    forge.post(
+        &admin,
+        "/user/repos",
+        &json!({"name": DISPATCH, "auto_init": true, "default_branch": "main"}),
+    );
+    forge.post(
+        &admin,
+        &format!("/repos/{repo}/contents/.forgejo/workflows/dispatch.yml"),
+        &json!({"content": STANDARD.encode(dispatch_source()), "branch": "main"}),
+    );
+    let trial = dir.join("runner");
+    let image = trial.join("image");
+    std::fs::create_dir_all(&image).unwrap();
+    let bounds = std::fs::read(dir.join("publishing.toml")).unwrap();
+    std::fs::write(image.join("bounds.toml"), &bounds).unwrap();
+    std::fs::copy(BIN, image.join("agentic-job")).unwrap();
+    std::fs::write(
+        image.join("Containerfile"),
+        format!(
+            "FROM {TRIAL_BASE_IMAGE}\n\
+             RUN apt-get update && apt-get install -y --no-install-recommends git jq \
+             && rm -rf /var/lib/apt/lists/*\n\
+             COPY agentic-job /usr/local/bin/agentic-job\n\
+             COPY bounds.toml {TRIAL_BOUNDS}\n"
+        ),
+    )
+    .unwrap();
+    let output = Command::new("docker")
+        .args(["build", "--quiet", "--tag", TRIAL_IMAGE, "--file"])
+        .arg(image.join("Containerfile"))
+        .arg(&image)
+        .output()
+        .unwrap();
+    assert_success("docker build", &output);
+    // Forgejo 15 leaves the run waiting on a job whose `runs-on` matches no
+    // runner, as with `TRIAL_PUBLISHER` unset, even one its `if` skips:
+    // this runner takes publish and skips it, so nothing publishes here.
+    for (name, value) in [
+        ("TRIAL_SCRIPTED", "true"),
+        ("TRIAL_FORGEJO_URL", forge.server.as_str()),
+        ("AGENT_BOUNDS", TRIAL_BOUNDS),
+        ("TRIAL_RUNNER", r#"["agentic-job"]"#),
+        ("TRIAL_PUBLISHER", r#"["agentic-job"]"#),
+    ] {
+        forge.post(
+            &admin,
+            &format!("/repos/{repo}/actions/variables/{name}"),
+            &json!({"value": value}),
+        );
+    }
+    let registered = forge.post(
+        &admin,
+        &format!("/repos/{repo}/actions/runners"),
+        &json!({"name": "trial"}),
+    );
+    let digest: String = ring::digest::digest(&ring::digest::SHA256, &bounds)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let authorization = format!("Basic {}", STANDARD.encode(format!("{ADMIN}:{PASSWORD}")));
+    for (pin, accepted) in [(digest, true), ("0".repeat(64), false)] {
+        // `docker_host: "-"` keeps the Docker socket out of the job.
+        let config = trial.join("config.yml");
+        std::fs::write(
+            &config,
+            format!(
+                r#"log: {{level: info}}
+runner:
+  file: {state}
+  capacity: 1
+  envs:
+    AGENT_BOUNDS_SHA256: "{pin}"
+  labels: ["agentic-job:docker://{TRIAL_IMAGE}"]
+cache: {{enabled: false}}
+container:
+  network: host
+  docker_host: "-"
+  force_pull: false
+server:
+  connections:
+    trial:
+      url: {server}/
+      uuid: {uuid}
+      token: {token}
+"#,
+                state = trial.join(".runner").display(),
+                server = forge.server,
+                uuid = registered["uuid"].as_str().unwrap(),
+                token = registered["token"].as_str().unwrap(),
+            ),
+        )
+        .unwrap();
+        let log_path = trial.join(format!("runner-{accepted}.log"));
+        let log = std::fs::File::create(&log_path).unwrap();
+        let mut daemon = Command::new(&runner);
+        for name in PROXY_VARS {
+            daemon.env_remove(name);
+        }
+        let daemon = Runner {
+            child: daemon
+                .arg("daemon")
+                .arg("--config")
+                .arg(&config)
+                .stdout(log.try_clone().unwrap())
+                .stderr(log)
+                .spawn()
+                .unwrap(),
+            log: log_path,
+        };
+        let run = forge.post(
+            &admin,
+            &format!("/repos/{repo}/actions/workflows/dispatch.yml/dispatches"),
+            &json!({"ref": "main", "return_run_info": true, "inputs": {
+                "task": "Exercise the runner's pin", "repo": format!("{ADMIN}/{NAME}"),
+                "item": "1", "kind": "implement", "pool": "trial", "base": "main",
+            }}),
+        );
+        let start = Instant::now();
+        let status = loop {
+            let status =
+                forge.get(&admin, &format!("/repos/{repo}/actions/runs/{}", run["id"]))["status"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+            if !["waiting", "running", "blocked"].contains(&status.as_str()) {
+                break status;
+            }
+            assert!(
+                start.elapsed() < TRIAL_RUN,
+                "run {run} is still {status}: {}",
+                std::fs::read_to_string(&daemon.log).unwrap()
+            );
+            std::thread::sleep(Duration::from_secs(2));
+        };
+        drop(daemon);
+        // The log of the run's job INDEX: 0 is produce, 1 check.
+        let log = |index: usize| {
+            forge
+                .http
+                .get(format!(
+                    "{}/{repo}/actions/runs/{}/jobs/{index}/attempt/1/logs",
+                    forge.server, run["run_number"]
+                ))
+                .header("authorization", &authorization)
+                .call()
+                .unwrap_or_else(|err| panic!("run {run} ended {status}; job {index}'s log: {err}"))
+                .body_mut()
+                .read_to_string()
+                .unwrap()
+        };
+        let produced = log(0);
+        let expected = if accepted { "success" } else { "failure" };
+        assert_eq!(status, expected, "{produced}");
+        // Produce's `policy` checks the pin first.
+        assert_eq!(produced.contains("not the pinned"), !accepted, "{produced}");
+        if accepted {
+            // Check's summary, which only follows its own pinned `policy`.
+            let checked = log(1);
+            assert!(checked.contains("Safe outputs: accepted"), "{checked}");
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs a Forgejo container; CI's forgejo job runs it"]
 fn apply_publishes_to_forgejo() {
@@ -520,6 +1718,8 @@ fn apply_publishes_to_forgejo() {
     let base = main["commit"]["id"].as_str().unwrap();
 
     let dir = tempfile::tempdir().unwrap();
+    // Here, not in a test of its own: a container makes its admin once.
+    https_clone(&forge, dir.path(), base);
     let publishing = policy(&forge, dir.path(), "publishing", PUBLISHING);
     let footer = format!("\n\n> Generated by [agentic-job]({RUN_URL})");
     let neutralized = format!("@\u{200b}{ADMIN}");
@@ -580,6 +1780,8 @@ fn apply_publishes_to_forgejo() {
     assert_eq!(files, ["src/x"]);
     assert_eq!(branches(&forge, &admin, &target), ["main"]);
     assert_eq!(branches(&forge, &admin, &fork), ["agent-run-2", "main"]);
+    scripted_dispatch(&forge, dir.path());
+    runner_dispatch(&forge, dir.path());
 
     // Labels, where Forgejo's endpoints act on more than they name: a
     // removal takes a name before an ID, and an exclusive label replaces
@@ -753,4 +1955,442 @@ close_pull_request = { max = 1 }
     assert_success("agentic-job apply close rerun", &output);
     assert_eq!(comments(number), closed_comments[0]);
     assert_eq!(comments(pull_number), closed_comments[1]);
+}
+
+/// The repository the caller's workflow runs in.
+const DISPATCH: &str = "dispatch";
+
+/// Negative controls that run where the caller's workflow does. A job
+/// without OIDC is minted no token from its own runtime token, at the URL
+/// a job with OIDC is given (Forgejo 17 fails to read the OIDC claims such
+/// a token lacks; no `"value"` is what shows none was minted); a job with
+/// OIDC outside the integration's workflow and ref gets a token the forge
+/// refuses.
+const PROBE: &str = r#"on: workflow_dispatch
+jobs:
+  no-oidc:
+    runs-on: ${{ fromJSON(vars.TRIAL_RUNNER) }}
+    steps:
+      - shell: bash
+        env:
+          AUDIENCE: ${{ vars.TRIAL_PUBLISH_AUDIENCE }}
+        run: |
+          [[ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" && -n "$ACTIONS_RUNTIME_TOKEN" ]]
+          answer=$(curl -sS -w '\n%{http_code}' -G --data-urlencode "audience=$AUDIENCE" -H "Authorization: bearer $ACTIONS_RUNTIME_TOKEN" \
+            -- "${FORGEJO_SERVER_URL%/}/api/actions/_apis/pipelines/workflows/$FORGEJO_RUN_ID/idtoken")
+          [[ "${answer##*$'\n'}" == 500 && "$answer" == *'parsing custom claims'* && "$answer" != *'"value"'* ]]
+  oidc:
+    runs-on: ${{ fromJSON(vars.TRIAL_RUNNER) }}
+    enable-openid-connect: true
+    steps:
+      - shell: bash
+        env:
+          AUDIENCE: ${{ vars.TRIAL_PUBLISH_AUDIENCE }}
+        run: |
+          [[ "$ACTIONS_ID_TOKEN_REQUEST_URL" == "${FORGEJO_SERVER_URL%/}/api/actions/_apis/pipelines/workflows/$FORGEJO_RUN_ID/idtoken?"* ]]
+          token=$(curl -fsS -G --data-urlencode "audience=$AUDIENCE" -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            -- "$ACTIONS_ID_TOKEN_REQUEST_URL" | jq -er .value)
+          answer=$(curl -sS -w '\n%{http_code}' -H "Authorization: token $token" -- "${FORGEJO_SERVER_URL%/}/api/v1/user")
+          [[ "${answer##*$'\n'}" == 401 && "$answer" == *'claim mismatch'* ]]
+"#;
+
+/// A forgejo-runner daemon on this host, stopped when dropped.
+struct Runner {
+    child: std::process::Child,
+    log: PathBuf,
+}
+
+impl Drop for Runner {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Registers a runner for REPO's jobs labelled LABEL, with the throwaway
+/// server's registration SECRET, and starts it in a directory of its own
+/// in DIR. A host runner hands its own environment to every job, so it
+/// starts from an empty one but for `HOME` and a `PATH` that finds the
+/// checkout's binary, as an image's own.
+fn runner(forge: &Forge, dir: &Path, repo: &str, label: &str, secret: &str) -> Runner {
+    let output = forge.cli(&[
+        "forgejo-cli",
+        "actions",
+        "register",
+        "--secret",
+        secret,
+        "--scope",
+        repo,
+        "--labels",
+        label,
+        "--name",
+        label,
+    ]);
+    assert_success("forgejo-cli actions register", &output);
+    let binary = var(RUNNER_VAR);
+    let home = dir.join(format!("runner-{label}"));
+    std::fs::create_dir(&home).unwrap();
+    let path = format!(
+        "{}:/usr/local/bin:/usr/bin:/bin",
+        Path::new(BIN).parent().unwrap().display()
+    );
+    let command = |args: &[&str]| {
+        let mut command = Command::new(&binary);
+        command
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", &path)
+            .current_dir(&home)
+            .args(args);
+        command
+    };
+    let output = command(&[
+        "create-runner-file",
+        "--instance",
+        &forge.server,
+        "--secret",
+        secret,
+        "--name",
+        label,
+    ])
+    .output()
+    .unwrap();
+    assert_success("forgejo-runner create-runner-file", &output);
+    std::fs::write(
+        home.join("config.yml"),
+        format!(
+            "runner:\n  file: .runner\n  capacity: 1\n  labels: [\"{label}:host\"]\n\
+             cache:\n  enabled: false\nhost:\n  workdir_parent: {}\n",
+            home.join("work").display()
+        ),
+    )
+    .unwrap();
+    let log = home.join("runner.log");
+    let file = std::fs::File::create(&log).unwrap();
+    let child = command(&["daemon", "--config", "config.yml"])
+        .stdout(file.try_clone().unwrap())
+        .stderr(file)
+        .spawn()
+        .unwrap();
+    Runner { child, log }
+}
+
+/// Dispatches WORKFLOW in the dispatch repository on GIT_REF with INPUTS
+/// and waits for the run to end on RUNNERS: its ID, and each job's ID,
+/// name and status, in order.
+fn dispatched(
+    forge: &Forge,
+    runners: &[Runner],
+    workflow: &str,
+    git_ref: &str,
+    inputs: &Value,
+) -> (u64, Vec<(u64, String, String)>) {
+    let admin = Auth::Basic(ADMIN);
+    let repo = format!("/repos/{ADMIN}/{DISPATCH}/actions");
+    let run = forge.post(
+        &admin,
+        &format!("{repo}/workflows/{workflow}/dispatches"),
+        &json!({"ref": git_ref, "inputs": inputs, "return_run_info": true}),
+    );
+    let id = run["id"].as_u64().unwrap();
+    let start = Instant::now();
+    loop {
+        let status = forge.get(&admin, &format!("{repo}/runs/{id}"))["status"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        if ["success", "failure", "cancelled", "skipped"].contains(&status.as_str()) {
+            break;
+        }
+        if start.elapsed() > RUN_TIMEOUT {
+            let logs: Vec<String> = runners
+                .iter()
+                .map(|runner| std::fs::read_to_string(&runner.log).unwrap())
+                .collect();
+            panic!("{workflow} on {git_ref} is {status}:\n{}", logs.join("\n"));
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    let jobs = forge.get(&admin, &format!("{repo}/runs/{id}/jobs"));
+    let jobs = jobs
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|job| {
+            (
+                job["id"].as_u64().unwrap(),
+                job["name"].as_str().unwrap().to_owned(),
+                job["status"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    (id, jobs)
+}
+
+/// The log of job ID in the dispatch repository, or why it has none.
+fn job_log(forge: &Forge, id: u64) -> String {
+    let url = format!(
+        "{}/api/v1/repos/{ADMIN}/{DISPATCH}/actions/jobs/{id}/logs",
+        forge.server
+    );
+    let authorization = format!("Basic {}", STANDARD.encode(format!("{ADMIN}:{PASSWORD}")));
+    let mut response = forge
+        .http
+        .get(&url)
+        .header("authorization", &authorization)
+        .call()
+        .unwrap();
+    let status = response.status().as_u16();
+    let text = response.body_mut().read_to_string().unwrap();
+    match status {
+        200 => text,
+        _ => format!("no log of job {id}: HTTP {status}"),
+    }
+}
+
+/// Each job's name and status, failing with every log unless they are
+/// EXPECTED.
+fn assert_jobs(
+    forge: &Forge,
+    what: &str,
+    jobs: &[(u64, String, String)],
+    expected: &[(&str, &str)],
+) {
+    let got: Vec<(&str, &str)> = jobs
+        .iter()
+        .map(|(_, name, status)| (name.as_str(), status.as_str()))
+        .collect();
+    if got != expected {
+        let logs: Vec<String> = jobs.iter().map(|(id, _, _)| job_log(forge, *id)).collect();
+        panic!("{what}: {got:?}\n{}", logs.join("\n"));
+    }
+}
+
+/// Puts CONTENT at PATH in the dispatch repository, on BRANCH, made from
+/// main when it is new.
+fn put_file(forge: &Forge, path: &str, content: &str, branch: &str) {
+    let admin = Auth::Basic(ADMIN);
+    let file = format!("/repos/{ADMIN}/{DISPATCH}/contents/{path}");
+    let (status, existing) = forge.call(&admin, "GET", &file, None);
+    let mut body = json!({
+        "content": STANDARD.encode(content),
+        "message": format!("Put {path}"),
+        "branch": "main",
+    });
+    if branch != "main" {
+        body["new_branch"] = json!(branch);
+    }
+    let (method, body) = match status {
+        404 => ("POST", body),
+        200 => {
+            body["sha"] = existing["sha"].clone();
+            ("PUT", body)
+        }
+        _ => panic!("GET {file}: {status} {existing}"),
+    };
+    let (status, answer) = forge.call(&admin, method, &file, Some(&body));
+    assert!(
+        (200..300).contains(&status),
+        "{method} {file}: {status} {answer}"
+    );
+}
+
+/// The caller's workflow on Actions: produce and check hand on to a
+/// publish job, whose OIDC token the caller's authorized integration lets
+/// act as the bot for this workflow file on the default branch alone.
+/// Nothing holds a publishing secret.
+#[test]
+#[ignore = "needs a Forgejo 17 container and forgejo-runner; CI's forgejo job runs it"]
+fn dispatch_publishes_only_from_its_publish_job() {
+    let forge = forge_at(OIDC_SERVER_VAR, OIDC_CONTAINER_VAR);
+    let admin = Auth::Basic(ADMIN);
+    forge.post(
+        &admin,
+        "/admin/users",
+        &json!({"username": BOT, "email": "bot@example.org", "password": PASSWORD,
+                "must_change_password": false}),
+    );
+    let target = format!("{ADMIN}/{NAME}");
+    let fork = format!("{BOT}/{NAME}");
+    let dispatch_repo = format!("{ADMIN}/{DISPATCH}");
+    for name in [NAME, DISPATCH] {
+        forge.post(
+            &admin,
+            "/user/repos",
+            &json!({"name": name, "auto_init": true, "default_branch": "main"}),
+        );
+    }
+    forge.post(
+        &Auth::Basic(BOT),
+        &format!("/repos/{target}/forks"),
+        &json!({}),
+    );
+
+    let workflow = ".forgejo/workflows/dispatch.yml";
+    put_file(&forge, workflow, &dispatch_source(), "main");
+    put_file(&forge, ".forgejo/workflows/probe.yml", PROBE, "main");
+    // The caller's workflow file on a branch the integration does not name.
+    put_file(&forge, workflow, PROBE, "other");
+
+    let dir = tempfile::tempdir().unwrap();
+    let authority = forge.server.strip_prefix("http://").unwrap();
+    let bounds = dir.path().join("bounds.toml");
+    // Bounds that protect PROTECTED, globs of paths no patch may touch.
+    let write_bounds = |protected: &str| {
+        std::fs::write(
+            &bounds,
+            format!(
+                r#"hosts = ["{authority}"]
+allow_http = ["{authority}"]
+repos = ["{target}"]
+bases = ["main"]
+max_outputs = 1
+max_patch_bytes = 65536
+max_patch_files = 1
+protected = [{protected}]
+
+[forgejo]
+push_repo = "{fork}"
+
+[forgejo.outputs]
+create_pull_request = {{ max = 1 }}
+"#
+            ),
+        )
+        .unwrap();
+    };
+    write_bounds("");
+    let output = forge.cli(&[
+        "admin",
+        "user",
+        "create-authorized-integration",
+        "--username",
+        BOT,
+        "--name",
+        "dispatch",
+        "--issuer",
+        "urn:forgejo:authorized-integrations:actions",
+        "--claim-eq",
+        &format!("repository={dispatch_repo}"),
+        "--claim-eq",
+        &format!("workflow_ref={dispatch_repo}/{workflow}@refs/heads/main"),
+        "--claim-eq",
+        "event_name=workflow_dispatch",
+        "--scope",
+        "write:repository",
+        "--repo",
+        &fork,
+        "--repo",
+        &target,
+    ]);
+    assert_success("forgejo admin user create-authorized-integration", &output);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let created: Value = serde_json::from_str(&stdout[stdout.find('{').unwrap()..]).unwrap();
+    let audience = created["audience"].as_str().unwrap();
+    let set = |name: &str, value: &str| {
+        forge.post(
+            &admin,
+            &format!("/repos/{dispatch_repo}/actions/variables/{name}"),
+            &json!({"value": value}),
+        );
+    };
+    for (name, value) in [
+        ("TRIAL_SCRIPTED", "true"),
+        ("TRIAL_RUNNER", r#"["trial"]"#),
+        ("TRIAL_FORGEJO_URL", forge.server.as_str()),
+        ("AGENT_BOUNDS", bounds.to_str().unwrap()),
+    ] {
+        set(name, value);
+    }
+    // Registration secrets of a throwaway server, not credentials. Host
+    // runners show the integration's claims and the hand-off, not runner
+    // isolation: a job on a host runner can read its runner's credential.
+    let runners = [
+        ("trial", "0123456789abcdef0123456789abcdef01234567"),
+        ("publisher", "76543210fedcba9876543210fedcba9876543210"),
+    ]
+    .map(|(label, secret)| runner(&forge, dir.path(), &dispatch_repo, label, secret));
+    let inputs = json!({"task": "say hello", "repo": target, "item": "1",
+                        "kind": "implement", "pool": "trial", "base": "main"});
+    let pulls = || forge.get(&admin, &format!("/repos/{target}/pulls?state=all"));
+    let skipped = [
+        ("produce", "success"),
+        ("check", "success"),
+        ("publish", "skipped"),
+    ];
+
+    // Off by default: without the integration's audience, or the
+    // publisher's runner, nothing publishes and the rest still runs.
+    let (_, jobs) = dispatched(&forge, &runners, "dispatch.yml", "main", &inputs);
+    assert_jobs(&forge, "no audience", &jobs, &skipped);
+    set("TRIAL_PUBLISHER", r#"["publisher"]"#);
+    set("TRIAL_PUBLISH_AUDIENCE", audience);
+    // Nor does a hand-back check refuses: here, one adding a protected file.
+    write_bounds(r#""agentic-job-trial-*""#);
+    let (_, jobs) = dispatched(&forge, &runners, "dispatch.yml", "main", &inputs);
+    assert_jobs(
+        &forge,
+        "refused",
+        &jobs,
+        &[
+            ("produce", "success"),
+            ("check", "failure"),
+            ("publish", "skipped"),
+        ],
+    );
+    assert!(job_log(&forge, jobs[1].0).contains("agentic-job-trial-"));
+    assert_eq!(pulls(), json!([]));
+    write_bounds("");
+
+    let (run, jobs) = dispatched(&forge, &runners, "dispatch.yml", "main", &inputs);
+    assert_jobs(
+        &forge,
+        "dispatch",
+        &jobs,
+        &[
+            ("produce", "success"),
+            ("check", "success"),
+            ("publish", "success"),
+        ],
+    );
+    let branch = format!("agent-run-{run}");
+    let pull = pulls();
+    let [pull] = pull.as_array().unwrap().as_slice() else {
+        panic!("{pull}")
+    };
+    assert_eq!(pull["draft"], true, "{pull}");
+    assert_eq!(pull["user"]["login"], BOT, "{pull}");
+    assert_eq!(pull["head"]["repo"]["full_name"], fork, "{pull}");
+    assert_eq!(pull["head"]["ref"], branch.as_str(), "{pull}");
+    assert_eq!(pull["base"]["ref"], "main", "{pull}");
+    // The runner logs job outputs; the hand-off is masked in every log.
+    // forgejo-runner v12.13.2 drops its own lines while a later step is
+    // still to finish, so check's outputs, set before its retain step, are
+    // not logged.
+    for ((id, name, _), count) in jobs.iter().zip([3, 0, 0]) {
+        let log = job_log(&forge, *id);
+        let outputs: Vec<&str> = log
+            .lines()
+            .filter(|line| line.contains("::set-output::"))
+            .collect();
+        assert_eq!(outputs.len(), count, "{name}: {log}");
+        for line in outputs {
+            assert!(line.ends_with("=***"), "{name}: {line}");
+        }
+    }
+
+    // Another workflow file on the default branch, and the caller's
+    // workflow file on another branch: each job with OIDC is refused, and
+    // a job without it gets no token.
+    for (workflow, git_ref) in [("probe.yml", "main"), ("dispatch.yml", "other")] {
+        let (_, jobs) = dispatched(&forge, &runners, workflow, git_ref, &json!({}));
+        assert_jobs(
+            &forge,
+            &format!("{workflow} on {git_ref}"),
+            &jobs,
+            &[("no-oidc", "success"), ("oidc", "success")],
+        );
+    }
+    assert_eq!(pulls().as_array().unwrap().len(), 1);
+    assert_eq!(branches(&forge, &admin, &fork), [branch.as_str(), "main"]);
 }

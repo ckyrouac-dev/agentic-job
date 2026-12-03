@@ -9,4 +9,7 @@ with the same security and operational care as other CI workloads.
 **[Read the documentation](https://github.com/ckyrouac/agentic-job/tree/main/docs)**
 or browse the [documentation in this checkout](site/overview.md).
 
+Follow the [Quickstart](docs/quickstart.md) to check outputs locally and run
+your first example on GitHub, GitLab or Forgejo.
+
 Licensed under either [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.

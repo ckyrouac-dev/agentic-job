@@ -1,74 +1,71 @@
-# Running policy, check and apply from GitLab CI
+# GitLab CI reference
 
 > This text is LLM generated.
 
-A GitLab caller can use the supported policy/check/apply path today:
-produce safe-output requests without a write credential, check them on a
-separate runner, then publish from a trusted job that alone holds the
-token. This guide uses a fixed, deterministic comment to demonstrate that
-path. It is not an end-to-end agent pipeline or a reusable CI component.
-
-**Not yet verified live.** The bounds and CI example below have local
-configuration and CLI tests against current source, not the pinned release
-or a live GitLab or Testing Farm run.
-[#2111](https://github.com/cgwalters-forge/agentic-job/issues/2111) tracks
-GitLab end-to-end proof. The downstream runs reported in
-[#2993](https://github.com/cgwalters-forge/agentic-job/issues/2993) used an
-older two-user/provider-key topology; they do not verify this guide or
-the runner-only boundary. The internal fork and runs are reported
-evidence, not independently reproduced here.
+For setup and the expected result, start with [GitLab in the Quickstart](quickstart.md#gitlab).
+This reference contains the configuration files for that pipeline and the
+constraints for adapting it.
 
 ## Prerequisites and unsupported cases
 
-Use a public project at `GROUP/PROJECT`, a protected default branch, and
-isolated, fresh runners for producer, check and apply. Keep that two-part
-project path for the pinned example below. Current source also supports
-nested subgroup paths and explicitly admitted same-project merge request
-branches ([GitLab publication](safe-outputs.md#publishing-to-gitlab)); the
-default publication path requires another owner's fork. Those source tests
-do not establish support in an older pinned binary or a live deployment.
-The trusted jobs need Linux x86-64, a POSIX shell, `curl`, `jq`,
-`sha256sum` and `git`; they need neither root nor systemd. Run only trusted
-CI configuration from the default branch, not merge-request code. Do not
+Current source supports nested subgroup paths and explicitly admitted
+same-project merge request branches, but the pinned example uses a two-part
+project path and does not open merge requests. By default, merge requests
+come from another owner's fork. See [GitLab publication](safe-outputs.md#publishing-to-gitlab).
+The trusted jobs need neither root nor systemd. Run only trusted CI
+configuration from the default branch, not merge-request code. Do not
 restore caches or execute scripts or binaries from producer artifacts in
 check or apply. The CI operator owns runner isolation, artifact provenance
 and token issuance. Fetching a producer pipeline's hand-back across
-pipelines is specified, not built, in
-[the GitLab caller spec](../specs/gitlab-caller.md).
+pipelines is specified in [the GitLab caller spec](../specs/gitlab-caller.md).
+Its fetch, `external-fetch --forge gitlab` with a read-only
+`GITLAB_READ_TOKEN`, and its policy and check are built and tested
+offline only. Its release gate and apply require the caller's
+[detection result](../specs/gitlab-caller.md#detection-result), which no
+GitLab detect job can produce yet without broker registration, so it
+cannot publish yet.
 
-**Agent inference on GitLab is unsupported pending
-[#2903](https://github.com/cgwalters-forge/agentic-job/issues/2903) and
-[#2989](https://github.com/cgwalters-forge/agentic-job/issues/2989).**
-GitLab has no supported registration proof for the broker.
+**Agent inference on GitLab is unsupported.** GitLab has no supported
+registration proof for the broker.
 `github-oidc` needs GitHub's identity; `plain` and `token-file` leave a
 bearer token readable by the runner's user. A provider API key, MCP
 credential, `inference.front`,
 `setup.tools` or child agent is refused by `run --runner-home`.
 A second sandbox user is not an option. Base64 wrapping, `hidepid` and
 a `run0` shim are historical downstream accommodations, not replacements
-for the runner-only credential boundary. Container runners can explicitly
-delegate host isolation as described below; that does not supply a new
+for the runner-only credential boundary. Container runners can delegate
+host isolation as described below; that does not supply a new
 inference identity contract. See the
 [current boundary](inference.md) and
-[hardening inventory](plan.md#runner-only-hardening-inventory-2026-11-05).
+[runner-mode refusals](interface.md#removed-keys-and-runner-mode-refusals).
 
 The pipeline below deliberately has no agent, inference configuration,
 registration or sandbox setup. Do not turn its producer into an agent
 job until those prerequisites have a supported path. Current broker
 inference still puts an agent-readable run token on the runner; it is
-not credentialless inference. External ownership of identity and lifecycle
-remains part of #2903, with the endpoint-only client and readiness gate
-tracked by [#2999](https://github.com/cgwalters-forge/agentic-job/issues/2999)
-and [#3000](https://github.com/cgwalters-forge/agentic-job/issues/3000).
+not credentialless inference.
 Putting the same bearer in another variable or same-UID supervisor memory
 is not that path. Read deployment addresses from runtime configuration or
 the environment, never copy them into code.
 
 ## Explicit external host isolation
 
-The concrete threat here is confusing host isolation delegated to a runner
-operator with isolation agentic-job has proved. For a container executor,
-the trusted runner configuration may explicitly declare:
+Standalone `run` defaults to external host isolation when GitLab Runner marks
+the job as disposable (`GITLAB_CI=true`, `CI_DISPOSABLE_ENVIRONMENT=true`,
+no `CI_SHARED_ENVIRONMENT`) and Linux shows a regular `/.dockerenv` or
+`/run/.containerenv` marker, or the standard kubelet per-pod `/etc/hosts`
+bind mount. A shell executor can itself run in a long-lived container, so
+a container marker and `GITLAB_CI` alone are not enough. Missing systemd
+and runtime environment hints alone don't count. If detection is
+inconclusive, `GITHUB_ACTIONS` is present, `DOCKER_HOST` or `CONTAINER_HOST`
+is set, or a well-known Docker, Podman, containerd or CRI-O socket path
+exists, the default remains `managed`: a job that can reach a host engine
+is not one whose host isolation the runner owns. Detection also applies
+only when the configuration sets `egress.proxy = false`: a job that asks
+for the local egress proxy (the default) stays `managed`, where `run`
+refuses a proxy that cannot hold the agent rather than dropping it on the
+strength of hints. An explicit setting always wins: use `managed`
+to retain local controls on a detected container, or declare:
 
 ```toml
 [host]
@@ -92,30 +89,30 @@ no credentials beyond the run's own. Do not mount a Kubernetes service
 account token, provider key, MCP credential, OIDC request credential,
 publisher token or host/container-engine socket into the agent's reach.
 Pod Security admission, NetworkPolicy and node placement are the runner
-hoster's responsibility, not something this declaration tests.
+hoster's responsibility, not something detection or declaration tests.
 
-The absent setting means `managed`, including on GitHub-hosted runners.
-GitLab variables, container detection and missing systemd never enable
-external mode. Provider-key, MCP, OIDC, private-target, front-proxy and
+Provider-key, MCP, OIDC, private-target, front-proxy and
 child-agent refusals remain. Log redaction, run limits, hostile-data checking
 on a separate runner and apply as the only publisher are unchanged.
 
-`summary.json`, the agent's hand-back metadata and the published hand-back's
-`host-isolation.json` contain `host_isolation = "external"` (a JSON string
-field). Check reads the latter as a regular file of at most 128 bytes,
-accepts only the fixed declaration and retains it in its report for apply.
-An absent record means unknown, not proved managed isolation. `summary.md` labels it
-as a caller declaration, not proof; pass it to `check --run-summary`, which
+`summary.json` and the agent's hand-back metadata record external isolation
+with `host_isolation_source: "declared"` or `"detected"`. Check reads the
+published `host-isolation.json` as a regular file of at most 128 bytes and
+retains the bounded fields in its report. Declared records keep the older
+external-only encoding; detected records add the source. Upgrade check
+before using a producer that emits detected records. An absent record
+means unknown, not proved managed isolation. `summary.md` distinguishes
+detection from declaration, neither of which is proof. Pass it to
+`check --run-summary`, which
 reads a bounded regular file and sanitizes it for apply. This is
 producer-reported provenance, not an attestation: it must never authorize
 an output or bypass bounds. Check and apply must remain on separate,
 trusted runners that never execute agent-produced code.
 
-Readiness #3000 / PR #3169 is not merged on main at the time of this change.
-Integration must delegate only its host-control evidence (privileges,
+Any readiness check must delegate only host-control evidence (privileges,
 process isolation and local network enforcement), never its reachable
-credential refusals. External mode does not resolve #2903's inference
-identity/lifecycle work or establish a live GitLab deployment proof.
+credential refusals. External mode does not supply an inference identity or
+establish live GitLab deployment proof.
 
 ## Pinned release binaries
 
@@ -123,13 +120,15 @@ Each job downloads the static binary of one tagged release and checks it
 against a SHA-256 the caller keeps in its own `.gitlab-ci.yml`. The
 `.sha256` sidecar comes from the same place as the asset, so it proves
 nothing on its own. On a trusted workstation with `gh`, verify the
-release manifest's attestation first. Run these commands in the same shell:
+release manifest's attestation first. Replace `SOURCE_OWNER/SOURCE_REPO`
+with the [agentic-job source repository](../) and run both blocks in the same shell:
 
 ```sh
 set -eu
 tag=v0.6.13
-commit=$(gh api "repos/cgwalters-forge/agentic-job/commits/$tag" --jq .sha)
-from=https://github.com/cgwalters-forge/agentic-job/releases/download/$tag
+source_repo=SOURCE_OWNER/SOURCE_REPO
+commit=$(gh api "repos/$source_repo/commits/$tag" --jq .sha)
+from=https://github.com/$source_repo/releases/download/$tag
 curl -fsSL -O "$from/release.json" -O "$from/provenance.jsonl"
 ```
 
@@ -137,11 +136,11 @@ Bind both the attestation and manifest to that resolved tag commit:
 
 ```sh
 gh attestation verify release.json --bundle provenance.jsonl \
-  --repo cgwalters-forge/agentic-job \
-  --cert-identity https://github.com/cgwalters-forge/agentic-job/.github/workflows/release.yml@refs/heads/main \
+  --repo "$source_repo" \
+  --cert-identity "https://github.com/$source_repo/.github/workflows/release.yml@refs/heads/main" \
   --source-ref refs/heads/main --source-digest "$commit" --deny-self-hosted-runners
-jq -e --arg tag "$tag" --arg commit "$commit" \
-  '.repository == "cgwalters-forge/agentic-job" and .release == $tag and .commit == $commit
+jq -e --arg tag "$tag" --arg commit "$commit" --arg repo "$source_repo" \
+  '.repository == $repo and .release == $tag and .commit == $commit
   and .target == "x86_64-unknown-linux-musl"' release.json
 jq -r '.sha256["agentic-job"]' release.json
 ```
@@ -151,9 +150,6 @@ the all-zero value is a fail-closed placeholder, not a release checksum.
 Move the tag and digest together in a reviewed change. This follows
 [`binary.sh`](../secure-host/binary.sh)'s manifest verification
 ([release provenance](secure-host.md#where-the-binary-and-image-come-from)).
-Prefer release binaries to compiling on a small CI runner; the build
-stall in #2993 is reported downstream evidence, not a measured upstream
-regression.
 
 ## Bounds
 
@@ -183,13 +179,9 @@ add_comment = { max = 1 }
 
 ## Minimal deterministic pipeline
 
-This `.gitlab-ci.yml` posts a fixed comment on one issue. Replace the
-checksum, issue IID and bounds before running it from *Run pipeline* on
-the protected default branch. Restrict pipeline-variable overrides to
-trusted operators: they must not override pins, bounds or destinations.
-Provide fresh isolated runners tagged `agentic-job-trusted` and
-`agentic-job-producer`. The latter must have no publisher credential.
-For an existing pipeline, merge these stages and rules deliberately.
+Save this as `.gitlab-ci.yml`. Replace `SOURCE_OWNER/SOURCE_REPO` in the
+download URL with the same repository used for verification. For an existing
+pipeline, merge these stages and rules deliberately.
 
 Every trusted job fetches its own bounds and builds its own policy
 outside the artifact workspace. Only check accepts the producer's
@@ -212,7 +204,7 @@ variables:
     GIT_STRATEGY: clone
   before_script:
     - AJ=$(mktemp -d)
-    - curl -fsSL -o "$AJ/agentic-job" "https://github.com/cgwalters-forge/agentic-job/releases/download/$AGENTIC_JOB_RELEASE/agentic-job-x86_64-unknown-linux-musl"
+    - curl -fsSL -o "$AJ/agentic-job" "https://github.com/SOURCE_OWNER/SOURCE_REPO/releases/download/$AGENTIC_JOB_RELEASE/agentic-job-x86_64-unknown-linux-musl"
     - echo "$AGENTIC_JOB_SHA256  $AJ/agentic-job" | sha256sum -c -
     - chmod 0755 "$AJ/agentic-job"
     - curl -fsS "$CI_API_V4_URL/projects/$CI_PROJECT_ID" | jq -e '.visibility == "public"'
@@ -249,14 +241,15 @@ check:
   tags: [agentic-job-trusted]
   needs: [produce]
   script:
-    - >
-      "$AJ/agentic-job" collect --policy "$AJ/policy.json" --outputs handback
-      --collected "$AJ/collected.json"
     # Refuse anything the producer's artifact already placed at checked/.
     - mkdir checked
+    # So that a detect job can read checked/agent_output.json beside the report.
+    - >
+      "$AJ/agentic-job" collect --policy "$AJ/policy.json" --outputs handback
+      --collected checked/agent_output.json
     - >
       "$AJ/agentic-job" check --policy "$AJ/policy.json" --outputs handback
-      --collected "$AJ/collected.json" --report checked/report.json
+      --collected checked/agent_output.json --report checked/report.json
   artifacts:
     paths: [checked/]
 
@@ -278,16 +271,17 @@ apply:
 `collect` exits nonzero for refused lines and `check` for a refused batch,
 so either stops the pipeline before apply. Apply checks the report against
 its own policy before writing. This example handles no patch; adding
-merge requests requires appropriate bounds, the fork and the checked
-patch file, not an unchecked copy of the producer's workspace.
+merge requests requires appropriate bounds and the fork. For that case,
+pin a binary that supports `check --stage` (the example's v0.6.13 predates
+it) and add `--stage checked` to the check command. It puts any accepted
+patch next to the report in the GitLab job artifact, without copying it
+from the producer's workspace after check.
 
 ## Publisher secrets and lifecycle
 
-Set `GITLAB_TOKEN` to a dedicated bot token with only the access needed
-to post on the target project. Scope it to the `agentic-job-apply`
-environment, mark it protected and masked, and protect the default
-branch. With GitLab Premium, protect the environment too. Never put it
-in YAML, arguments, artifacts or logs; leave shell tracing disabled.
+With GitLab Premium, protect the publisher environment as well as the branch.
+Never put the token in YAML, arguments, artifacts or logs; leave shell
+tracing disabled.
 
 Audit project, group and instance variables: GitLab sends variables with
 the default `*` environment scope to every job. Neither producer nor
@@ -320,21 +314,23 @@ certificate. Installing the CA for curl alone does not fix apply.
 
 ## Diagnostics and summary publication
 
-[#2998](https://github.com/cgwalters-forge/agentic-job/pull/2998) implemented
-[#2994](https://github.com/cgwalters-forge/agentic-job/issues/2994)'s `/proc`
-diagnostics, described in
-[inference.md](inference.md#on-a-multi-user-guest). They observe process
+The [`/proc` diagnostics](inference.md#on-a-multi-user-guest) observe process
 visibility, not a same-user credential boundary. Stacking procfs or
 setting `hidepid` hides other UIDs, not the runner's own processes or
 supervisor memory; do not use it as a credential solution.
 
-[#2995](https://github.com/cgwalters-forge/agentic-job/issues/2995) is
-implemented by
-[#3002](https://github.com/cgwalters-forge/agentic-job/pull/3002) and included
-in the v0.6.13 pin above. Check can accept `--run-summary FILE` and apply can post that checked,
+Check can accept `--run-summary FILE` and apply can post that checked,
 sanitized summary with `--run-summary` and the caller's comment target.
 This is future integration for an agent caller, not enabled by this
 deterministic example. GitLab's artifact browser otherwise shows Markdown
 as plain text. See [summary publication and status targeting](safe-outputs.md#publishing-to-gitlab);
 commit statuses require GitLab 18.5 or later and the caller's exact ref,
 SHA and pipeline ID. A reusable component remains a later decision.
+
+## Publication fixture
+
+The [`gitlab` CI job](../.github/workflows/ci.yml) configures a disposable
+loopback GitLab CE for `just test-gitlab`. The [fixture](../crates/agentic-job/tests/gitlab.rs)
+checks that standalone apply opens a draft merge request from a bot's fork
+without changing the target branch. It does not run the example pipeline.
+Never point it at a shared or production instance.

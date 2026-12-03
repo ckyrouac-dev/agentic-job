@@ -32,7 +32,9 @@
 //! after one of gh-aw's types, a field or setting this does not read, a
 //! temporary ID, a workflow input gh-aw reads from a file this ignores,
 //! a mention it would look up, or a label this cannot tell gh-aw would
-//! keep as written. A pull request or push that fails is not
+//! keep as written. A bot actor's name, which gh-aw would look up as
+//! another account, is neutralized instead: a mention gh-aw might keep,
+//! never one it would not. A pull request or push that fails is not
 //! followed by the routed comments after it, which gh-aw would post with
 //! a note of its own; a push goes only onto the head the run was asked
 //! for, where gh-aw's handler would apply the patch on a branch rewritten
@@ -61,7 +63,7 @@ use crate::collect::markdown::outside_code;
 use crate::collect::sanitize::{
     JS_SPACE, Mentions, is_js_space, js_trim, sanitize_with, utf16_len, utf16_prefix,
 };
-use crate::contract::Policy;
+use crate::contract::{Policy, handler_patch_size_kib};
 use crate::{CREATE_PULL_REQUEST, CREATE_REVIEW_COMMENT, PUSH_TO_PULL_REQUEST_BRANCH};
 
 /// What this publishes of one type, as gh-aw's handler does.
@@ -81,7 +83,7 @@ pub struct Handler {
 /// The types `agentic-job publish` publishes, each where the bounds'
 /// `native_handlers` name it. A comment's numbers are those its fixed
 /// target ignores; a pull request's `base` is only the handler's own and
-/// its `labels` only empty.
+/// its `labels` only those its `allowed` lists.
 pub const HANDLERS: &[Handler] = &[
     Handler {
         output: "document",
@@ -119,6 +121,7 @@ pub const HANDLERS: &[Handler] = &[
             "title_prefix",
             "head-repo",
             "allowed_repos",
+            "allowed",
         ],
         fixed: &[
             ("signed_commits", "false"),
@@ -420,6 +423,9 @@ pub struct Run {
     event: Value,
     actor: String,
     links: Links,
+    /// The policy's `[provenance] footer`, which [`apply`] sets: the
+    /// line [`footer`] writes in place of gh-aw's.
+    provenance_footer: Option<String>,
 }
 
 /// The links gh-aw's sanitizer keeps, as a step's `GH_AW_SAFE_OUTPUTS_URLS`
@@ -522,6 +528,7 @@ impl Run {
             event_name: var("GITHUB_EVENT_NAME"),
             event,
             actor: var("GITHUB_ACTOR"),
+            provenance_footer: None,
         })
     }
 
@@ -531,6 +538,22 @@ impl Run {
             "{}/{}/actions/runs/{}",
             self.server, self.repository, self.run_id
         )
+    }
+
+    /// The policy's `[provenance] footer` with the run's link for its
+    /// `{run_url}`, where there is one.
+    fn visible_footer(&self) -> Option<String> {
+        let footer = self.provenance_footer.as_ref()?;
+        Some(footer.replace("{run_url}", &self.run_url()))
+    }
+
+    /// TEXT followed by [`Self::visible_footer`], or TEXT as it is
+    /// without one.
+    fn with_visible_footer(&self, text: &str) -> String {
+        match self.visible_footer() {
+            Some(footer) => format!("{text}\n\n{footer}"),
+            None => text.to_owned(),
+        }
     }
 
     /// Whether gh-aw's sanitizer keeps a link to HOST.
@@ -701,7 +724,10 @@ impl Run {
     /// The mentions a handler keeps by default
     /// (`resolveAllowedMentionsFromPayload`): those of the event's people
     /// its own reading finds. One it would look up, as it does for a name
-    /// it reads otherwise, is refused.
+    /// it reads otherwise, is refused, but for an App's `NAME[bot]` (a
+    /// dispatch's bot actor): gh-aw reads it as `NAME`, another account,
+    /// and asks the forge whether that one is a collaborator. That is left
+    /// out here, so `@NAME` is neutralized like any mention not kept.
     fn default_mentions(&self) -> Result<Vec<String>> {
         let known = dedupe(self.known_authors());
         let text = known
@@ -719,11 +745,15 @@ impl Run {
             {
                 continue;
             }
+            let key = name.to_lowercase();
+            if lower.contains(&key) {
+                allowed.push(name);
+                continue;
+            }
             ensure!(
-                lower.contains(&name.to_lowercase()),
+                lower.contains(&format!("{key}[bot]")),
                 "the event names {name:?} in a way gh-aw's handlers would look up"
             );
-            allowed.push(name);
         }
         Ok(allowed)
     }
@@ -821,6 +851,18 @@ pub fn normalize_branch(name: &str) -> String {
         normalized.truncate(128);
     }
     normalized.trim_end_matches('-').to_owned()
+}
+
+/// The branch the create_pull_request handler pushes for a request's
+/// BRANCH: its name normalized, behind PREFIX unless it starts with it.
+pub(crate) fn handler_branch(prefix: &str, branch: &str) -> String {
+    let prefix = normalize_branch(prefix);
+    let branch = normalize_branch(js_trim(branch));
+    if !prefix.is_empty() && !branch.starts_with(&prefix) {
+        format!("{prefix}{branch}")
+    } else {
+        branch
+    }
 }
 
 /// A handler's setting KEY of CONFIG as text.
@@ -962,9 +1004,20 @@ fn shape(output: &str, item: &Map<String, Value>) -> Vec<String> {
                 .map(|key| format!("a {output} whose {key} is not text")),
         );
     }
-    if matches!(output, ADD_LABELS | REMOVE_LABELS | CREATE_ISSUE) {
+    if matches!(
+        output,
+        ADD_LABELS | REMOVE_LABELS | CREATE_ISSUE | CREATE_PULL_REQUEST
+    ) {
         match item.get("labels") {
             None => {}
+            Some(Value::Array(labels))
+                if output == CREATE_PULL_REQUEST && labels.len() > MAX_LABELS =>
+            {
+                errors.push(format!(
+                    "a {output} with more than {MAX_LABELS} labels, which agentic-job publish \
+                     does not add"
+                ));
+            }
             Some(Value::Array(labels)) => errors.extend(
                 labels
                     .iter()
@@ -1087,6 +1140,8 @@ enum Op {
         /// Why it fails before anything is pushed, as gh-aw's handler fails it.
         failure: Option<String>,
         pr: Box<PullRequest>,
+        /// Added once it is open, as [`pull_request_labels`] decided them.
+        labels: Vec<String>,
     },
     Labels {
         index: usize,
@@ -1179,7 +1234,7 @@ struct PushRequest {
     patch: Vec<u8>,
     files: Vec<String>,
     /// `max_patch_size`, which bounds the changed files too.
-    max_kb: u64,
+    max_kb: Option<u64>,
     allow_workflows: bool,
     /// How gh-aw's handler ends it before it reads the forge, if it does.
     early: Option<Early>,
@@ -1473,12 +1528,14 @@ fn plan(
                     push: Box::new(branch_push(&item, config, checked, report, policy)?),
                 });
             }
+            let labels = pull_request_labels(&item, config)?;
             let (pr, failure) = pull_request(&item, config, checked, report, policy, run)?;
             Ok(Op::PullRequest {
                 index,
                 max,
                 failure,
                 pr: Box::new(pr),
+                labels,
             })
         });
         match decided {
@@ -1539,11 +1596,6 @@ fn pull_request(
             "a create_pull_request for another base than {base}"
         );
     }
-    ensure!(
-        item.get("labels")
-            .is_none_or(|labels| labels.as_array().is_some_and(Vec::is_empty)),
-        "a create_pull_request with labels, which agentic-job publish does not add"
-    );
     let text = |key: &str| {
         item.get(key)
             .and_then(Value::as_str)
@@ -1553,17 +1605,25 @@ fn pull_request(
 
     // The branch the handler pushes: its name normalized, behind the
     // prefix, which apply.yml's guard has the run's own.
-    let prefix = normalize_branch(setting(config, "branch_prefix").unwrap_or_default());
-    let mut branch = normalize_branch(js_trim(branch));
-    ensure!(!branch.is_empty(), "a create_pull_request without a branch");
-    if !prefix.is_empty() && !branch.starts_with(&prefix) {
-        branch = format!("{prefix}{branch}");
-    }
+    ensure!(
+        !normalize_branch(js_trim(branch)).is_empty(),
+        "a create_pull_request without a branch"
+    );
+    let branch = handler_branch(setting(config, "branch_prefix").unwrap_or_default(), branch);
 
     let patch = report
         .patch
         .as_ref()
         .context("a create_pull_request, and check accepted no patch")?;
+    if let Some(stack) = &policy.stack_base {
+        ensure!(
+            base == policy.base
+                && head_repo.eq_ignore_ascii_case(&stack.repo)
+                && patch.base_commit == stack.commit
+                && branch != base,
+            "the stacked PR must start at the admitted head and use a new branch in its repository"
+        );
+    }
     ensure!(
         patch.commit_files.is_none(),
         "a replacement series, which only a push carries"
@@ -1587,7 +1647,7 @@ fn pull_request(
         "check's base commit {:?} is not a commit id",
         patch.base_commit
     );
-    let bytes = (checked.read)(&checked.dir.join(&name), policy.max_patch_bytes)
+    let bytes = (checked.read)(&checked.dir.join(&name), policy.patch_read_limit())
         .with_context(|| format!("the patch {name}"))?;
     ensure!(
         bytes.len() == patch.bytes,
@@ -1635,6 +1695,7 @@ fn pull_request(
         PullRequest {
             replay: patch.replay.clone(),
             base: base.to_owned(),
+            base_repo: policy.stack_base.as_ref().map(|base| base.repo.clone()),
             base_commit: patch.base_commit.clone(),
             push_repo: head_repo.to_owned(),
             private: policy.private,
@@ -1656,6 +1717,46 @@ fn pull_request(
     ))
 }
 
+/// The labels ITEM asks for, which gh-aw's handler adds to the pull
+/// request once it is open, held to the handler's CONFIG: each one its
+/// `allowed` lists, case ignored as check compares them. gh-aw's handler
+/// has no such list; the bounds' keeps an agent from naming a label that
+/// starts other automation (a merge or a privileged CI label). Without
+/// one no label is added, and a request naming any is refused before
+/// anything is written.
+fn pull_request_labels(
+    item: &Map<String, Value>,
+    config: &Map<String, Value>,
+) -> Result<Vec<String>> {
+    let labels: Vec<String> = item
+        .get("labels")
+        .map(|labels| serde_json::from_value(labels.clone()))
+        .transpose()
+        .context("the request's labels")?
+        .unwrap_or_default();
+    if labels.is_empty() {
+        return Ok(labels);
+    }
+    let allowed: Vec<String> = config
+        .get("allowed")
+        .map(|allowed| serde_json::from_value(allowed.clone()))
+        .transpose()
+        .context("the create_pull_request handler's allowed is not a list of labels")?
+        .unwrap_or_default();
+    let mut kept: Vec<String> = Vec::new();
+    for label in labels {
+        ensure!(
+            allowed.iter().any(|name| name.eq_ignore_ascii_case(&label)),
+            "a create_pull_request with the label {label:?}, which the bounds' allowed labels \
+             for it do not list"
+        );
+        if !kept.contains(&label) {
+            kept.push(label);
+        }
+    }
+    Ok(kept)
+}
+
 /// Why gh-aw's handler fails the patch FILES of BYTES under CONFIG before
 /// it pushes anything, if it does: its file count, size and protected
 /// files, as it counts them.
@@ -1664,9 +1765,10 @@ fn pull_request_failure(
     bytes: &[u8],
     files: &[String],
 ) -> Option<String> {
-    let max_files = positive(config, "max_patch_files", 100);
     let count = files.len() as u64;
-    if count > max_files {
+    if let Some(max_files) = positive(config, "max_patch_files")
+        && count > max_files
+    {
         return Some(format!(
             "E003: Cannot create pull request with more than {max_files} files (received {count}). \
              To increase the limit, set `max-patch-files: {count}` (or higher) under \
@@ -1687,23 +1789,22 @@ fn pull_request_failure(
     })
 }
 
-/// A handler's setting KEY of CONFIG where it is a positive integer, or
-/// DEFAULT.
-fn positive(config: &Map<String, Value>, key: &str, default: u64) -> u64 {
-    config
-        .get(key)
-        .and_then(Value::as_u64)
-        .filter(|n| *n > 0)
-        .unwrap_or(default)
+/// A handler's optional positive integer setting KEY of CONFIG.
+fn positive(config: &Map<String, Value>, key: &str) -> Option<u64> {
+    config.get(key).and_then(Value::as_u64).filter(|n| *n > 0)
 }
 
 /// Why the handlers that carry a patch fail BYTES for its size under
 /// CONFIG, if they do.
 fn patch_size_failure(config: &Map<String, Value>, bytes: &[u8]) -> Option<String> {
-    let max_kb = positive(config, "max_patch_size", 4096);
+    let max_kb = configured_patch_size(config)?;
     let kb = (bytes.len() as u64).div_ceil(1024);
     (kb > max_kb)
         .then(|| format!("Patch size ({kb} KB) exceeds maximum allowed size ({max_kb} KB)"))
+}
+
+fn configured_patch_size(config: &Map<String, Value>) -> Option<u64> {
+    handler_patch_size_kib(config.get("max_patch_size").and_then(Value::as_u64))
 }
 
 /// Those of FILES the handlers that carry a patch take for protected
@@ -1824,7 +1925,7 @@ fn branch_push(
         "check read the patch against {}, not the head {head} the run was asked for",
         patch.base_commit
     );
-    let bytes = (checked.read)(&checked.dir.join(&name), policy.max_patch_bytes)
+    let bytes = (checked.read)(&checked.dir.join(&name), policy.patch_read_limit())
         .with_context(|| format!("the patch {name}"))?;
     ensure!(
         bytes.len() == patch.bytes,
@@ -1870,7 +1971,7 @@ fn branch_push(
         head: head.to_owned(),
         patch: bytes,
         files: patch.files.clone(),
-        max_kb: positive(config, "max_patch_size", 4096),
+        max_kb: configured_patch_size(config),
         allow_workflows: config.get("allow_workflows") == Some(&Value::Bool(true)),
         early,
     })
@@ -2044,9 +2145,14 @@ fn xml_marker(run: &Run, run_url: &str) -> String {
 }
 
 /// gh-aw's default footer: who made it, for which item, and the search
-/// for what else the workflow made where there is one.
+/// for what else the workflow made where there is one. With the policy's
+/// `[provenance] footer`, that text alone, with the run's link for its
+/// `{run_url}`.
 fn footer(run: &Run, triggering: Option<&str>, history: Option<&str>) -> String {
     let run_url = run.run_url();
+    if let Some(footer) = run.visible_footer() {
+        return format!("{footer}\n\n{}", xml_marker(run, &run_url));
+    }
     let triggering = triggering.map(|n| format!(" for {n}")).unwrap_or_default();
     let history = history
         .map(|history| format!(" · [◷]({history})"))
@@ -2280,17 +2386,23 @@ const SUBMIT_REVIEW: &str = "submit_pull_request_review";
 /// Publishes OPS in order with PUBLISHER, allowing the DEFAULTS mentions,
 /// and returns how each ended. Review comments are buffered, and submitted
 /// in one review after the others, as gh-aw's handler manager submits
-/// them.
+/// them. A held comment needs the live branch to match the commit made by
+/// the push before it, or the one the applied guard verified or pushed.
 fn publish(
     ops: &[Op],
     publisher: &GithubPublisher,
     run: &Run,
     defaults: &[String],
+    held: Option<HeldComment<'_>>,
     log: &mut dyn FnMut(&Annotation),
 ) -> Result<Published> {
     let mut outcomes: Vec<Outcome> = Vec::new();
     let mut processed: std::collections::BTreeMap<&str, u64> = Default::default();
     let mut pushed_failed = None;
+    let mut pushed = held
+        .as_ref()
+        .and_then(|held| held.guarded)
+        .map(|prior| prior.commit.to_owned());
     let mut review = Review::default();
     for op in ops {
         let count = processed.entry(op.output()).or_default();
@@ -2314,9 +2426,23 @@ fn publish(
             ),
             (op, _) => {
                 let mut buffer = (outcomes.len(), &mut review);
-                publish_one(op, publisher, run, defaults, &mut buffer, log)
+                let verified = match (&held, op) {
+                    (Some(held), Op::Comment { .. }) => held
+                        .verify(publisher, pushed.as_deref())
+                        .map(|()| pushed.as_deref()),
+                    _ => Ok(None),
+                };
+                match verified {
+                    Ok(commit) => {
+                        publish_one(op, publisher, run, defaults, &mut buffer, log, commit)
+                    }
+                    Err(err) => Outcome::failed(op, format!("not posted: {err:#}")),
+                }
             }
         };
+        if matches!(op, Op::Push { .. }) && outcome.kind == Kind::Success {
+            pushed = outcome.result["commit_sha"].as_str().map(str::to_owned);
+        }
         if outcome.kind == Kind::Failed {
             let error = outcome.error.clone().unwrap_or_default();
             log(&command(
@@ -2437,6 +2563,9 @@ fn buffer_review_comment(
         },
         &|host| run.keeps_link(host),
     );
+    // Each comment reads on its own in the diff, apart from the review's
+    // body: a policy's footer ends it too.
+    let body = run.with_visible_footer(&body);
     let mut sent = json!({"path": path, "line": line, "body": body});
     let mut metadata = json!({"path": path, "line": line});
     if let Some(start) = comment.start_line {
@@ -2895,6 +3024,7 @@ fn publish_one(
     defaults: &[String],
     review: &mut (usize, &mut Review),
     log: &mut dyn FnMut(&Annotation),
+    verified_push: Option<&str>,
 ) -> Outcome {
     let github = match publisher
         .github
@@ -2916,7 +3046,14 @@ fn publish_one(
             repo,
             issue,
             ..
-        } => match super::document::publish(&publisher.github, document, settings, repo, *issue) {
+        } => match super::document::publish(
+            &publisher.github,
+            document,
+            settings,
+            repo,
+            *issue,
+            run.visible_footer().as_deref(),
+        ) {
             Ok(result) => {
                 if let Some(error) = result["comment_error"].as_str() {
                     let mut outcome = Outcome::failed(op, error.to_owned());
@@ -2934,12 +3071,22 @@ fn publish_one(
         }
         Op::Comment {
             item, repo, issue, ..
-        } => comment(op, item, repo, *issue, defaults, publisher, run),
+        } => comment(
+            op,
+            item,
+            (repo, *issue),
+            defaults,
+            publisher,
+            run,
+            verified_push,
+        ),
         Op::PullRequest {
             failure: Some(failure),
             ..
         } => Outcome::failed(op, failure.clone()),
-        Op::PullRequest { pr, .. } => pull_request_outcome(op, pr, defaults, publisher, run),
+        Op::PullRequest { pr, labels, .. } => {
+            pull_request_outcome(op, (pr, labels), defaults, publisher, run, log)
+        }
         Op::Labels { request, .. } if request.add => add_labels(op, request, &publisher.github),
         Op::Labels { request, .. } => remove_labels(op, request, &publisher.github),
         Op::Close {
@@ -3256,7 +3403,7 @@ fn push_outcome(
             committer: Some(ACTIONS_COMMITTER),
             // So that the commit is the same whenever it is made.
             at_author_date: true,
-            max_changed_kb: Some(push.max_kb),
+            max_changed_kb: push.max_kb,
         },
         None,
     );
@@ -3364,11 +3511,11 @@ fn unpushable(
 fn comment(
     op: &Op,
     item: &Map<String, Value>,
-    repo: &str,
-    issue: u64,
+    (repo, issue): (&str, u64),
     defaults: &[String],
     publisher: &GithubPublisher,
     run: &Run,
+    verified_push: Option<&str>,
 ) -> Outcome {
     // The item's author may be mentioned, where the forge says who it is.
     let mut aliases = Vec::new();
@@ -3402,8 +3549,11 @@ fn comment(
         Ok(triggering) => triggering,
         Err(err) => return Outcome::failed(op, format!("{err:#}")),
     };
+    let verified = verified_push
+        .map(check::verified_push_note)
+        .unwrap_or_default();
     let body = format!(
-        "{body}\n\n{}",
+        "{verified}{body}\n\n{}",
         footer(
             run,
             triggering.as_deref(),
@@ -3484,15 +3634,18 @@ fn comment(
     }
 }
 
-/// Opens the pull request PR, as gh-aw's handler does.
+/// Opens the pull request PR and adds its LABELS, as gh-aw's handler
+/// does: labels the forge will not add are a warning, not a failure.
 fn pull_request_outcome(
     op: &Op,
-    pr: &PullRequest,
+    (pr, labels): (&PullRequest, &[String]),
     defaults: &[String],
     publisher: &GithubPublisher,
     run: &Run,
+    log: &mut dyn FnMut(&Annotation),
 ) -> Outcome {
-    let body = match pull_request_body(&pr.body, defaults, publisher, run) {
+    let repo = pr.base_repo.as_deref().unwrap_or(&publisher.repo);
+    let body = match pull_request_body(&pr.body, defaults, repo, run) {
         Ok(body) => body,
         Err(err) => return Outcome::failed(op, format!("{err:#}")),
     };
@@ -3510,6 +3663,24 @@ fn pull_request_outcome(
     };
     match publisher.open_pull_request(&pr) {
         Ok(made) => {
+            if !labels.is_empty() {
+                let added = made
+                    .number
+                    .context("the forge named no number")
+                    .and_then(|number| {
+                        publisher.github.labels_retrying(
+                            &format!("/repos/{repo}/issues/{number}/labels"),
+                            &json!({"labels": labels}),
+                            &format!("add labels to PR #{number}"),
+                        )
+                    });
+                if let Err(err) = added {
+                    log(&command(
+                        "warning",
+                        &format!("Failed to add labels to {}: {err:#}", made.url),
+                    ));
+                }
+            }
             let temporary_id = temporary_id();
             Outcome {
                 output: CREATE_PULL_REQUEST,
@@ -3517,7 +3688,7 @@ fn pull_request_outcome(
                 kind: Kind::Success,
                 result: json!({"success": true, "number": made.number, "url": made.url,
                     "id": made.id, "metadata": {"node_id": made.node_id}, "branch_name": pr.branch,
-                    "temporaryId": temporary_id, "repo": publisher.repo, "head_repo": pr.push_repo,
+                    "temporaryId": temporary_id, "repo": repo, "head_repo": pr.push_repo,
                     "base": pr.base}),
                 error: None,
             }
@@ -3529,12 +3700,7 @@ fn pull_request_outcome(
 /// A pull request's BODY, without a first heading repeating the title, as
 /// gh-aw's handler writes it: sanitized, with the footer, the workflow's
 /// marker and the run's provenance.
-fn pull_request_body(
-    body: &str,
-    defaults: &[String],
-    publisher: &GithubPublisher,
-    run: &Run,
-) -> Result<String> {
+fn pull_request_body(body: &str, defaults: &[String], repo: &str, run: &Run) -> Result<String> {
     let body = sanitize_with(
         body,
         MAX_SANITIZED,
@@ -3545,7 +3711,7 @@ fn pull_request_body(
         &|host| run.keeps_link(host),
     );
     let triggering = run.triggering(CREATE_PULL_REQUEST)?;
-    let history = history_url(run, &publisher.repo, "pullrequests", false);
+    let history = history_url(run, repo, "pullrequests", false);
     let mut lines: Vec<String> = body.split('\n').map(str::to_owned).collect();
     lines.push(String::new());
     lines.push(footer(run, triggering.as_deref(), Some(&history)));
@@ -4438,6 +4604,135 @@ fn warn_of_failure(rest: &[Value], failed: &Outcome) -> Vec<Value> {
         .collect()
 }
 
+/// Evidence from the applied guard, not the agent or its checked upload.
+/// The publisher still verifies that this is the live branch tip.
+#[derive(Clone, Copy)]
+pub struct GuardedPush<'a> {
+    pub commit: &'a str,
+    /// The guard pushed a replacement in this attempt, rather than finding it already applied.
+    pub made: bool,
+}
+
+struct HeldComment<'a> {
+    head_repo: &'a str,
+    branch: &'a str,
+    guarded: Option<GuardedPush<'a>>,
+}
+
+impl HeldComment<'_> {
+    fn verify(&self, publisher: &GithubPublisher, commit: Option<&str>) -> Result<()> {
+        let commit = commit.with_context(|| {
+            format!("the {PUSH_TO_PULL_REQUEST_BRANCH} it follows was not made")
+        })?;
+        ensure!(super::COMMIT_RE.is_match(commit), "invalid pushed commit");
+        let remote = format!("{}/{}.git", publisher.git, self.head_repo);
+        let reference = format!("refs/heads/{}", self.branch);
+        let dir = tempfile::tempdir().context("verifying the pushed branch")?;
+        let github = publisher.github.for_role(super::roles::Role::ForkPush)?;
+        let found = github.git().run(
+            dir.path(),
+            &["ls-remote", "--refs", &remote, &reference],
+            None,
+        )?;
+        ensure!(
+            found.trim_end() == format!("{commit}\t{reference}"),
+            "the branch {} of {} no longer holds the verified push {commit}",
+            self.branch,
+            self.head_repo
+        );
+        Ok(())
+    }
+}
+
+/// Bind an own-author dispute to the checked push's destination before publishing.
+fn held_comment<'a>(
+    checked: &'a Checked<'a>,
+    guarded: Option<GuardedPush<'a>>,
+    publisher: &GithubPublisher,
+) -> Result<Option<HeldComment<'a>>> {
+    let Checked {
+        items,
+        handlers,
+        upload,
+        policy,
+    } = checked;
+    let count = |output: &str| items.iter().filter(|item| item["type"] == output).count();
+    let Some(push) = policy
+        .safe_outputs
+        .push_to_pull_request_branch
+        .as_ref()
+        .filter(|_| check::own_author_run(policy) && count(ADD_COMMENT) != 0)
+    else {
+        return Ok(None);
+    };
+    if let Some(error) = check::own_comment_routing(policy) {
+        bail!("{error}");
+    }
+    ensure!(
+        count(ADD_COMMENT) == 1,
+        "only one own_author add_comment is allowed"
+    );
+    let config = handlers.get(ADD_COMMENT).unwrap_or(&Value::Null);
+    ensure!(
+        config["target-repo"]
+            .as_str()
+            .is_some_and(|repo| repo.eq_ignore_ascii_case(&policy.repo))
+            && publisher.item_repo.eq_ignore_ascii_case(&policy.repo)
+            && config["target"].as_str() == Some(push.target.as_str()),
+        "the add_comment handler's destination is not {}#{}, the pull request pushed to, in a \
+         run admitted for its own_author's pull request",
+        policy.repo,
+        push.target
+    );
+    let report = read_report(upload)?;
+    ensure!(
+        report.ok
+            && report.errors.is_empty()
+            && report
+                .items
+                .iter()
+                .any(|item| check::item_type(item) == PUSH_TO_PULL_REQUEST_BRANCH
+                    && item.get("branch").and_then(Value::as_str) == Some(policy.base.as_str())),
+        "an add_comment without a checked {PUSH_TO_PULL_REQUEST_BRANCH}, in a run admitted \
+         for its own_author's pull request"
+    );
+    match (count(PUSH_TO_PULL_REQUEST_BRANCH), guarded) {
+        (1, None) => {}
+        (0, Some(prior)) => ensure!(
+            super::COMMIT_RE.is_match(prior.commit)
+                && prior.commit != push.head
+                && (!prior.made
+                    || report
+                        .patch
+                        .is_some_and(|patch| patch.commit_files.is_some())),
+            "invalid guarded push for an own_author add_comment"
+        ),
+        _ => bail!(
+            "an own_author add_comment requires exactly one push, pending or verified by the applied guard"
+        ),
+    }
+    let config = handlers
+        .get(PUSH_TO_PULL_REQUEST_BRANCH)
+        .unwrap_or(&Value::Null);
+    let head_repo = config["head-repo"]
+        .as_str()
+        .filter(|repo| REPO_RE.is_match(repo))
+        .context("the paired push has no valid head-repo")?;
+    ensure!(
+        config["target"].as_str() == Some(push.target.as_str())
+            && config["head"].as_str() == Some(push.head.as_str())
+            && config["target-repo"]
+                .as_str()
+                .is_some_and(|repo| repo.eq_ignore_ascii_case(&policy.repo)),
+        "the paired push handler's destination differs from policy"
+    );
+    Ok(Some(HeldComment {
+        head_repo,
+        branch: &policy.base,
+        guarded,
+    }))
+}
+
 /// What apply's earlier steps leave [`apply`]: the requests, the
 /// handlers' configuration, check's upload and its policy.
 #[derive(Clone, Copy)]
@@ -4470,12 +4765,28 @@ pub fn apply(
     records: &Records<'_>,
     log: &mut dyn FnMut(&Annotation),
 ) -> Result<bool> {
+    apply_with_guarded_push(checked, None, run, publisher, records, log)
+}
+
+/// Publish after the applied guard, which may have removed a verified push.
+pub fn apply_with_guarded_push(
+    checked: &Checked<'_>,
+    guarded: Option<GuardedPush<'_>>,
+    run: &Run,
+    publisher: &GithubPublisher,
+    records: &Records<'_>,
+    log: &mut dyn FnMut(&Annotation),
+) -> Result<bool> {
     let Checked {
         items,
         handlers,
         upload,
         policy,
     } = *checked;
+    let run = &Run {
+        provenance_footer: policy.provenance_footer.clone(),
+        ..run.clone()
+    };
     let refuse = |errors: Vec<String>| -> Result<bool> {
         bail!(
             "agentic-job publish refused the run, and nothing was published: {}",
@@ -4508,6 +4819,10 @@ pub fn apply(
             "advisory handler destination differs from policy"
         );
     }
+    let held = match held_comment(checked, guarded, publisher) {
+        Ok(held) => held,
+        Err(error) => return refuse(vec![format!("{error:#}")]),
+    };
     let Split { ours, rest } = match split(items, &policy.native_handlers) {
         Ok(split) => split,
         Err(errors) => return refuse(errors),
@@ -4526,10 +4841,13 @@ pub fn apply(
             "document runs permit one document and no other writing outputs"
         );
     }
-    let ops = match plan(ours, handlers, &upload, policy, run) {
+    let mut ops = match plan(ours, handlers, &upload, policy, run) {
         Ok(ops) => ops,
         Err(errors) => return refuse(errors),
     };
+    if held.is_some() {
+        ops.sort_by_key(|op| matches!(op, Op::Comment { .. }));
+    }
     // A refusal too, so before the remainder hands gh-aw the rest; only
     // the routed comments, pull requests, issues and review comments keep
     // mentions, and so read the event's people.
@@ -4554,7 +4872,21 @@ pub fn apply(
     let remainder = json!({"items": rest, "errors": []}).to_string();
     std::fs::write(records.remainder, remainder)
         .with_context(|| format!("writing {}", records.remainder.display()))?;
-    let Published { outcomes, reviewed } = publish(&ops, publisher, run, &defaults, log)?;
+    let guarded_outcome = held.as_ref().and_then(|held| {
+        let prior = held.guarded.filter(|prior| prior.made)?;
+        Some(Outcome {
+            output: PUSH_TO_PULL_REQUEST_BRANCH,
+            index: 0,
+            kind: Kind::Success,
+            result: json!({"commit_sha": prior.commit, "branch_name": held.branch,
+                "commit_url": format!("{}/{}/commit/{}", run.server, held.head_repo, prior.commit)}),
+            error: None,
+        })
+    });
+    let Published {
+        mut outcomes,
+        reviewed,
+    } = publish(&ops, publisher, run, &defaults, held, log)?;
     if let Some(failed) = outcomes
         .iter()
         .find(|o| o.kind == Kind::Failed && CODE_PUSHES.contains(&o.output))
@@ -4579,6 +4911,11 @@ pub fn apply(
         );
     for entry in entries {
         writeln!(made, "{entry}").with_context(|| format!("writing {}", records.made.display()))?;
+    }
+    // The guard already wrote its replacement to the manifest. Count it in
+    // the joint publisher result without writing a duplicate manifest entry.
+    if let Some(outcome) = guarded_outcome {
+        outcomes.insert(0, outcome);
     }
     if let Some(report) = error_report(run, records.workflow, &outcomes, &timestamp) {
         std::fs::write(records.errors, report)
@@ -4667,6 +5004,7 @@ mod tests {
     use super::super::REPORT_FILE;
     use super::super::tests::upload;
     use super::*;
+
     use crate::apply::testing::{PROVENANCE, Request, TOKEN, serve, sh};
     use crate::check::BASE_COMMIT_HEADER;
     use crate::contract::NATIVE_OUTPUTS;
@@ -4916,13 +5254,20 @@ mod tests {
                     });
                     (201, comment.to_string())
                 }
-                "POST" if path == format!("/repos/{REPO}/pulls") => {
+                "POST"
+                    if [REPO, FORK]
+                        .iter()
+                        .any(|repo| path == format!("/repos/{repo}/pulls")) =>
+                {
                     next_id += 1;
+                    let repo = path
+                        .trim_start_matches("/repos/")
+                        .trim_end_matches("/pulls");
                     let pull = json!({
                         "id": next_id,
                         "node_id": format!("N_{next_id}"),
                         "number": 1,
-                        "html_url": format!("{SERVER}/{REPO}/pull/1"),
+                        "html_url": format!("{SERVER}/{repo}/pull/1"),
                     });
                     (201, pull.to_string())
                 }
@@ -5093,7 +5438,8 @@ mod tests {
         let branch = git["patch"]["branch"].as_str().unwrap();
         let name = check::patch_file_name(branch);
         std::fs::write(checked.join(&name), &patch).unwrap();
-        let files: Vec<&String> = git["patch"]["files"].as_object().unwrap().keys().collect();
+        let mut files: Vec<&String> = git["patch"]["files"].as_object().unwrap().keys().collect();
+        files.sort_unstable();
         let report = json!({"ok": true, "errors": [], "items": [], "patch": {
             "file": name, "bytes": patch.len(), "base_commit": base, "files": files}});
         std::fs::write(checked.join(REPORT_FILE), report.to_string()).unwrap();
@@ -5461,7 +5807,7 @@ mod tests {
                 issue: 7,
                 max: 1,
             };
-            let outcome = comment(&op, &item, REPO, 7, &[], &publisher, &run);
+            let outcome = comment(&op, &item, (REPO, 7), &[], &publisher, &run, None);
             assert_eq!(
                 outcome.kind == Kind::Success,
                 success,
@@ -5620,6 +5966,14 @@ mod tests {
                 vec![with(&pr, "dependencies", json!(["x"]))],
                 "the field \"dependencies\"",
             ),
+            (
+                vec![with(&pr, "labels", json!(vec!["a"; MAX_LABELS + 1]))],
+                "more than 10 labels",
+            ),
+            (
+                vec![with(&pr, "labels", json!(["@owner"]))],
+                "with the label \"@owner\"",
+            ),
             (vec![json!("x")], "not an object"),
         ] {
             let errors = split(&items, &routed).unwrap_err();
@@ -5633,6 +5987,21 @@ mod tests {
     /// A checked upload of the corpus's pull request, its repositories
     /// under the directory returned, and the handlers' configuration.
     fn pull_request_case() -> (tempfile::TempDir, PathBuf, Value) {
+        pull_request_case_with_files(0)
+    }
+
+    fn pull_request_case_with_files(extra_files: usize) -> (tempfile::TempDir, PathBuf, Value) {
+        pull_request_case_with(|git| {
+            for n in 0..extra_files {
+                git["patch"]["files"][format!("file-{n:03}.txt")] = json!("x\n");
+            }
+        })
+    }
+
+    /// [`pull_request_case`], its repositories' history changed by EDIT.
+    fn pull_request_case_with(
+        edit: impl FnOnce(&mut Value),
+    ) -> (tempfile::TempDir, PathBuf, Value) {
         let cases: Vec<Value> =
             serde_json::from_value(read_json(&corpus().join("cases.json"))).unwrap();
         let case = cases
@@ -5642,11 +6011,404 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let checked = root.path().join("checked");
         std::fs::create_dir_all(&checked).unwrap();
-        repositories(&case["git"], root.path(), &checked);
+        let mut git_case = case["git"].clone();
+        edit(&mut git_case);
+        repositories(&git_case, root.path(), &checked);
         let golden = read_json(&corpus().join("create-pull-request.json"));
         let mut handlers = golden["attempts"][0]["handler_config"].clone();
         handlers[ADD_COMMENT] = json!({"max": 2, "target-repo": REPO, "target": "7"});
         (root, checked, handlers)
+    }
+
+    #[test]
+    fn native_publication_does_not_restore_unset_patch_limits() {
+        let (root, dir, mut handlers) = pull_request_case_with_files(101);
+        let mut policy = policy();
+        policy.max_patch_bytes = None;
+        let pr = policy.safe_outputs.create_pull_request.as_mut().unwrap();
+        pr.max_patch_size = None;
+        pr.max_patch_files = None;
+        handlers[CREATE_PULL_REQUEST]
+            .as_object_mut()
+            .unwrap()
+            .remove("max_patch_size");
+        handlers[CREATE_PULL_REQUEST]
+            .as_object_mut()
+            .unwrap()
+            .remove("max_patch_files");
+
+        let items = [pull_request_item()];
+        let (github, sent) = forge(&json!({}), &[]);
+        let run = run(1, github.api_url());
+        let publisher = GithubPublisher {
+            github,
+            git: root.path().display().to_string(),
+            item_repo: REPO.into(),
+            repo: REPO.into(),
+        };
+        let fork = root.path().join(format!("{FORK}.git"));
+        // Run refusals before success so each attempt starts without a pushed branch.
+        for limit in [
+            Some(("max_patch_files", 100, "more than 100 files")),
+            Some(("max_patch_size", 1, "exceeds maximum allowed size")),
+            None,
+        ] {
+            let mut handlers = handlers.clone();
+            if let Some((key, cap, _)) = limit {
+                handlers[CREATE_PULL_REQUEST][key] = json!(cap);
+            }
+            let records = tempfile::tempdir().unwrap();
+            let path = |file: &str| records.path().join(file);
+            let ok = apply(
+                &Checked {
+                    items: &items,
+                    handlers: handlers.as_object().unwrap(),
+                    upload: upload(&dir),
+                    policy: &policy,
+                },
+                &run,
+                &publisher,
+                &Records {
+                    remainder: &path("remainder.json"),
+                    made: &path("made.jsonl"),
+                    errors: &path("errors.json"),
+                    output: None,
+                    summary: None,
+                    workflow: "agentic-job",
+                },
+                &mut |_| {},
+            )
+            .unwrap();
+            assert_eq!(ok, limit.is_none());
+            if let Some((_, _, want)) = limit {
+                assert!(
+                    read_json(&path("errors.json"))["failures"][0]["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains(want)
+                );
+                assert!(sent.lock().unwrap().is_empty());
+                assert_eq!(
+                    sh(&fork, &["for-each-ref", "--format=%(refname)"]),
+                    "refs/heads/main"
+                );
+            } else {
+                assert!(
+                    sent.lock()
+                        .unwrap()
+                        .iter()
+                        .any(|request| request.line.starts_with("POST /repos/owner/repo/pulls "))
+                );
+                let branch = handlers[CREATE_PULL_REQUEST]["branch_prefix"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+                    + "agent-run-4242";
+                let commits = pushed(root.path(), &branch, "main");
+                assert_eq!(commits.as_array().unwrap().len(), 1);
+                assert_eq!(commits[0]["files"].as_array().unwrap().len(), 102);
+            }
+        }
+    }
+
+    /// A pull request's labels are added once it is open, ordinary or
+    /// endpoint-replayed, and only those the handler's `allowed` lists: one
+    /// it does not refuses the run before anything is pushed. Adding them
+    /// is tried again while GitHub cannot resolve the new pull request's
+    /// node, and a refusal is only a warning. A dispatch's bot actor
+    /// publishes too, its `NAME` neutralized, where a person's mention is
+    /// kept.
+    #[test]
+    fn labels_and_dispatch_actors_on_a_native_pull_request() {
+        const ENDPOINT: &str = "https://inference.example.invalid/v1";
+        const UNRESOLVED: &str = "Could not resolve to a node with the global id of 'PR_1'";
+        const REFUSED: &str = "Label names must be unique";
+        let allowed = json!(["agent-implement", "documentation"]);
+        for (labels, replay, actor, fault, ok) in [
+            (json!([]), false, "owner", None, true),
+            (
+                json!(["agent-implement", "Documentation"]),
+                false,
+                "owner",
+                None,
+                true,
+            ),
+            (json!(["agent-implement"]), true, "owner", None, true),
+            (json!([]), false, "renovate[bot]", None, true),
+            (
+                json!(["agent-implement"]),
+                false,
+                "owner",
+                Some(UNRESOLVED),
+                true,
+            ),
+            (
+                json!(["agent-implement"]),
+                false,
+                "owner",
+                Some(REFUSED),
+                true,
+            ),
+            (
+                json!(["agent-implement", "automerge"]),
+                false,
+                "owner",
+                None,
+                false,
+            ),
+        ] {
+            let case = format!("{labels} replay={replay} {actor} {fault:?}");
+            let (root, dir, mut handlers) = pull_request_case_with(|git| {
+                if replay {
+                    git["files"]["endpoint.conf"] = json!(format!("url={ENDPOINT}\n"));
+                    git["patch"]["files"]["endpoint.conf"] =
+                        json!(format!("url={ENDPOINT}\nretries=2\n"));
+                }
+            });
+            handlers[CREATE_PULL_REQUEST]["allowed"] = allowed.clone();
+            if replay {
+                // What check hands over for an endpoint-redacted patch: the
+                // endpoint replaced in its old side, and the receipt binding
+                // the redacted bytes to the base and the trial's tree.
+                let report_path = dir.join(REPORT_FILE);
+                let mut report = read_json(&report_path);
+                let name = dir.join(report["patch"]["file"].as_str().unwrap());
+                let patch = std::fs::read_to_string(&name)
+                    .unwrap()
+                    .replace(&format!(" url={ENDPOINT}\n"), " url=<inference-address>\n");
+                assert!(patch.contains("<inference-address>"), "{case}");
+                std::fs::write(&name, &patch).unwrap();
+                report["patch"]["bytes"] = json!(patch.len());
+                report["patch"]["replay"] = json!({
+                    "patch_sha256": crate::replay::digest(patch.as_bytes()),
+                    "base_commit": report["patch"]["base_commit"],
+                    "literals": [crate::replay::Literal::new(ENDPOINT).unwrap()],
+                    "tree": git(&root.path().join("seed"), &["rev-parse", "agent^{tree}"]),
+                });
+                std::fs::write(&report_path, report.to_string()).unwrap();
+            }
+            let mut item = pull_request_item();
+            item["labels"] = labels.clone();
+            item["body"] = json!("Thanks @owner and @renovate.");
+            let mut seed = json!({});
+            seed[format!("/repos/{REPO}/issues/1")] = json!({"labels": []});
+            let faults: Vec<Value> = fault
+                .iter()
+                .map(|message| {
+                    json!({"method": "POST", "path": format!("/repos/{REPO}/issues/1/labels"),
+                        "status": 422, "answer": {"message": message}})
+                })
+                .collect();
+            let (github, sent) = forge(&seed, &faults);
+            let mut run = run(1, github.api_url());
+            run.actor = actor.into();
+            let publisher = GithubPublisher {
+                github,
+                git: root.path().display().to_string(),
+                item_repo: REPO.into(),
+                repo: REPO.into(),
+            };
+            let records = tempfile::tempdir().unwrap();
+            let path = |file: &str| records.path().join(file);
+            let mut warnings = Vec::new();
+            let result = apply(
+                &Checked {
+                    items: &[item],
+                    handlers: handlers.as_object().unwrap(),
+                    upload: upload(&dir),
+                    policy: &policy(),
+                },
+                &run,
+                &publisher,
+                &Records {
+                    remainder: &path("remainder.json"),
+                    made: &path("made.jsonl"),
+                    errors: &path("errors.json"),
+                    output: None,
+                    summary: None,
+                    workflow: "agentic-job",
+                },
+                &mut |annotation| warnings.push(format!("{annotation:?}")),
+            );
+            let sent = sent.lock().unwrap();
+            let fork = root.path().join(format!("{FORK}.git"));
+            if !ok {
+                let err = format!("{:#}", result.unwrap_err());
+                assert!(err.contains("\"automerge\""), "{case}: {err}");
+                assert!(sent.is_empty(), "{case}");
+                assert_eq!(
+                    sh(&fork, &["for-each-ref", "--format=%(refname)"]),
+                    "refs/heads/main",
+                    "{case}"
+                );
+                continue;
+            }
+            assert!(result.unwrap(), "{case}: {warnings:?}");
+            let posts: Vec<&str> = sent
+                .iter()
+                .filter(|request| request.line.starts_with("POST "))
+                .map(|request| request.line.trim_end_matches(" HTTP/1.1"))
+                .collect();
+            let opened = format!("POST /repos/{REPO}/pulls");
+            let labeled = format!("POST /repos/{REPO}/issues/1/labels");
+            let tries = match fault {
+                _ if labels == json!([]) => 0,
+                Some(UNRESOLVED) => 2,
+                _ => 1,
+            };
+            let expected: Vec<&str> = std::iter::once(opened.as_str())
+                .chain(std::iter::repeat_n(labeled.as_str(), tries))
+                .collect();
+            assert_eq!(posts, expected, "{case}");
+            for added in sent.iter().filter(|r| r.line.starts_with(&labeled)) {
+                assert_eq!(added.body, json!({"labels": labels}), "{case}");
+            }
+            let failed: Vec<&String> = warnings
+                .iter()
+                .filter(|warning| warning.contains("Failed to add labels"))
+                .collect();
+            if fault == Some(REFUSED) {
+                assert_eq!(failed.len(), 1, "{case}: {warnings:?}");
+                assert!(failed[0].contains(REFUSED), "{case}: {failed:?}");
+                assert!(failed[0].contains("Retryable: false"), "{case}: {failed:?}");
+            } else {
+                assert!(failed.is_empty(), "{case}: {warnings:?}");
+            }
+            let body = sent[sent
+                .iter()
+                .position(|r| r.line.starts_with(&opened))
+                .unwrap()]
+            .body["body"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert!(body.contains("`@renovate`"), "{case}: {body}");
+            assert_eq!(
+                body.contains("Thanks @owner "),
+                actor == "owner",
+                "{case}: {body}"
+            );
+            let branch = handlers[CREATE_PULL_REQUEST]["branch_prefix"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+                + "agent-run-4242";
+            let commits = pushed(root.path(), &branch, "main");
+            let files = commits[0]["files"].as_array().unwrap();
+            assert_eq!(files.contains(&json!("endpoint.conf")), replay, "{case}");
+            if replay {
+                // The trial's tree: the endpoint kept, never the placeholder.
+                assert_eq!(
+                    sh(&fork, &["show", &format!("{branch}:endpoint.conf")]).trim_end(),
+                    format!("url={ENDPOINT}\nretries=2"),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// A stacked pull request: on a lower run's dispatch branch, from a
+    /// branch of the output repository itself (`in-repo-pull-requests`),
+    /// opened against that branch and not as a cross-repository head.
+    #[test]
+    fn a_stacked_pull_request_from_the_repository_itself() {
+        stacked_pull_request(REPO, false);
+    }
+
+    #[test]
+    fn stack_base_publishes_a_pull_request_within_the_fork() {
+        stacked_pull_request(FORK, true);
+    }
+
+    fn stacked_pull_request(destination: &str, pinned: bool) {
+        const LOWER: &str = "dispatch/implement/agent-run-1";
+        const BRANCH: &str = "dispatch/implement/agent-run-4242";
+        let (root, dir, mut handlers) = pull_request_case_with(|git| {
+            git["branches"] = json!({LOWER: {"message": "Lower", "files": {"lower.txt": "x\n"}}});
+            git["patch"]["base"] = json!(LOWER);
+        });
+        handlers[CREATE_PULL_REQUEST]["base_branch"] = json!(LOWER);
+        handlers[CREATE_PULL_REQUEST]["branch_prefix"] = json!("dispatch/implement/");
+        handlers[CREATE_PULL_REQUEST]["head-repo"] = json!(destination);
+        handlers[CREATE_PULL_REQUEST]["allowed_repos"] = json!([destination]);
+        let mut policy = policy();
+        if pinned {
+            // The branch exists only in the fork, not in the output repository.
+            git(
+                &root.path().join(format!("{REPO}.git")),
+                &["branch", "-D", LOWER],
+            );
+            policy.base = LOWER.into();
+            policy.stack_base = Some(crate::contract::StackBase {
+                repo: destination.into(),
+                commit: read_report(&upload(&dir))
+                    .unwrap()
+                    .patch
+                    .unwrap()
+                    .base_commit,
+            });
+        }
+        let (github, sent) = forge(&json!({}), &[]);
+        let run = run(1, github.api_url());
+        let publisher = GithubPublisher {
+            github,
+            git: root.path().display().to_string(),
+            item_repo: REPO.into(),
+            repo: REPO.into(),
+        };
+        let records = tempfile::tempdir().unwrap();
+        let path = |file: &str| records.path().join(file);
+        let ok = apply(
+            &Checked {
+                items: &[pull_request_item()],
+                handlers: handlers.as_object().unwrap(),
+                upload: upload(&dir),
+                policy: &policy,
+            },
+            &run,
+            &publisher,
+            &Records {
+                remainder: &path("remainder.json"),
+                made: &path("made.jsonl"),
+                errors: &path("errors.json"),
+                output: None,
+                summary: None,
+                workflow: "agentic-job",
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(ok, "{}", read_json(&path("errors.json")));
+        let sent = sent.lock().unwrap();
+        let opened = sent
+            .iter()
+            .find(|request| {
+                request
+                    .line
+                    .starts_with(&format!("POST /repos/{destination}/pulls "))
+            })
+            .unwrap();
+        assert_eq!(opened.body["head"], BRANCH);
+        assert_eq!(opened.body["base"], LOWER);
+        assert!(opened.body.get("head_repo").is_none(), "{}", opened.body);
+        // On the lower branch, within its own repository and nowhere else.
+        let bare = |repo: &str| root.path().join(format!("{repo}.git"));
+        let log = sh(&bare(destination), &["log", "--format=%s", BRANCH]);
+        assert_eq!(
+            log.lines().take(2).collect::<Vec<_>>(),
+            ["lib: Check for overflow", "Lower"]
+        );
+        assert_eq!(
+            sh(
+                &bare(if destination == REPO { FORK } else { REPO }),
+                &[
+                    "for-each-ref",
+                    "--format=%(refname)",
+                    "refs/heads/dispatch/implement/agent-run-4242"
+                ]
+            ),
+            ""
+        );
     }
 
     /// What gh-aw's handlers would publish otherwise refuses the run
@@ -5702,7 +6464,15 @@ mod tests {
             (
                 pull_request_item(),
                 |_, item, _| item["labels"] = json!(["x"]),
-                "with labels",
+                "the label \"x\", which the bounds' allowed labels for it do not list",
+            ),
+            (
+                pull_request_item(),
+                |handlers, item, _| {
+                    handlers[CREATE_PULL_REQUEST]["allowed"] = json!(["y"]);
+                    item["labels"] = json!(["y", "x"]);
+                },
+                "the label \"x\"",
             ),
             (
                 pull_request_item(),
@@ -6024,6 +6794,55 @@ mod tests {
         );
     }
 
+    /// The policy's `[provenance] footer` takes the place of gh-aw's line
+    /// under a review, and ends each of its inline comments, which read on
+    /// their own in the diff; without it, gh-aw's line and the comments as
+    /// written. A comment's own footer is `tests/provenance_footer.rs`'s.
+    #[test]
+    fn a_configured_provenance_footer_ends_reviews_and_their_comments() {
+        let run_url = format!("{SERVER}/{REPO}/actions/runs/4242");
+        let line = format!("> Example footer, [run]({run_url})");
+        let (root, checked, case, _) = corpus_case("review-comment");
+        let handlers =
+            json!({CREATE_REVIEW_COMMENT: {"max": 1, "target-repo": REPO, "target": "7"}});
+        let items = [
+            json!({"type": CREATE_REVIEW_COMMENT, "path": "src/lib.rs", "line": 1, "body": "One."}),
+        ];
+        for footer in [Some("> Example footer, [run]({run_url})"), None] {
+            let mut policy = policy();
+            policy.provenance_footer = footer.map(str::to_owned);
+            let (ok, sent, _records) = publish_case(
+                &case,
+                root.path(),
+                &checked,
+                &items,
+                &handlers,
+                &policy,
+                &[],
+            );
+            assert!(ok);
+            let review = &sent
+                .iter()
+                .find(|request| {
+                    request
+                        .line
+                        .starts_with("POST /repos/owner/repo/pulls/7/reviews")
+                })
+                .unwrap()
+                .body;
+            let body = review["body"].as_str().unwrap();
+            let comment = review["comments"][0]["body"].as_str().unwrap();
+            if footer.is_some() {
+                assert!(body.contains(&format!("{line}\n\n<!-- ")), "{body}");
+                assert!(!body.contains("Generated by"), "{body}");
+                assert_eq!(comment, format!("One.\n\n{line}"));
+            } else {
+                assert!(body.contains("> Generated by [agentic-job]("), "{body}");
+                assert_eq!(comment, "One.");
+            }
+        }
+    }
+
     /// gh-aw's comments after a pull request that failed here start with
     /// the warning its handler manager puts first; nothing else changes.
     #[test]
@@ -6062,7 +6881,7 @@ mod tests {
         let mut heading = pull_request_item();
         heading["title"] = json!("Réparer");
         heading["body"] = json!("# Réparer\n\nA local reproduction.");
-        for (items, bot, want) in [
+        for (items, unread, want) in [
             (vec![comment_item(), issue.clone()], true, "look up"),
             (vec![comment_item(), heading, issue], false, "not ASCII"),
         ] {
@@ -6078,8 +6897,9 @@ mod tests {
             let path = |file: &str| records.path().join(file);
             let policy = policy();
             let mut run = run(1, "http://127.0.0.1:1");
-            if bot {
-                run.actor = "renovate[bot]".into();
+            if unread {
+                // A login gh-aw would read short, and look up.
+                run.actor = "owner_".into();
             }
             let err = apply(
                 &Checked {
@@ -6152,12 +6972,15 @@ mod tests {
             assert!(err.contains(want), "{err}");
         }
         // The mentions it keeps are the event's people, as gh-aw reads
-        // them; a name it would look up refuses the run.
+        // them, not a bot actor's name; another name it would look up
+        // refuses the run.
         for (event_name, actor, want) in [
             ("workflow_dispatch", "Owner", Ok(vec!["Owner".to_owned()])),
             ("workflow_dispatch", "", Ok(vec![])),
             ("push", "owner", Ok(vec![])),
-            ("workflow_dispatch", "renovate[bot]", Err("look up")),
+            ("workflow_dispatch", "renovate[bot]", Ok(vec![])),
+            ("workflow_dispatch", "Renovate[BOT]", Ok(vec![])),
+            ("workflow_dispatch", "owner_", Err("look up")),
         ] {
             let mut run = read(&[]).unwrap();
             run.event_name = event_name.into();
@@ -6364,6 +7187,225 @@ mod tests {
                     )) && body.ends_with("Pushed."),
                     "{body}"
                 );
+            }
+        }
+    }
+
+    /// A run admitted by `own_author` posts its comment only once the push
+    /// it asked for is made, here or before by the applied guard, and only
+    /// where both are published here, to the pull request pushed to.
+    #[test]
+    fn an_own_author_comment_waits_for_its_push() {
+        // Command-shaped, as a dispute must not be able to start its comment.
+        const DISPUTE: &str = "/review The finding does not apply.";
+        let body = format!("{DISPUTE}\n{}", "é".repeat(63_500 - DISPUTE.len()));
+        let comment = json!({"type": ADD_COMMENT, "body": body});
+        type Change = fn(&mut Value, &mut Policy, &Path);
+        type Case = (
+            &'static str,
+            bool,
+            Option<bool>,
+            Change,
+            Result<usize, &'static str>,
+        );
+        let cases: &[Case] = &[
+            ("after the push it follows", true, None, |_, _, _| {}, Ok(2)),
+            (
+                "after a push that was skipped",
+                true,
+                None,
+                |handlers, _, _| {
+                    handlers[PUSH_TO_PULL_REQUEST_BRANCH]["protected_files"] = json!(["sub.rs"]);
+                },
+                Ok(0),
+            ),
+            (
+                "alone, its push already made",
+                false,
+                Some(true),
+                |_, _, _| {},
+                Ok(1),
+            ),
+            (
+                "alone, its push no longer at the tip",
+                false,
+                Some(false),
+                |_, _, _| {},
+                Ok(0),
+            ),
+            (
+                "alone, with no proof of push",
+                false,
+                None,
+                |_, _, _| {},
+                Err("requires exactly one push, pending or verified by the applied guard"),
+            ),
+            (
+                "alone, with no push checked",
+                false,
+                None,
+                |_, _, checked| {
+                    let path = checked.join(REPORT_FILE);
+                    let mut report = read_json(&path);
+                    report["items"] = json!([]);
+                    std::fs::write(path, report.to_string()).unwrap();
+                },
+                Err("an add_comment without a checked push_to_pull_request_branch"),
+            ),
+            (
+                "routed to gh-aw's handlers",
+                true,
+                None,
+                |_, policy, _| policy.native_handlers.retain(|o| o != ADD_COMMENT),
+                Err("native_handlers does not route both"),
+            ),
+            (
+                "to another pull request",
+                false,
+                None,
+                |handlers, _, _| handlers[ADD_COMMENT]["target"] = json!("8"),
+                Err("the add_comment handler's destination is not"),
+            ),
+        ];
+        for (name, with_push, prior, change, want) in cases {
+            let (root, checked, case, mut handlers) = corpus_case("push-to-pull-request-branch");
+            let mut policy = case_policy(&case);
+            let push = policy.safe_outputs.push_to_pull_request_branch.as_mut();
+            let push = push.unwrap();
+            push.author = Some("example-bot".into());
+            let target = push.target.clone();
+            handlers[ADD_COMMENT] = json!({"max": 1, "target-repo": REPO, "target": target});
+            let report = checked.join(REPORT_FILE);
+            let mut checked_items = read_json(&report);
+            checked_items["items"] = json!([case["items"][0], comment]);
+            std::fs::write(&report, checked_items.to_string()).unwrap();
+            change(&mut handlers, &mut policy, &checked);
+            let seed = root.path().join("seed");
+            let commit = git(&seed, &["rev-parse", "agent"]);
+            if *prior == Some(true) {
+                let remote = root.path().join(format!(
+                    "{}.git",
+                    handlers[PUSH_TO_PULL_REQUEST_BRANCH]["head-repo"]
+                        .as_str()
+                        .unwrap()
+                ));
+                git(
+                    &seed,
+                    &[
+                        "push",
+                        "-q",
+                        remote.to_str().unwrap(),
+                        &format!("agent:refs/heads/{}", policy.base),
+                    ],
+                );
+            }
+            // The comment comes first, and is still published after the push.
+            let mut items = vec![comment.clone()];
+            if *with_push {
+                items.push(case["items"][0].clone());
+            }
+            let (github, sent) = forge(&case["forge"], &[]);
+            let publisher = GithubPublisher {
+                github,
+                git: root.path().display().to_string(),
+                item_repo: REPO.into(),
+                repo: REPO.into(),
+            };
+            let records = tempfile::tempdir().unwrap();
+            let path = |file: &str| records.path().join(file);
+            std::fs::write(path("output"), "").unwrap();
+            let applied = apply_with_guarded_push(
+                &Checked {
+                    items: &items,
+                    handlers: handlers.as_object().unwrap(),
+                    upload: upload(&checked),
+                    policy: &policy,
+                },
+                prior.map(|_| GuardedPush {
+                    commit: &commit,
+                    made: false,
+                }),
+                &run(1, "http://127.0.0.1:1"),
+                &publisher,
+                &Records {
+                    remainder: &path("remainder.json"),
+                    made: &path("made.jsonl"),
+                    errors: &path("errors.json"),
+                    output: Some(&path("output")),
+                    summary: None,
+                    workflow: "agentic-job",
+                },
+                &mut |_| {},
+            );
+            let sent = std::mem::take(&mut *sent.lock().unwrap());
+            let posted: Vec<String> = sent
+                .iter()
+                .filter(|request| request.line.starts_with("POST "))
+                .map(|request| request.body["body"].as_str().unwrap_or_default().to_owned())
+                .collect();
+            match want {
+                Err(want) => {
+                    let err = format!("{:#}", applied.unwrap_err());
+                    assert!(err.contains(want), "{name}: {err}");
+                    assert!(writes(&sent).is_empty(), "{name}");
+                }
+                Ok(made) => {
+                    let ok = applied.unwrap();
+                    let output = std::fs::read_to_string(path("output")).unwrap();
+                    assert!(
+                        output.contains(&format!("items_succeeded={made}\n")),
+                        "{name}: {output}"
+                    );
+                    assert!(
+                        output.contains(&format!("processed_count={made}\n")),
+                        "{name}: {output}"
+                    );
+                    assert!(
+                        output.contains("code_push_failure_count=0\n"),
+                        "{name}: {output}"
+                    );
+                    // The push's own "Commit pushed" note, then the dispute.
+                    let disputed = posted.iter().position(|body| body.contains(DISPUTE));
+                    if *made == 0 {
+                        assert!(!ok, "{name}");
+                        assert_eq!(disputed, None, "{name}: {posted:?}");
+                        let errors = read_json(&path("errors.json"));
+                        let expected = if prior.is_some() {
+                            "no longer holds the verified push"
+                        } else {
+                            "it follows was not made"
+                        };
+                        assert!(
+                            errors["failures"][0]["error"]
+                                .as_str()
+                                .unwrap()
+                                .contains(expected),
+                            "{name}: {errors}"
+                        );
+                    } else {
+                        assert!(ok, "{name}");
+                        assert_eq!(disputed, Some(posted.len() - 1), "{name}: {posted:?}");
+                        assert_eq!(posted.len(), *made, "{name}: {posted:?}");
+                        let dispute = &posted[disputed.unwrap()];
+                        let sha = if prior.is_some() {
+                            &commit
+                        } else {
+                            output
+                                .lines()
+                                .find_map(|line| line.strip_prefix("push_commit_sha="))
+                                .unwrap()
+                        };
+                        assert!(
+                            dispute.starts_with(&format!(
+                                "{}{DISPUTE}\n",
+                                check::verified_push_note(sha)
+                            )),
+                            "{name}"
+                        );
+                        assert!(dispute.contains("gh-aw-execution:"), "{name}");
+                        assert!(utf16_len(dispute) <= MAX_BODY_UNITS, "{name}");
+                    }
+                }
             }
         }
     }

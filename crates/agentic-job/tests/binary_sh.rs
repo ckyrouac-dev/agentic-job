@@ -23,7 +23,11 @@ use tempfile::TempDir;
 const REPOSITORY: &str = "example-org/tool";
 const TARGET: &str = "x86_64-unknown-linux-musl";
 const NAMES: [&str; 3] = ["agentic-job", "fake-agent", "secure-host"];
+/// The standalone CLI the release publishes beside the bootstrap's set,
+/// which `get` never requires, fetches or builds.
+const STANDALONE: &str = "safe-outputs";
 const OBJECT: &str = "world_write.bpf.o";
+const OBJECT_RECIPE: &str = "crates/secure-host/bpf/build.sh";
 const BYTES: &str = "binary";
 
 const NOW: i64 = 1_700_000_000;
@@ -49,6 +53,9 @@ serve() {
 if [ "$1" != api ]; then
   echo "gh $*" >> "$STUB_LOG"
   [ ! -e "$STUB_FILES/gh-fail" ] || { echo "signature refused" >&2; exit 1; }
+  if [[ " $* " == *" --format json "* ]]; then
+    jq -n --arg uri "$STUB_INVOCATION" '[{verificationResult: {signature: {certificate: {runInvocationURI: $uri}}}}]'
+  fi
   exit 0
 fi
 [ "$GH_DEBUG" = api ] || { echo "no API trace asked for" >&2; exit 3; }
@@ -116,6 +123,33 @@ fn built_from() -> Vec<String> {
     names.split(' ').map(str::to_owned).collect()
 }
 
+/// The file names pin.yml's publish job enumerates for the verified
+/// artifact — the publisher's side of the inventory contract, parsed from
+/// the workflow rather than restated — without the `dist/` prefix the
+/// archive's entries lack.
+fn uploaded_paths() -> Vec<String> {
+    let text = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/pin.yml"),
+    )
+    .unwrap();
+    let pin = &yaml_rust2::YamlLoader::load_from_str(&text).unwrap()[0];
+    pin["jobs"]["publish"]["steps"]
+        .as_vec()
+        .unwrap()
+        .iter()
+        .find(|step| {
+            step["uses"]
+                .as_str()
+                .is_some_and(|uses| uses.starts_with("actions/upload-artifact"))
+        })
+        .unwrap()["with"]["path"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .map(|line| line.trim().trim_start_matches("dist/").to_owned())
+        .collect()
+}
+
 fn sha256(bytes: impl AsRef<[u8]>) -> String {
     ring::digest::digest(&ring::digest::SHA256, bytes.as_ref())
         .as_ref()
@@ -181,7 +215,8 @@ fn bin() -> &'static Path {
     .path()
 }
 
-/// A source with every part of BUILT_FROM, and this binary.sh in it.
+/// A source with every part of BUILT_FROM, and this binary.sh and the
+/// policy object's recipe in it.
 fn tree() -> TempDir {
     let root = tempdir("source-");
     for name in built_from() {
@@ -192,6 +227,15 @@ fn tree() -> TempDir {
         }
     }
     fs::copy(script(), root.path().join("secure-host/binary.sh")).unwrap();
+    let recipe = root.path().join(OBJECT_RECIPE);
+    fs::create_dir_all(recipe.parent().unwrap()).unwrap();
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(OBJECT_RECIPE),
+        recipe,
+    )
+    .unwrap();
     root
 }
 
@@ -317,12 +361,12 @@ fn digest_is_of_content_modes_and_names_and_nothing_else() {
         ),
         (
             "a new file",
-            |root| write(&root.join("egress/new.py"), ""),
+            |root| write(&root.join("crates/secure-host/egress/new.py"), ""),
             true,
         ),
         (
             "a dotfile",
-            |root| write(&root.join("egress/.new"), ""),
+            |root| write(&root.join("crates/secure-host/egress/.new"), ""),
             true,
         ),
         (
@@ -396,16 +440,16 @@ fn digest_is_of_the_listing_binary_sh_documents() {
     write(&root.join("crates/a/b"), "b");
     write(&root.join("crates/a.c"), "c");
     chmod(&root.join("crates/a.c"), 0o755);
-    symlink("../x", root.join("egress/l")).unwrap();
+    symlink("../x", root.join("crates/l")).unwrap();
     let file = |path: &str| sha256(fs::read(root.join(path)).unwrap());
     let listing = [
         format!("f {} Cargo.lock", file("Cargo.lock")),
         format!("f {} Cargo.toml", file("Cargo.toml")),
         format!("f {} crates/a/b", file("crates/a/b")),
         format!("x {} crates/a.c", file("crates/a.c")),
+        format!("l {} crates/l", sha256("../x")),
+        format!("f {} {OBJECT_RECIPE}", file(OBJECT_RECIPE)),
         format!("f {} crates/src/lib.rs", file("crates/src/lib.rs")),
-        format!("l {} egress/l", sha256("../x")),
-        format!("f {} egress/src/lib.rs", file("egress/src/lib.rs")),
         format!("f {} skills/src/lib.rs", file("skills/src/lib.rs")),
         format!("f {} workflow/review.md", file("workflow/review.md")),
         format!("f {} secure-host/binary.sh", file("secure-host/binary.sh")),
@@ -416,7 +460,6 @@ fn digest_is_of_the_listing_binary_sh_documents() {
             "Cargo.lock",
             "Cargo.toml",
             "crates",
-            "egress",
             "skills",
             "workflow/review.md",
             "secure-host/binary.sh"
@@ -461,7 +504,7 @@ fn link_target_is_all_of_it_and_a_name_with_a_newline_has_no_digest() {
 #[test]
 fn source_with_a_part_missing_has_no_digest() {
     let root = tree();
-    fs::rename(root.path().join("egress"), root.path().join("elsewhere")).unwrap();
+    fs::rename(root.path().join("skills"), root.path().join("elsewhere")).unwrap();
     let result = run(
         root.path(),
         &["digest", "--root", s(root.path())],
@@ -472,7 +515,7 @@ fn source_with_a_part_missing_has_no_digest() {
     assert!(
         matches(
             &result.stderr,
-            "egress is neither a file, a link nor a directory"
+            "skills is neither a file, a link nor a directory"
         ),
         "{}",
         result.stderr
@@ -480,13 +523,15 @@ fn source_with_a_part_missing_has_no_digest() {
 }
 
 fn checksums() -> Value {
-    Value::Object(
-        NAMES
-            .iter()
-            .chain([&OBJECT])
-            .map(|name| ((*name).to_owned(), Value::from(sha256(BYTES))))
-            .collect(),
-    )
+    // A manifest of this source's build holds the standalone CLI's
+    // checksum too, which `take` reads past: only the bootstrap's set
+    // is required of it.
+    NAMES
+        .iter()
+        .chain([&OBJECT])
+        .chain([&STANDALONE])
+        .map(|name| ((*name).to_owned(), Value::from(sha256(BYTES))))
+        .collect()
 }
 
 fn assets(from: &str, change: impl Fn(&str) -> String) -> Vec<(String, String)> {
@@ -754,11 +799,6 @@ fn main_artifacts_verify_selected_commit_and_fail_closed() {
     // Latest main is intentionally independent of the pinned workflow source.
     let source = "c".repeat(64);
     let base = format!("https://api.github.com/repos/{REPOSITORY}");
-    let commit = "a".repeat(40);
-    let release = json!({
-        "repository": REPOSITORY, "release": format!("build-{source}"),
-        "target": TARGET, "source": source, "commit": commit, "sha256": checksums(),
-    });
     for bad in [
         None,
         Some("rollback"),
@@ -773,20 +813,32 @@ fn main_artifacts_verify_selected_commit_and_fail_closed() {
         Some("repository"),
         Some("target"),
         Some("signature"),
+        Some("other-attempt"),
+        Some("missing-artifact"),
         Some("bytes"),
         Some("missing"),
+        Some("standalone"),
         Some("extra"),
         Some("many-names"),
         Some("long-name"),
         Some("duplicate"),
         Some("malformed-zip"),
         Some("pin"),
+        Some("short-pin"),
         Some("expired"),
         Some("transport"),
     ] {
         let parent = tempdir("artifact-");
         let out = parent.path().join("bin");
-        let mut release = release.clone();
+        let commit = if bad == Some("rollback") { "d" } else { "a" }.repeat(40);
+        let run_id = if bad == Some("rollback") { 3 } else { 1 };
+        let attempt = if bad == Some("other-attempt") { 2 } else { 1 };
+        let invocation =
+            format!("https://github.com/{REPOSITORY}/actions/runs/{run_id}/attempts/1");
+        let mut release = json!({
+            "repository": REPOSITORY, "release": format!("build-{source}"),
+            "target": TARGET, "source": source, "commit": commit, "sha256": checksums(),
+        });
         for field in ["commit", "repository", "target"] {
             if bad == Some(field) {
                 release[field] = json!("wrong");
@@ -812,6 +864,12 @@ fn main_artifacts_verify_selected_commit_and_fail_closed() {
                     },
                 );
             }
+        }
+        if bad == Some("standalone") {
+            // The standalone CLI belongs to the versioned release, never
+            // to the verified artifact, so an artifact that holds it is
+            // refused as a seventh file before verification.
+            write(&payload.join(format!("{STANDALONE}-{TARGET}")), BYTES);
         }
         if bad == Some("extra") {
             write(&payload.join("unexpected"), "extra");
@@ -851,7 +909,7 @@ fn main_artifacts_verify_selected_commit_and_fail_closed() {
         // The fixture endpoint returns real ZIP bytes; only the forge is mocked.
         let download_path = parent.path().join("download");
         fs::copy(&archive, &download_path).unwrap();
-        let mut selected_run = json!({"id": 1, "head_sha": commit, "path": ".github/workflows/pin.yml",
+        let mut selected_run = json!({"id": run_id, "run_attempt": attempt, "head_sha": commit, "path": ".github/workflows/pin.yml",
             "status": "completed", "conclusion": "success", "event": "push", "head_branch": "main"});
         for (case, field, value) in [
             ("run", "event", "pull_request"),
@@ -868,12 +926,27 @@ fn main_artifacts_verify_selected_commit_and_fail_closed() {
         } else {
             vec![selected_run]
         };
+        let artifacts = if bad == Some("missing-artifact") {
+            vec![]
+        } else {
+            vec![
+                json!({"id": 2, "name": "agentic-job-verified", "expired": bad == Some("expired"),
+                "size_in_bytes": if bad == Some("size") { 268435457 } else { 1024 }}),
+            ]
+        };
         let mut files = vec![
-            (format!("{base}/actions/workflows/pin.yml/runs?branch=main&event=push&status=success&per_page=1"),
-             json!({"workflow_runs": runs}).to_string()),
-            (format!("{base}/actions/runs/1/artifacts?name=agentic-job-verified&per_page=100"),
-             json!({"artifacts": [{"id": 2, "name": "agentic-job-verified", "expired": bad == Some("expired"),
-                "size_in_bytes": if bad == Some("size") { 268435457 } else { 1024 }}]}).to_string()),
+            (
+                format!(
+                    "{base}/actions/workflows/pin.yml/runs?branch=main&event=push&status=success&per_page=1"
+                ),
+                json!({"workflow_runs": runs}).to_string(),
+            ),
+            (
+                format!(
+                    "{base}/actions/runs/{run_id}/artifacts?name=agentic-job-verified&per_page=100"
+                ),
+                json!({"artifacts": artifacts}).to_string(),
+            ),
         ];
         if bad == Some("pin") {
             files[0]
@@ -891,11 +964,14 @@ fn main_artifacts_verify_selected_commit_and_fail_closed() {
                     let mut pairs = env(&[
                         ("BUILD_ARTIFACTS", "true"),
                         ("STUB_ARCHIVE", s(&download_path)),
+                        ("STUB_INVOCATION", &invocation),
                     ]);
                     if bad == Some("pin") {
                         pairs.push(("BUILD_COMMIT".to_owned(), "b".repeat(40)));
                     } else if bad == Some("rollback") {
                         pairs.push(("BUILD_COMMIT".to_owned(), commit.clone()));
+                    } else if bad == Some("short-pin") {
+                        pairs.push(("BUILD_COMMIT".to_owned(), commit[..7].to_owned()));
                     }
                     pairs
                 },
@@ -916,7 +992,7 @@ fn main_artifacts_verify_selected_commit_and_fail_closed() {
         );
         if matches!(
             bad,
-            Some("many-names" | "long-name" | "duplicate" | "malformed-zip")
+            Some("standalone" | "many-names" | "long-name" | "duplicate" | "malformed-zip")
         ) {
             assert!(
                 result.stderr.contains("artifact inventory"),
@@ -944,19 +1020,26 @@ fn main_artifacts_verify_selected_commit_and_fail_closed() {
                 .iter()
                 .filter(|line| line.contains("/actions/workflows/pin.yml/runs?"))
                 .count(),
-            1
+            usize::from(bad != Some("short-pin"))
         );
         if matches!(bad, None | Some("rollback")) {
             fetched(&out);
             assert_eq!(result.output, format!("fetched=true\nsource={source}\n"));
+            assert!(result.stdout.contains(&format!(
+                "run_id={run_id} artifact_id=2 head_sha={commit} source={source}"
+            )));
+            assert!(result.log.iter().any(|line| line.ends_with(&format!(
+                "--format json --repo {REPOSITORY} --cert-identity https://github.com/{REPOSITORY}/.github/workflows/pin.yml@refs/heads/main --source-ref refs/heads/main --source-digest {commit} --deny-self-hosted-runners"
+            ))));
+        } else {
             assert!(
-                result
-                    .stdout
-                    .contains(&format!("fetched main artifact at {commit}"))
+                !result.stdout.contains("verified main artifact:"),
+                "{bad:?}"
             );
-            assert!(result.log.iter().any(|line| line.contains("--bundle")
-                && line.contains("pin.yml@refs/heads/main")
-                && line.contains(&format!("--source-digest {commit}"))));
+            assert!(result.output.is_empty(), "{bad:?}");
+            for name in NAMES.iter().chain([&OBJECT]) {
+                assert!(!out.join(name).exists(), "{bad:?}: exposed {name}");
+            }
         }
     }
     for status in ["401", "403", "404", "500"] {
@@ -973,6 +1056,128 @@ fn main_artifacts_verify_selected_commit_and_fail_closed() {
         assert_eq!(result.status, Some(1), "{status}: {}", result.stderr);
         assert!(result.log.is_empty(), "{status}: {:?}", result.log);
     }
+}
+
+/// The prebuilt artifact's inventory is a contract fixed across
+/// generations of this file: a reader takes an artifact and manifest of
+/// either generation, where the newer generation's manifest carries the
+/// standalone CLI's checksum and its release a further asset, but the
+/// artifact no further file. The publisher's side is pin.yml's actual
+/// upload list, parsed rather than restated, so a workflow change that
+/// adds or drops a file fails here against this checkout's reader.
+#[test]
+fn prebuilt_artifacts_verify_the_publishers_inventory() {
+    let tree = tree();
+    let root = tree.path();
+    let source = "c".repeat(64);
+    let base = format!("https://api.github.com/repos/{REPOSITORY}");
+    let commit = "a".repeat(40);
+    let invocation = format!("https://github.com/{REPOSITORY}/actions/runs/1/attempts/1");
+    // What a publisher of either generation uploads: the same six names.
+    let inventory = uploaded_paths();
+    assert_eq!(
+        inventory,
+        [
+            "release.json".to_owned(),
+            "provenance.jsonl".to_owned(),
+            format!("agentic-job-{TARGET}"),
+            format!("fake-agent-{TARGET}"),
+            format!("secure-host-{TARGET}"),
+            OBJECT.to_owned(),
+        ]
+    );
+    // The manifest of either generation: with and without the standalone
+    // CLI's checksum, which `get` neither requires nor refuses.
+    for standalone_checksum in [true, false] {
+        let parent = tempdir("generation-");
+        let out = parent.path().join("bin");
+        let mut sums: Map<String, Value> = NAMES
+            .iter()
+            .chain([&OBJECT])
+            .map(|name| ((*name).to_owned(), Value::from(sha256(BYTES))))
+            .collect();
+        if standalone_checksum {
+            sums.insert(STANDALONE.to_owned(), Value::from(sha256(BYTES)));
+        }
+        let release = json!({
+            "repository": REPOSITORY, "release": format!("build-{source}"),
+            "target": TARGET, "source": source, "commit": commit, "sha256": sums,
+        });
+        let result = run(
+            root,
+            &["get", "--out", s(&out)],
+            Opts {
+                files: prebuilt_files(&base),
+                env: env(&[
+                    ("BUILD_ARTIFACTS", "true"),
+                    (
+                        "STUB_ARCHIVE",
+                        s(&prebuilt_archive(parent.path(), &inventory, &release)),
+                    ),
+                    ("STUB_INVOCATION", &invocation),
+                ]),
+                ..Opts::default()
+            },
+        );
+        assert_eq!(
+            result.status,
+            Some(0),
+            "standalone checksum {standalone_checksum}: {}",
+            result.stderr
+        );
+        fetched(&out);
+    }
+    // An artifact that does hold a seventh file — what a publisher that
+    // added the standalone CLI to the bootstrap's set would upload — is
+    // refused before verification, which is why it is published beside
+    // the artifact, never in it; the main-artifact fixture's
+    // "standalone" case holds that refusal against this same list.
+}
+
+/// The Actions API responses a `get` of the selected prebuilt run reads.
+fn prebuilt_files(base: &str) -> Vec<(String, String)> {
+    let run = json!({"workflow_runs": [{"id": 1, "run_attempt": 1, "head_sha": "a".repeat(40),
+        "path": ".github/workflows/pin.yml", "status": "completed", "conclusion": "success",
+        "event": "push", "head_branch": "main"}]});
+    let artifact = json!({"artifacts": [{"id": 2, "name": "agentic-job-verified",
+        "expired": false, "size_in_bytes": 1024}]});
+    vec![
+        (
+            format!(
+                "{base}/actions/workflows/pin.yml/runs?branch=main&event=push&status=success&per_page=1"
+            ),
+            run.to_string(),
+        ),
+        (
+            format!("{base}/actions/runs/1/artifacts?name=agentic-job-verified&per_page=100"),
+            artifact.to_string(),
+        ),
+    ]
+}
+
+/// The payload ZIP the selected prebuilt run serves, holding exactly
+/// these files.
+fn prebuilt_archive(parent: &Path, names: &[String], release: &Value) -> PathBuf {
+    let payload = parent.join("payload");
+    fs::create_dir(&payload).unwrap();
+    for name in names {
+        let bytes = match name.as_str() {
+            "release.json" => release.to_string(),
+            "provenance.jsonl" => "bundle".to_owned(),
+            _ => BYTES.to_owned(),
+        };
+        write(&payload.join(name), bytes);
+    }
+    let archive = parent.join("archive.zip");
+    let zipped = Command::new("zip")
+        .current_dir(&payload)
+        .args(["-q", "-r", s(&archive), "."])
+        .status()
+        .unwrap();
+    assert!(zipped.success());
+    let download = parent.join("download");
+    fs::copy(&archive, &download).unwrap();
+    download
 }
 
 #[test]
@@ -1019,7 +1224,7 @@ fn requested_build_fetches_nothing_and_installs_only_the_compilers_missing() {
         result.log,
         [
             format!(
-                "clang -O2 -g -target bpfel -Wall -Wextra -Werror -c {}/crates/agentic-job/bpf/world_write.bpf.c -o {}/{OBJECT}",
+                "clang -O2 -g -target bpfel -Wall -Wextra -Werror -c {}/crates/secure-host/bpf/world_write.bpf.c -o {}/{OBJECT}",
                 s(root),
                 s(&out)
             ),
@@ -1232,6 +1437,11 @@ fn manifest_binds_the_source_digest_to_the_checksums_of_the_build() {
         write(&dist.path().join(format!("{name}-{TARGET}")), name);
     }
     write(&dist.path().join(OBJECT), OBJECT);
+    // The standalone CLI, which pin checksums with the bootstrap's set.
+    write(
+        &dist.path().join(format!("{STANDALONE}-{TARGET}")),
+        STANDALONE,
+    );
     let dist_path = s(dist.path());
     let pinned = run(
         root,
@@ -1253,6 +1463,7 @@ fn manifest_binds_the_source_digest_to_the_checksums_of_the_build() {
     let sha256s: Map<String, Value> = NAMES
         .iter()
         .chain([&OBJECT])
+        .chain([&STANDALONE])
         .map(|name| ((*name).to_owned(), Value::from(sha256(name))))
         .collect();
     assert_eq!(

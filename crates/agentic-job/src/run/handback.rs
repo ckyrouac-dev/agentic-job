@@ -16,13 +16,16 @@
 //! the commit's message was the pull request's title alone, and a worker
 //! on the operator's machine wrote the real one when it applied the
 //! change. Nobody does that for a change applied by a job, so the message
-//! is the title and body of the pull request's request, with the
-//! configured trailers.
+//! is the pull request's title with the configured trailers; only a
+//! push's own `message`, which the agent writes as a commit message,
+//! gives it a body, and a push's open checkpoint goes on its commit. A
+//! pull request's body is written for reviewers and stays out of history.
 
 use std::collections::HashSet;
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use safe_outputs::apply::COMMIT_RE;
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -466,8 +469,12 @@ pub struct Outputs {
     pub text: String,
     /// Whether a patch is to go with it.
     pub wants_patch: bool,
-    /// The title and body of the pull request, the agent's own or the
-    /// one made up: the message of the commit.
+    /// The subject and body of the commit: the pull request's title, the
+    /// agent's own or the one made up, and no body. A pull request's body
+    /// is written for reviewers (run links, verification, review notes)
+    /// and stays out of history; only a push's own `message`, which the
+    /// agent writes as a commit message, and the checkpoint of its
+    /// request give the commit a body.
     pub message: Option<(String, String)>,
     /// Those of the agent's request for the policy's secondary pull
     /// request, which is never made up: the agent names its `repo`.
@@ -549,9 +556,7 @@ pub fn build_outputs(
                         .unwrap_or(default)
                         .to_owned()
                 };
-                secondary.get_or_insert_with(|| {
-                    (text("title", &fallback.title), text("body", &fallback.body))
-                });
+                secondary.get_or_insert_with(|| (text("title", &fallback.title), String::new()));
                 item.set("repo", json!(target.repo));
                 item.set("branch", json!(target.branch(&run_branch(run_id))));
                 return serde_json::to_string(&item).unwrap_or_else(|_| line.to_owned());
@@ -559,7 +564,14 @@ pub fn build_outputs(
             if own_kind.as_deref() != Some(kind) {
                 return line.to_owned();
             }
-            // Keep the request consistent with the fallback commit message.
+            // A push's own message, as the agent wrote it, before the
+            // outcome or a checkpoint is put in it.
+            let own_message = item
+                .text("message")
+                .filter(|text| push && !text.trim().is_empty())
+                .map(split_message);
+            // gh-aw's handler requires a message, which carries the outcome
+            // and any checkpoint; apply commits the patch's own message.
             // Explicit invalid values stay for gh-aw's collector to refuse.
             if push && item.get("message").is_none() {
                 item.set(
@@ -587,10 +599,13 @@ pub fn build_outputs(
                     .to_owned()
             };
             // Of several, which the check refuses, the first.
-            message.get_or_insert_with(|| match item.text("message") {
-                Some(text) if push && !text.trim().is_empty() => split_message(text),
-                _ if push => (fallback.title.clone(), fallback.body.clone()),
-                _ => (text("title", &fallback.title), text("body", &fallback.body)),
+            message.get_or_insert_with(|| match own_message {
+                Some((title, body)) => (title, with_request_checkpoint(body, item.text(field))),
+                None if push => (
+                    fallback.title.clone(),
+                    with_request_checkpoint(String::new(), item.text(field)),
+                ),
+                None => (text("title", &fallback.title), String::new()),
             });
             item.set("branch", json!(branch));
             serde_json::to_string(&item).unwrap_or_else(|_| line.to_owned())
@@ -609,7 +624,12 @@ pub fn build_outputs(
         };
         if let Ok(line) = serde_json::to_string(&request) {
             lines.push(line);
-            message = Some((fallback.title, fallback.body));
+            let body = if push {
+                with_request_checkpoint(String::new(), Some(&fallback.body))
+            } else {
+                String::new()
+            };
+            message = Some((fallback.title, body));
         }
     }
     Outputs {
@@ -617,6 +637,24 @@ pub fn build_outputs(
         wants_patch: message.is_some() && has_changes,
         message,
         secondary,
+    }
+}
+
+/// BODY of a push's commit with the checkpoint its REQUEST's message
+/// carries, when BODY holds none, valid or not: apply commits the patch's message, so
+/// a checkpoint only in the request would leave the pushed head looking
+/// finished. The rest of the outcome stays out of history.
+fn with_request_checkpoint(body: String, request: Option<&str>) -> String {
+    let Some(Ok(Some(open))) = request.map(checkpoint::find) else {
+        return body;
+    };
+    if !matches!(checkpoint::find(&body), Ok(None)) {
+        return body;
+    }
+    if body.trim().is_empty() {
+        open.markdown()
+    } else {
+        format!("{}\n\n{}", body.trim_end(), open.markdown())
     }
 }
 
@@ -664,8 +702,8 @@ fn needs_quoting(line: &str) -> bool {
         || line.trim_start().starts_with(IN_BODY_SUBJECT)
 }
 
-/// The message of the hand-back's commit: the pull request's title as
-/// its subject, its body, and the configured trailers.
+/// The message of the hand-back's commit: the title as its subject, the
+/// body of a push's own message, and the configured trailers.
 pub fn commit_message(title: &str, body: &str, trailers: &[String], run_id: &str) -> String {
     let plain = |text: &str| -> String {
         text.chars()
@@ -978,6 +1016,106 @@ impl Git<'_> {
         // A command whose output was cut was stopped by that.
         let succeeded = String::from_utf8_lossy(&out.stderr).lines().last() == Some("0");
         (out.success() && (succeeded || out.stdout.len() >= limit)).then_some(out.stdout)
+    }
+}
+
+/// Inspect only the history already fetched, using the policy's exact tips.
+/// This is early feedback from the producer checkout, never proof for apply.
+pub(crate) struct ReplacementBases<'a> {
+    runner: &'a dyn Runner,
+    dir: &'a str,
+    pinned: &'a str,
+    head: &'a str,
+}
+
+impl<'a> ReplacementBases<'a> {
+    pub(crate) fn new(runner: &'a dyn Runner, dir: &'a Path, policy: &'a Policy) -> Option<Self> {
+        let push = policy.safe_outputs.push_to_pull_request_branch.as_ref()?;
+        let pinned = push.replacement_base.as_deref()?;
+        let head = &push.head;
+        (push.replacement_max_commits > 0 && COMMIT_RE.is_match(pinned) && COMMIT_RE.is_match(head))
+            .then_some(Self {
+                runner,
+                dir: dir.to_str()?,
+                pinned,
+                head,
+            })
+    }
+
+    fn git(&self, args: &[&str]) -> Option<String> {
+        let keys = std::env::vars_os()
+            .filter_map(|(key, _)| key.into_string().ok())
+            .filter(|key| key.starts_with("GIT_"))
+            .collect::<Vec<_>>();
+        let mut argv = vec!["timeout", "5s", "env"];
+        argv.extend(keys.iter().flat_map(|key| ["-u", key.as_str()]));
+        argv.extend([
+            "GIT_NO_LAZY_FETCH=1",
+            "git",
+            "--no-replace-objects",
+            "-C",
+            self.dir,
+        ]);
+        argv.extend(args);
+        let result = self.runner.run(&argv, b"", MAX_GIT_OUTPUT).ok()?;
+        result.success().then(|| result.text())
+    }
+
+    fn merge_base(&self) -> Option<String> {
+        let base = self.git(&["merge-base", "--all", self.pinned, self.head])?;
+        if !COMMIT_RE.is_match(&base) {
+            return None;
+        }
+        if self
+            .git(&["rev-parse", "--is-shallow-repository"])?
+            .as_str()
+            == "false"
+        {
+            return Some(base);
+        }
+        // A shallow boundary appears as a root. If any root is visible
+        // outside the base's ancestors, incomplete history could hide
+        // another merge base. Do not give a definitive answer then.
+        let roots = self.git(&[
+            "rev-list",
+            "--max-count=1",
+            "--max-parents=0",
+            self.pinned,
+            self.head,
+            &format!("^{base}"),
+            "--",
+        ])?;
+        roots.is_empty().then_some(base)
+    }
+
+    pub(crate) fn guidance(&self) -> String {
+        let choice = self.merge_base().map_or_else(
+            || format!("No unique merge base was proved in the checkout. To keep the PR's base, verify that `git merge-base --all {} {}` returns exactly one commit with complete history; do not rely on one result from a shallow clone.", self.head, self.pinned),
+            |base| format!("To keep the PR's base, rebuild the full series on its unique merge base `{base}`."),
+        );
+        format!(
+            "Replacement series bases: {choice} To rebase, rebuild the full series on the policy's target snapshot `{}`. A newer target snapshot still needs apply to verify it. Do not pick an older target tip or a fork's main in place of the PR's merge base. Pass the base you actually built on to `agentic-job handback replace --base`.\n\n",
+            self.pinned,
+        )
+    }
+
+    /// Apply can admit even an older target commit if the forge has rewound
+    /// the branch to it. The checkout cannot attest to that, so warn here.
+    pub(crate) fn warning(&self, base: &str) -> Option<String> {
+        if base != self.pinned
+            && COMMIT_RE.is_match(base)
+            && self
+                .git(&["merge-base", "--is-ancestor", base, self.pinned])
+                .is_some()
+            && let Some(merge_base) = self.merge_base()
+            && base != merge_base
+        {
+            return Some(format!(
+                "replacement base {base} precedes the policy target snapshot {} and is not the PR's merge base. Apply will refuse it unless it is now the exact target tip. Rebuild the full series on {merge_base} to keep the PR's base, or rebase onto {}.",
+                self.pinned, self.pinned,
+            ));
+        }
+        None
     }
 }
 
@@ -1705,7 +1843,7 @@ fn collect_change(request: &Request<'_>) -> Result<Change> {
             files,
             ..Change::default()
         };
-        let max = usize::try_from(policy.max_patch_bytes).unwrap_or(usize::MAX - 1);
+        let max = usize::try_from(policy.replacement_read_limit()).unwrap_or(usize::MAX - 1);
         let content = read_agent_file(runner, &replacement_path, max).taken();
         let outputs = build_outputs(&agent_text, policy, true, &outcome, run_id);
         if policy.safe_outputs.push_to_pull_request_branch.is_none()
@@ -1741,8 +1879,11 @@ fn collect_change(request: &Request<'_>) -> Result<Change> {
             // Check refuses it again on another machine; this only names a
             // malformed series in the agent job, not after check.
             if let Some(push) = &policy.safe_outputs.push_to_pull_request_branch
-                && let Err(error) =
-                    crate::check::replacement::check(&content, push, policy.max_patch_bytes)
+                && let Err(error) = crate::check::replacement::check(
+                    &content,
+                    push,
+                    policy.replacement_read_limit(),
+                )
             {
                 change.drop_patch(base, format!("replacement.json: {error:#}"));
                 return Ok(change);
@@ -1868,7 +2009,7 @@ fn collect_change(request: &Request<'_>) -> Result<Change> {
     let mut patches = Vec::new();
     if let (true, Some((title, body))) = (outputs.wants_patch, &outputs.message) {
         let message = commit_message(title, body, &request.commit.trailers, run_id);
-        let max = usize::try_from(policy.max_patch_bytes).unwrap_or(usize::MAX - 1);
+        let max = usize::try_from(policy.patch_read_limit()).unwrap_or(usize::MAX - 1);
         match staged.and_then(|_| build_patch(&git, base, &message, max)) {
             Err(why) => {
                 // As in the old tree, the requests go with the change.
@@ -1978,7 +2119,7 @@ enum SecondaryChange {
 
 /// The change of TREE, the clone of the secondary pull request's
 /// repository, as a patch of its own, made as the run's own is, by AUTHOR,
-/// with the title and body of the agent's request for it (MESSAGE) and
+/// with the title of the agent's request for it (MESSAGE) and
 /// within the secondary's own byte budget. `Err` is why it cannot be
 /// handed back.
 fn secondary_patch(
@@ -2052,6 +2193,7 @@ mod tests {
         Policy {
             external: None,
             continuation: None,
+            stack_base: None,
             advisory: None,
             context: Vec::new(),
             repo: "o/r".into(),
@@ -2059,7 +2201,7 @@ mod tests {
             base: "main".into(),
             kind,
             max_outputs: 3,
-            max_patch_bytes: 1 << 20,
+            max_patch_bytes: Some(1 << 20),
             safe_outputs: serde_json::from_value::<SafeOutputs>(outputs).unwrap(),
             commit_author: None,
             push_repo: None,
@@ -2072,6 +2214,7 @@ mod tests {
             contract: crate::policy::CONTRACT,
             secondary_pull_request: None,
             native_handlers: Vec::new(),
+            provenance_footer: None,
         }
     }
 
@@ -2204,22 +2347,31 @@ mod tests {
             assert_eq!(got.text, *text, "{name}");
             assert_eq!(got.wants_patch, *wants_patch, "{name}");
         }
-        // The message is the request's own text, and the outcome's where
-        // it has none.
-        let own = build_outputs(
-            "{\"type\":\"create_pull_request\",\"title\":\"T\",\"body\":7}",
-            &policy,
-            true,
-            &outcome,
-            RUN_ID,
-        );
-        assert_eq!(
-            own.message,
-            Some((
-                "T".into(),
-                "Fix the parser.\nIt dropped the last line.".into()
-            ))
-        );
+        // The commit's subject is the request's own title, and the
+        // outcome's where it has none; neither body is the commit's.
+        let cases = [
+            (
+                "{\"type\":\"create_pull_request\",\"title\":\"T\",\"body\":7}",
+                "T",
+            ),
+            (
+                "{\"type\":\"create_pull_request\",\"title\":\"T\",\"body\":\"## Summary\\nB\"}",
+                "T",
+            ),
+            (
+                "{\"type\":\"create_pull_request\",\"title\":\" \",\"body\":\"B\"}",
+                "Fix the parser.",
+            ),
+            ("", "Fix the parser."),
+        ];
+        for (agent_text, subject) in cases {
+            let got = build_outputs(agent_text, &policy, true, &outcome, RUN_ID);
+            assert_eq!(
+                got.message,
+                Some((subject.into(), String::new())),
+                "{agent_text}"
+            );
+        }
         // Not allowed: no pull request is made up for the change.
         let noop_only = self::policy(Kind::Branch, json!({"noop": {"max": 1}}));
         let got = build_outputs("", &noop_only, true, &outcome, RUN_ID);
@@ -2280,10 +2432,10 @@ mod tests {
         ];
         for (outcome, policy, left) in cases {
             let got = build_outputs("", policy, true, &object(outcome.clone()), RUN_ID);
-            let (_, body) = got.message.unwrap();
+            assert_eq!(got.message.unwrap().1, "", "{outcome}");
             let request: Value = serde_json::from_str(got.text.trim()).unwrap();
-            assert_eq!(request["body"], body.as_str(), "{outcome}");
-            let found = crate::check::checkpoint::find(&body).unwrap();
+            let body = request["body"].as_str().unwrap();
+            let found = crate::check::checkpoint::find(body).unwrap();
             assert_eq!(found.as_ref().map(|c| c.left.as_str()), left, "{outcome}");
             assert!(found.is_none_or(|c| c.reason == "incomplete"));
         }
@@ -2291,10 +2443,10 @@ mod tests {
         let long = "\u{1}".repeat(MAX_OUTCOME_BYTES);
         let outcome = object(json!({"summary": "Half.", "checkpoint": {
             "complete": false, "done": long, "left": long, "next": long}}));
-        let (_, body) = build_outputs("", &ready, true, &outcome, RUN_ID)
-            .message
-            .unwrap();
-        let found = crate::check::checkpoint::find(&body).unwrap().unwrap();
+        let got = build_outputs("", &ready, true, &outcome, RUN_ID);
+        let request: Value = serde_json::from_str(got.text.trim()).unwrap();
+        let body = request["body"].as_str().unwrap();
+        let found = crate::check::checkpoint::find(body).unwrap().unwrap();
         assert_eq!(found.left.chars().count(), MAX_CHECKPOINT_CHARS);
     }
 
@@ -2362,7 +2514,67 @@ mod tests {
                 "{case}"
             );
             let (_, body) = got.message.unwrap();
-            assert!(field == "message" || body == words, "{case}");
+            // The commit has a push's own body with its checkpoint, and
+            // no pull request's.
+            let push_body = words.strip_prefix("T\n\n").unwrap_or_default();
+            assert_eq!(body, if field == "body" { "" } else { push_body }, "{case}");
+        }
+    }
+
+    /// An ordinary push's commit carries the open checkpoint its request
+    /// does, as in v0.6.18: apply commits the patch's message, and a
+    /// poller reads the pushed head. The outcome's summary stays out.
+    #[test]
+    fn an_ordinary_push_keeps_its_open_checkpoint_on_the_commit() {
+        let mut push = crate::policy::tests::push_policy();
+        push.safe_outputs
+            .push_to_pull_request_branch
+            .as_mut()
+            .unwrap()
+            .ready_when_complete = true;
+        let open = object(json!({"summary": "Half.",
+            "checkpoint": {"complete": false, "done": "a", "left": "the tests", "next": "b"}}));
+        let done = object(json!({"summary": "All.", "checkpoint": {"complete": true}}));
+        let own = Checkpoint {
+            reason: "budget".into(),
+            done: "d".into(),
+            left: "mine".into(),
+            next: "n".into(),
+        };
+        let with_own = json!({"type": "push_to_pull_request_branch",
+            "message": format!("T\n\nB\n\n{}", own.markdown())})
+        .to_string();
+        let stopped = object(json!({"summary": "Half.", "stopped_early": "lost",
+            "checkpoint": {"complete": true}}));
+        let message =
+            json!({"type": "push_to_pull_request_branch", "message": "T\n\nB"}).to_string();
+        let missing = json!({"type": "push_to_pull_request_branch"}).to_string();
+        // (the case, the agent's text, the outcome, the commit's body
+        // before its checkpoint, what that checkpoint says is left)
+        let cases = [
+            (
+                "own message",
+                message.clone(),
+                &open,
+                "B",
+                Some("the tests"),
+            ),
+            ("own checkpoint", with_own, &open, "B", Some("mine")),
+            ("no message", missing, &open, "", Some("the tests")),
+            ("no request", String::new(), &open, "", Some("the tests")),
+            ("stopped", message.clone(), &stopped, "B", Some("lost")),
+            ("complete", message, &done, "B", None),
+        ];
+        for (case, agent_text, outcome, words, left) in cases {
+            let got = build_outputs(&agent_text, &push, true, outcome, RUN_ID);
+            let (_, body) = got.message.unwrap();
+            let found = checkpoint::find(&body).unwrap();
+            assert_eq!(found.map(|c| c.left), left.map(str::to_owned), "{case}");
+            assert!(body.starts_with(words), "{case}: {body}");
+            assert!(!body.contains("Half."), "{case}: {body}");
+            let item: Value = serde_json::from_str(got.text.trim()).unwrap();
+            let request = checkpoint::find(item["message"].as_str().unwrap()).unwrap();
+            assert_eq!(request, checkpoint::find(&body).unwrap(), "{case}");
         }
     }
 
@@ -2423,10 +2635,7 @@ mod tests {
                 "made up from the outcome",
                 "",
                 "{\"type\":\"push_to_pull_request_branch\",\"message\":\"Fix the parser.\\n\\nFix the parser.\\nIt dropped the last line.\",\"branch\":\"agent-run-12\"}\n",
-                (
-                    "Fix the parser.",
-                    "Fix the parser.\nIt dropped the last line.",
-                ),
+                ("Fix the parser.", ""),
             ),
             (
                 "the agent's own, with the branch put right",
@@ -2435,49 +2644,34 @@ mod tests {
                 ("T", "B\nC"),
             ),
             (
-                "a missing message uses the outcome in both request and commit",
+                "a missing message is the outcome's, and only its subject the commit's",
                 "{\"type\":\"push_to_pull_request_branch\"}",
                 "{\"type\":\"push_to_pull_request_branch\",\"message\":\"Fix the parser.\\n\\nFix the parser.\\nIt dropped the last line.\",\"branch\":\"agent-run-12\"}\n",
-                (
-                    "Fix the parser.",
-                    "Fix the parser.\nIt dropped the last line.",
-                ),
+                ("Fix the parser.", ""),
             ),
             (
                 "an explicit null stays for the collector to refuse",
                 "{\"type\":\"push_to_pull_request_branch\",\"message\":null}",
                 "{\"type\":\"push_to_pull_request_branch\",\"message\":null,\"branch\":\"agent-run-12\"}\n",
-                (
-                    "Fix the parser.",
-                    "Fix the parser.\nIt dropped the last line.",
-                ),
+                ("Fix the parser.", ""),
             ),
             (
                 "an explicit number stays for the collector to refuse",
                 "{\"type\":\"push_to_pull_request_branch\",\"message\":7}",
                 "{\"type\":\"push_to_pull_request_branch\",\"message\":7,\"branch\":\"agent-run-12\"}\n",
-                (
-                    "Fix the parser.",
-                    "Fix the parser.\nIt dropped the last line.",
-                ),
+                ("Fix the parser.", ""),
             ),
             (
                 "an empty message is the outcome's",
                 "{\"type\":\"push_to_pull_request_branch\",\"message\":\" \"}",
                 "{\"type\":\"push_to_pull_request_branch\",\"message\":\" \",\"branch\":\"agent-run-12\"}\n",
-                (
-                    "Fix the parser.",
-                    "Fix the parser.\nIt dropped the last line.",
-                ),
+                ("Fix the parser.", ""),
             ),
             (
                 "a pull request is left for the check to refuse",
                 "{\"type\":\"create_pull_request\",\"title\":\"T\",\"body\":\"B\"}",
                 "{\"type\":\"create_pull_request\",\"title\":\"T\",\"body\":\"B\"}\n{\"type\":\"push_to_pull_request_branch\",\"message\":\"Fix the parser.\\n\\nFix the parser.\\nIt dropped the last line.\",\"branch\":\"agent-run-12\"}\n",
-                (
-                    "Fix the parser.",
-                    "Fix the parser.\nIt dropped the last line.",
-                ),
+                ("Fix the parser.", ""),
             ),
         ];
         for (name, agent_text, text, (title, body)) in cases {
@@ -2897,6 +3091,43 @@ mod tests {
             check::check_run_outputs(&self.path("safe-outputs"), &collected, policy, RUN_ID)
                 .unwrap()
         }
+
+        /// What `check --stage` reports of the hand-back and the
+        /// `collected.json` beside it, with the caller's `--stopped`, and
+        /// the files it staged.
+        fn staged(&self, policy: &Policy, stopped: bool) -> (Value, Vec<String>) {
+            let stage = tempfile::tempdir().unwrap();
+            let policy_file = stage.path().join("policy.json");
+            std::fs::write(&policy_file, serde_json::to_vec(policy).unwrap()).unwrap();
+            let checked = stage.path().join("checked");
+            std::fs::create_dir(&checked).unwrap();
+            let report = stage.path().join("report.json");
+            check::run(&check::Args {
+                continuation_context: None,
+                run_attempt: None,
+                policy: policy_file,
+                outputs: self.path("safe-outputs"),
+                collected: self.path("collected.json"),
+                report: Some(report.clone()),
+                comment_repo: None,
+                comment_target: None,
+                review_head: None,
+                run_id: Some(RUN_ID.into()),
+                base_secret_evidence: None,
+                run_summary: None,
+                stage: Some(checked.clone()),
+                stopped,
+            })
+            .unwrap();
+            let mut files: Vec<_> = std::fs::read_dir(&checked)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name != "secondary")
+                .collect();
+            files.sort();
+            let report = serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
+            (report, files)
+        }
     }
 
     /// What counts as the output a run requires, for the reminder: a
@@ -3078,8 +3309,9 @@ mod tests {
         }
     }
 
-    /// A change with a message that tries everything `check` refuses in
-    /// one is handed back as a patch `check` accepts, with that message.
+    /// A change with a pull request body that tries everything `check`
+    /// refuses in one is handed back as a patch `check` accepts, with only
+    /// the title and trailers as its message.
     #[test]
     fn a_change_is_handed_back_as_a_patch_the_check_accepts() {
         let home = Home::new();
@@ -3133,11 +3365,15 @@ mod tests {
             patch.contains("Subject: [PATCH] parser: Keep the last line\n"),
             "{patch}"
         );
+        // The pull request's body is not the commit's: its subject, then
+        // the trailers.
         assert!(
-            patch.contains("\n    --- a/x\n+++ b/x\n    @@ -1 +1 @@\n"),
+            patch
+                .contains("Subject: [PATCH] parser: Keep the last line\n\nGenerated-by: AI\n---\n"),
             "{patch}"
         );
-        assert!(patch.contains("\nGenerated-by: AI\n---\n"), "{patch}");
+        assert!(!patch.contains("Somebody Else"), "{patch}");
+        assert!(!patch.contains("Why: the parser"), "{patch}");
         assert_eq!(
             std::fs::read_to_string(home.path("safe-outputs/base.json")).unwrap(),
             format!(
@@ -3175,7 +3411,7 @@ mod tests {
         let message: Vec<&str> = lines.collect();
         assert_eq!(
             message.join("\n").trim_end(),
-            commit_message("parser: Keep the last line", body, &commit.trailers, RUN_ID).trim_end(),
+            commit_message("parser: Keep the last line", "", &commit.trailers, RUN_ID).trim_end(),
         );
         assert_eq!(
             sh(&applied, "git log -1 --format='%(trailers:only,unfold)'").trim(),
@@ -3873,8 +4109,9 @@ mod tests {
         );
         let patch =
             std::fs::read_to_string(home.path("safe-outputs/aw-agent-run-12.patch")).unwrap();
-        assert!(patch.contains("Subject: [PATCH] parser: Keep the last line\n"));
-        assert!(patch.contains("\nIt was dropped.\n"));
+        // The outcome's subject alone: its summary is not the commit's.
+        assert!(patch.contains("Subject: [PATCH] parser: Keep the last line\n\n---\n"));
+        assert!(!patch.contains("It was dropped."));
         let verdict = home.verdict(&policy);
         assert!(verdict.ok, "{:?}", verdict.errors);
         assert_eq!(verdict.patch.unwrap().files, ["a.txt"]);
@@ -3934,6 +4171,203 @@ mod tests {
         assert_eq!(
             verdict.patch.unwrap().commit_files,
             Some(vec![vec!["a.txt".into()]])
+        );
+    }
+
+    #[test]
+    fn timeout_collection_does_not_depend_on_finishing_the_handback_turn() {
+        for (handed_back, message) in [
+            (false, "hit the timeout; cancelled"),
+            (true, "hit the timeout; the agent handed back"),
+        ] {
+            // Inject the result of the session fixture here, so collector
+            // cases exercise the same stop without waiting on the clock.
+            let result = RunResult {
+                handed_back,
+                ..harness(Outcome::Timeout, Some(message))
+            };
+            assert_eq!(result.result.exit().code(), 124);
+            assert!(result.stopped_by_provider().is_none());
+            for artifact in ["replacement", "fenced", "patch", "missing", "invalid"] {
+                let (home, mut policy, mail) = replacement_home();
+                // Git takes this head, the checkpoint parser does not.
+                let mail = if artifact == "fenced" {
+                    let example = format!("\n\nFor example:\n\n{}\n\n---\n", checkpoint::FENCE);
+                    mail.replacen("\n\n---\n", &example, 1)
+                } else {
+                    mail
+                };
+                policy
+                    .safe_outputs
+                    .push_to_pull_request_branch
+                    .as_mut()
+                    .unwrap()
+                    .ready_when_complete = true;
+                let checkpoint = json!({"complete": false, "done": "Edited the parser",
+                    "left": "Verify the final diff", "next": "Run the required checks"});
+                let outcome = json!({"stopped_early": null, "checkpoint": checkpoint});
+                // The last commit is plain: the stop left no turn to amend it.
+                let series = json!({"base_commit": home.checkout.base_commit, "commits": [mail]});
+                match artifact {
+                    "replacement" | "fenced" => {
+                        std::fs::write(home.path(REPLACEMENT_PATH), series.to_string()).unwrap();
+                    }
+                    "patch" => {}
+                    "missing" => {
+                        sh(&home.checkout.dir, "git reset -q --hard HEAD^");
+                        std::fs::remove_file(home.path(AGENT_OUTPUTS)).unwrap();
+                    }
+                    "invalid" => {
+                        std::fs::write(home.path(REPLACEMENT_PATH), "{}").unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                std::fs::write(home.path(AGENT_OUTCOME), outcome.to_string()).unwrap();
+
+                let change =
+                    home.collect_with_harness(&policy, &config::Commit::default(), Some(&result));
+                let context = format!("{artifact}, completed turn: {handed_back}");
+                assert_eq!(
+                    home.outcome()["stopped_early"],
+                    format!("the run was stopped at a limit: {message}"),
+                    "{context}"
+                );
+                assert_eq!(home.outcome()["checkpoint"], checkpoint, "{context}");
+                let files = match artifact {
+                    "replacement" | "fenced" => vec!["outputs.jsonl", "replacement.json"],
+                    "patch" => vec!["aw-agent-run-12.patch", "base.json", "outputs.jsonl"],
+                    _ => vec![],
+                };
+                assert_eq!(home.handed_back(), files, "{context}");
+                assert_eq!(change.handed_back_patch(), !files.is_empty(), "{context}");
+                if artifact == "invalid" {
+                    assert!(
+                        change
+                            .dropped
+                            .as_deref()
+                            .unwrap()
+                            .starts_with("replacement.json:"),
+                        "{context}"
+                    );
+                }
+                if files.is_empty() {
+                    continue;
+                }
+                home.verdict(&policy);
+                if artifact != "patch" {
+                    let captured: Value = serde_json::from_slice(
+                        &std::fs::read(home.path("safe-outputs/replacement.json")).unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(captured, series, "{context}");
+                    // Without the caller's word that the run stopped, its
+                    // plain head would be published as complete.
+                    let (report, staged) = home.staged(&policy, false);
+                    assert_eq!(report["ok"], false, "{context}");
+                    let refusal = if artifact == "fenced" {
+                        "without its closing fence"
+                    } else {
+                        "last replacement commit does not"
+                    };
+                    assert!(
+                        report["errors"].to_string().contains(refusal),
+                        "{context}: {report}"
+                    );
+                    assert!(staged.is_empty(), "{context}: {staged:?}");
+                    // A series at the byte limit stays checked for recovery.
+                    policy.max_patch_bytes = Some(
+                        std::fs::metadata(home.path("safe-outputs/replacement.json"))
+                            .unwrap()
+                            .len(),
+                    );
+                }
+                let (report, staged) = home.staged(&policy, true);
+                assert_eq!(report["ok"], true, "{context}: {report}");
+                assert_eq!(report["checkpoint"]["reason"], "incomplete", "{context}");
+                assert_eq!(
+                    report["checkpoint"]["next"], "Run the required checks",
+                    "{context}"
+                );
+                let file = report["patch"]["file"].as_str().unwrap();
+                assert_eq!(staged, [file], "{context}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_replacement_cannot_lose_the_outcomes_checkpoint_to_truncation() {
+        for kind in [PUSH_TO_PULL_REQUEST_BRANCH, "push-to-pull-request-branch"] {
+            // Collection drops the whole checkpoint, or cuts through it.
+            for length in [65_000, 64_970] {
+                for head_open in [false, true] {
+                    replacement_checkpoint_truncation(kind, length, head_open);
+                }
+            }
+        }
+    }
+
+    fn replacement_checkpoint_truncation(kind: &str, length: usize, head_open: bool) {
+        let case = format!("{kind}, {length}, head open: {head_open}");
+        let (home, mut policy, mail) = replacement_home();
+        policy
+            .safe_outputs
+            .push_to_pull_request_branch
+            .as_mut()
+            .unwrap()
+            .ready_when_complete = true;
+        let outcome = json!({"summary": "Partial.", "checkpoint":
+            {"complete": false, "done": "parser", "left": "tests", "next": "add tests"}});
+        let open = open_checkpoint(&object(outcome.clone())).unwrap();
+        let mail = if head_open {
+            mail.replacen("\n\n---\n", &format!("\n\n{}\n\n---\n", open.markdown()), 1)
+        } else {
+            mail
+        };
+        let series = json!({"base_commit": home.checkout.base_commit, "commits": [mail]});
+        std::fs::write(home.path(REPLACEMENT_PATH), series.to_string()).unwrap();
+        let item = json!({"type": kind, "message": "a".repeat(length)});
+        std::fs::write(home.path(AGENT_OUTPUTS), format!("{item}\n")).unwrap();
+        std::fs::write(home.path(AGENT_OUTCOME), outcome.to_string()).unwrap();
+
+        let change = home.collect(&policy, &config::Commit::default());
+        assert!(change.dropped.is_none(), "{case}: {:?}", change.dropped);
+        let collected = crate::collect::collect_dir(&home.path("safe-outputs"), &policy).unwrap();
+        let message = collected.items[0]["message"].as_str().unwrap();
+        if length == 65_000 {
+            assert!(!message.contains(checkpoint::FENCE), "{case}");
+        } else {
+            assert!(
+                message.contains(checkpoint::FENCE) && checkpoint::find(message).is_err(),
+                "{case}"
+            );
+        }
+        let collected_path = home.path("collected.json");
+        std::fs::write(&collected_path, serde_json::to_vec(&collected).unwrap()).unwrap();
+        let verdict =
+            check::check_run_outputs(&home.path("safe-outputs"), &collected_path, &policy, RUN_ID)
+                .unwrap();
+        if head_open {
+            assert!(verdict.ok, "{case}: {:?}", verdict.errors);
+            assert_eq!(verdict.checkpoint.as_ref(), Some(&open), "{case}");
+        } else {
+            assert!(!verdict.ok, "{case}");
+            assert!(
+                verdict
+                    .errors
+                    .iter()
+                    .any(|err| err.contains("last replacement commit does not")),
+                "{case}: {:?}",
+                verdict.errors
+            );
+        }
+        // A stopped run's series is never published: kept for recovery
+        // whatever collection made of the request's checkpoint.
+        let (report, staged) = home.staged(&policy, true);
+        assert_eq!(report["ok"], true, "{case}: {report}");
+        assert_eq!(
+            staged,
+            [crate::check::replacement::REPLACEMENT_FILE],
+            "{case}"
         );
     }
 
@@ -4167,7 +4601,7 @@ mod tests {
             let fields: Vec<&str> = log.trim().split('|').collect();
             assert_eq!(fields[0], "A Bot <bot@example.com>", "{settings}: {log}");
             assert!(!fields[1].contains("1970"), "{settings}: {log}");
-            assert_eq!(&fields[2..], ["T", "B"], "{settings}: {log}");
+            assert_eq!(&fields[2..], ["T", ""], "{settings}: {log}");
         }
     }
 
@@ -4232,7 +4666,7 @@ mod tests {
         let noop_only = policy(Kind::Branch, json!({"noop": {"max": 1}}));
         let analysis = policy(Kind::Analysis, json!({"noop": {"max": 1}}));
         let mut small = pull.clone();
-        small.max_patch_bytes = 64;
+        small.max_patch_bytes = Some(64);
         let noop = "{\"type\":\"noop\",\"message\":\"m\"}\n";
         // (the case, the policy, the agent's requests, whether it changes
         // a file, why the change was dropped, the files handed back)

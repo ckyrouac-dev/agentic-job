@@ -72,6 +72,9 @@ pub fn run(args: &Args) -> Result<Exit> {
 /// [`run`], which returns whether every request was published.
 fn publish_all(args: &Args) -> Result<bool> {
     let policy = Policy::load(&args.policy)?;
+    // GitHub's publisher: it takes no GitLab detection result, so it
+    // refuses a GitLab caller's external policy, which `agentic-job apply` publishes.
+    policy.publishable(None)?;
     ensure!(
         !policy.native_handlers.is_empty(),
         "the policy routes no output type to agentic-job publish"
@@ -117,5 +120,10 @@ fn publish_all(args: &Args) -> Result<bool> {
             crate::run::enter::one_line(&line.text)
         );
     };
-    apply(&checked, &run, &publisher, &records, &mut log)
+    let commit = std::env::var("GUARDED_PUSH").unwrap_or_default();
+    let guarded = (!commit.is_empty()).then_some(GuardedPush {
+        commit: &commit,
+        made: std::env::var("GUARDED_PUSH_MADE").as_deref() == Ok("true"),
+    });
+    apply_with_guarded_push(&checked, guarded, &run, &publisher, &records, &mut log)
 }

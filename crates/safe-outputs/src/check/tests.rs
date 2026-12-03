@@ -222,6 +222,27 @@ fn a_pull_request_with_its_patch_is_accepted() {
 }
 
 #[test]
+fn stack_base_pins_the_patch_even_when_handback_and_mail_agree() {
+    let case = Case::pull_request("src/lib.rs");
+    let mut policy = policy();
+    policy.stack_base = Some(crate::contract::StackBase {
+        repo: "example-bot/fork".into(),
+        commit: BASE.into(),
+    });
+    assert!(case.check(&policy).errors.is_empty());
+    policy.stack_base.as_mut().unwrap().commit = HEAD.into();
+    let checked = case.check(&policy);
+    assert!(
+        checked
+            .errors
+            .iter()
+            .any(|e| e.contains("the pull request's head")),
+        "{:?}",
+        checked.errors
+    );
+}
+
+#[test]
 fn document_check_bounds_and_mixed_writes() {
     let mut policy = fixtures::policy();
     policy.safe_outputs.create_pull_request = None;
@@ -289,7 +310,7 @@ fn refusals() {
         .unwrap()
         .protected_paths = vec!["raw/**".into()];
     let mut small = policy();
-    small.max_patch_bytes = 64;
+    small.max_patch_bytes = Some(64);
     let noop = json!({"type": "noop", "message": "nothing"});
     // The name, the hand-back, the policy, and a part of a refusal.
     let cases: Vec<(&str, Case, Policy, &str)> = vec![
@@ -551,20 +572,26 @@ fn replacement_series_are_checked_commit_by_commit() {
         series(&["src/a.rs", "src/b.rs"]).check(&policy).errors
     };
     for (max_patch_files, replacement_max_files, want) in [
+        (None, 0, None),
         (
+            None,
             1,
+            Some("replacement: replacement exceeds the total file limit"),
+        ),
+        (
+            Some(1),
             0,
             Some("replacement: replacement exceeds the total file limit"),
         ),
         (
-            1,
+            Some(1),
             1,
             Some("replacement: replacement exceeds the total file limit"),
         ),
-        (1, 2, None),
-        (2, 0, None),
+        (Some(1), 2, None),
+        (Some(2), 0, None),
         (
-            2,
+            Some(2),
             1,
             Some("replacement: replacement exceeds the total file limit"),
         ),
@@ -573,9 +600,40 @@ fn replacement_series_are_checked_commit_by_commit() {
         assert_eq!(
             errors.first().map(String::as_str),
             want,
-            "{max_patch_files} {replacement_max_files}: {errors:?}"
+            "{max_patch_files:?} {replacement_max_files}: {errors:?}"
         );
     }
+
+    // One commit can exceed even the former native handler default, but
+    // only when the per-patch bound is absent. The series cap is independent.
+    let mut wide = mail("src/a.rs");
+    for index in 0..100 {
+        let extra = mail(&format!("src/file-{index}.rs"));
+        wide.push_str(&extra[extra.find("diff --git").unwrap()..]);
+    }
+    let wide = Case {
+        replacement: Some(json!({"base_commit": BASE, "commits": [wide]}).to_string()),
+        ..series(&["src/a.rs"])
+    };
+    policy.max_patch_bytes = None;
+    for limit in [None, Some(100)] {
+        let push = policy
+            .safe_outputs
+            .push_to_pull_request_branch
+            .as_mut()
+            .unwrap();
+        push.max_patch_files = limit;
+        push.replacement_max_files = 200;
+        let checked = wide.check(&policy);
+        if limit.is_none() {
+            assert!(checked.errors.is_empty(), "{:?}", checked.errors);
+            assert_eq!(checked.patch.unwrap().commit_files.unwrap()[0].len(), 101);
+        } else {
+            assert!(checked.errors[0].contains("the patch touches 101 files, over 100"));
+        }
+    }
+    policy.max_patch_bytes = Some(1024);
+    assert!(wide.check(&policy).errors[0].contains("replacement exceeds the patch byte limit"));
 }
 
 #[test]
@@ -630,6 +688,42 @@ fn the_caller_decides_what_it_publishes_and_its_lifecycle() {
         .check_with(&forgejo, &publishers, |_| Vec::new())
         .errors;
     assert_eq!(errors, ["no neutral inline comment here"]);
+}
+
+/// A pull request's labels are held to the bounds' `allowed` list where
+/// there is one, as plain labels; without one check leaves them to gh-aw.
+#[test]
+fn pull_request_labels_are_held_to_the_allowed_list() {
+    let errors = |allowed: Option<&[&str]>, labels: Value| {
+        let mut policy = policy();
+        policy
+            .safe_outputs
+            .create_pull_request
+            .as_mut()
+            .unwrap()
+            .allowed = allowed.map(|names| names.iter().map(|name| (*name).to_owned()).collect());
+        let mut item = pull_request();
+        item["labels"] = labels;
+        redirections_to(item.as_object().unwrap(), &policy, None, &Fake::default())
+    };
+    let allowed: &[&str] = &["agent-implement", "documentation"];
+    assert!(errors(Some(allowed), json!(["Agent-Implement", "documentation"])).is_empty());
+    assert!(errors(Some(allowed), json!([])).is_empty());
+    assert!(errors(None, json!(["anything"])).is_empty());
+    for (allowed, labels) in [
+        (Some(allowed), json!(["automerge"])),
+        (Some(allowed), json!(["agent-implement", "automerge"])),
+        (Some(allowed), json!([" agent-implement"])),
+        (Some(&[][..]), json!(["agent-implement"])),
+    ] {
+        let errors = errors(allowed, labels.clone());
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("outside the policy's label limits")),
+            "{labels}: {errors:?}"
+        );
+    }
 }
 
 #[test]
@@ -722,5 +816,210 @@ fn comments_go_to_the_trusted_target_only() {
         ),
     ] {
         assert_eq!(comment(extra.clone()), [want], "{extra}");
+    }
+}
+
+/// A run admitted only by `own_author` comments on the pull request it
+/// pushes to and nowhere else; a run `repos` admits keeps any target.
+#[test]
+fn own_author_comments_only_on_its_pull_request() {
+    let mut own = push_policy();
+    own.safe_outputs
+        .push_to_pull_request_branch
+        .as_mut()
+        .unwrap()
+        .author = Some("example-bot".into());
+    let item = json!({"type": "add_comment", "body": "Disputed."});
+    let refused = "an add_comment in a run admitted for its own_author's pull request goes only \
+                   to that pull request, #42";
+    let upper = REPO.to_uppercase();
+    for (target, allowed) in [
+        (Some((REPO, 42)), true),
+        (Some((upper.as_str(), 42)), true),
+        (Some((REPO, 7)), false),
+        (Some(("other/repo", 42)), false),
+        (None, false),
+    ] {
+        let errors = redirections_to(item.as_object().unwrap(), &own, target, &Fake::default());
+        assert_eq!(errors.is_empty(), allowed, "{target:?}: {errors:?}");
+        assert_eq!(
+            errors.iter().any(|e| e == refused),
+            !allowed,
+            "{target:?}: {errors:?}"
+        );
+    }
+    let listed = push_policy();
+    assert!(
+        redirections_to(
+            item.as_object().unwrap(),
+            &listed,
+            Some((REPO, 7)),
+            &Fake::default()
+        )
+        .is_empty()
+    );
+
+    // Through the whole check, whose trusted comment target is #7: only
+    // beside a push, and only where that push goes to #7.
+    own.safe_outputs.others.insert(
+        "add_comment".into(),
+        OutputLimit {
+            max: 1,
+            ..OutputLimit::default()
+        },
+    );
+    let with = |items: Vec<Value>| Case {
+        items,
+        ..Case::push("src/lib.rs")
+    };
+    let unpushed = format!(
+        "an add_comment without a {PUSH_TO_PULL_REQUEST_BRANCH}, in a run admitted for its \
+         own_author's pull request"
+    );
+    let routed = "an add_comment in a run admitted for its own_author's pull request, where \
+                  native_handlers does not route both add_comment and push_to_pull_request_branch \
+                  to agentic-job publish";
+    let mut to_seven = own.clone();
+    to_seven
+        .safe_outputs
+        .push_to_pull_request_branch
+        .as_mut()
+        .unwrap()
+        .target = "7".into();
+    to_seven.native_handlers = vec!["add_comment".into(), PUSH_TO_PULL_REQUEST_BRANCH.into()];
+    own.native_handlers = to_seven.native_handlers.clone();
+    let mut gh_aw = to_seven.clone();
+    gh_aw.native_handlers = Vec::new();
+    let mut split = to_seven.clone();
+    split.native_handlers = vec!["add_comment".into()];
+    for (name, policy, items, want) in [
+        (
+            "beside the push",
+            &to_seven,
+            vec![push(), item.clone()],
+            None,
+        ),
+        (
+            "on another pull request",
+            &own,
+            vec![push(), item.clone()],
+            Some(refused),
+        ),
+        (
+            "without a push",
+            &to_seven,
+            vec![item.clone()],
+            Some(unpushed.as_str()),
+        ),
+        (
+            "before the push, which is published first",
+            &to_seven,
+            vec![item.clone(), push()],
+            None,
+        ),
+        (
+            "routed to gh-aw's handlers",
+            &gh_aw,
+            vec![push(), item.clone()],
+            Some(routed),
+        ),
+        (
+            "routed apart from its push",
+            &split,
+            vec![push(), item.clone()],
+            Some(routed),
+        ),
+    ] {
+        let errors = with(items).check(policy).errors;
+        match want {
+            None => assert_eq!(errors, Vec::<String>::new(), "{name}"),
+            Some(want) => assert!(errors.iter().any(|e| e == want), "{name}: {errors:?}"),
+        }
+    }
+    // Reserve the native publisher's SHA note in addition to the generated footer budget.
+    let budget = 65_536 - 1842 - verified_push_note(&"a".repeat(40)).len();
+    for extra in [0, 1] {
+        let mut comment = item.clone();
+        comment["body"] = json!("é".repeat(budget + extra));
+        let report = with(vec![push(), comment]).check(&to_seven);
+        assert_eq!(report.errors.is_empty(), extra == 0, "{:?}", report.errors);
+        if extra != 0 {
+            assert!(report.errors.iter().any(|error| error.starts_with("E006:")));
+        }
+    }
+}
+
+/// The bounds' `[provenance] footer` is the caller's attribution policy,
+/// which apply writes under every body it publishes. On GitHub, a body
+/// that gh-aw's handler would publish, without it, is refused; a request
+/// without a body and every other forge are left to the other rules,
+/// whatever they say of it. A routed type, and a check run's summary, are
+/// `tests/provenance_footer.rs`'s.
+#[test]
+fn a_configured_provenance_footer_refuses_unfootered_bodies() {
+    let refused = |output: &str| {
+        format!(
+            "a {output} with a body, which native_handlers leaves to gh-aw's handler: it does \
+             not write the policy's provenance footer"
+        )
+    };
+    for (name, forge, native, item, refuse) in [
+        (
+            "a comment gh-aw's handler posts",
+            Forge::Github,
+            &[] as &[&str],
+            json!({"type": "add_comment", "body": "Why."}),
+            true,
+        ),
+        (
+            "an update's body",
+            Forge::Github,
+            &[],
+            json!({"type": "update_issue", "repo": REPO, "issue_number": 7, "body": "Why."}),
+            true,
+        ),
+        (
+            "an update without a body",
+            Forge::Github,
+            &[],
+            json!({"type": "update_issue", "repo": REPO, "issue_number": 7, "title": "New"}),
+            false,
+        ),
+        (
+            "an empty body",
+            Forge::Github,
+            &[],
+            json!({"type": "add_comment", "body": ""}),
+            false,
+        ),
+        (
+            "labels",
+            Forge::Github,
+            &[],
+            json!({"type": "add_labels", "labels": ["bug"]}),
+            false,
+        ),
+        (
+            "off GitHub, where apply writes every body",
+            Forge::Gitlab,
+            &[],
+            json!({"type": "add_comment", "body": "Why."}),
+            false,
+        ),
+    ] {
+        let mut without = policy();
+        without.forge = forge;
+        without.native_handlers = native.iter().map(|&output| output.to_owned()).collect();
+        let mut with = without.clone();
+        with.provenance_footer = Some("> Example footer, [run]({run_url})".to_owned());
+        let item = item.as_object().unwrap();
+        let mut want = redirections_to(item, &without, Some((REPO, 7)), &Fake::default());
+        if refuse {
+            want.push(refused(item_type(item)));
+        }
+        let mut got = redirections_to(item, &with, Some((REPO, 7)), &Fake::default());
+        want.sort();
+        got.sort();
+        assert_eq!(got, want, "{name}");
     }
 }

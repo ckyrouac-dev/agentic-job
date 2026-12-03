@@ -60,7 +60,7 @@ dependencies = [
 
 [[package]]
 name = "agentic-job"
-version = "0.6.16"
+version = "0.6.21"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -70,6 +70,7 @@ dependencies = [
  "flate2",
  "futures",
  "hyper",
+ "rcgen",
  "regex",
  "ring",
  "rustix",
@@ -1652,7 +1653,7 @@ dependencies = [
 
 [[package]]
 name = "secure-host"
-version = "0.6.16"
+version = "0.6.21"
 dependencies = [
  "anyhow",
  "bytes",

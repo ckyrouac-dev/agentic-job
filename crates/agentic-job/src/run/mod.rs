@@ -46,6 +46,7 @@ pub mod enter;
 pub mod gate;
 pub mod handback;
 pub mod inference;
+pub(crate) mod isolation;
 pub mod key_check;
 pub mod launch;
 pub mod log;
@@ -149,10 +150,10 @@ pub struct Args {
     /// wrote, put in the agent's home as review-history.json
     #[arg(long, value_name = "FILE", requires = "review_head")]
     pub review_history: Option<PathBuf>,
-    /// The issue or pull request the run was made for, whose new comments
-    /// and body edits the agent is sent while it works where the
-    /// configuration says (`[session] watch-item`)
-    #[arg(long, value_name = "OWNER/NAME#NUMBER")]
+    /// Item to watch with `[session] watch-item`: GitHub's
+    /// `OWNER/NAME#NUMBER` (new comments and body edits), or a public
+    /// GitLab issue's `https://` address (new public comments only)
+    #[arg(long, value_name = "ITEM")]
     pub watch_item: Option<String>,
     /// Trusted runner configuration. External isolation uses this without
     /// setup; managed jobs use the default root-owned copy setup made.
@@ -165,21 +166,23 @@ pub struct Args {
     pub allow_writable_config: bool,
     /// The agent's home: the agent is this program's own user, for a job
     /// that holds nothing the agent may not read, on a host
-    /// secure-host secured, or whose isolation the host explicitly owns
-    /// (host.isolation = "external"). Required: there is no
+    /// secure-host secured, or where host isolation is delegated externally.
+    /// Required: there is no
     /// sandbox user to run it as without one (agentic-job#2989)
     #[arg(long, value_name = "DIR")]
     pub runner_home: Option<PathBuf>,
     /// With --runner-home, refuse to start the agent unless the host shows
     /// that no credential but the agent's own is within its uid's reach and
-    /// that its uid is held to the egress write policy ([`gate`])
+    /// that its uid is held to the egress write policy
+    /// (docs/secure-host.md#the-runner-only-launch-gate). The run action
+    /// passes it when its `runner-gate` input is true
     #[arg(long, requires = "runner_home")]
     pub runner_gate: bool,
 }
 
 /// Everything a run is, checked before anything is started or spent.
 struct Plan {
-    isolation: config::Isolation,
+    isolation_source: Option<isolation::Source>,
     kind: Kind,
     agent: config::Agent,
     /// The model of the child agent the main one may start, if any.
@@ -320,41 +323,24 @@ enum Stage {
 
 /// Check and read the same inode. This startup guard catches accidental
 /// trust in agent-writable settings, not a hostile same-uid supervisor.
-fn load_config(path: &Path, allow_writable: bool) -> Result<Config> {
+fn load_config(path: &Path, allow_writable: bool) -> Result<(Config, Option<isolation::Source>)> {
     use std::io::Read;
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::OpenOptionsExt;
 
-    use rustix::fs::{Access, AtFlags, CWD, OFlags, accessat};
-    use rustix::io::Errno;
-
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
-        .open(path)
+    let mut file = crate::read_only::open_regular(rustix::fs::CWD, path)
         .with_context(|| format!("opening configuration {}", path.display()))?;
-    ensure!(
-        file.metadata()?.is_file(),
-        "configuration {} must be a regular file",
-        path.display()
-    );
     if !allow_writable {
-        // /proc keeps this bound to the open inode, including its mount,
-        // without requiring faccessat2's AT_EMPTY_PATH support.
-        let opened = format!("/proc/self/fd/{}", file.as_raw_fd());
-        match accessat(CWD, opened.as_str(), Access::WRITE_OK, AtFlags::EACCESS) {
-            Ok(()) => bail!(
-                "configuration {} is writable by the run's uid; use a trusted read-only mount or explicitly acknowledge the risk with --allow-writable-config",
-                path.display()
-            ),
-            Err(Errno::ACCESS | Errno::ROFS) => {}
-            Err(error) => return Err(error).context("checking configuration write access"),
-        }
+        ensure!(
+            !crate::read_only::writable(&file).context("checking configuration write access")?,
+            "configuration {} is writable by the run's uid; use a trusted read-only mount or explicitly acknowledge the risk with --allow-writable-config",
+            path.display()
+        );
     }
     let mut text = String::new();
     file.read_to_string(&mut text)
         .with_context(|| format!("reading configuration {}", path.display()))?;
-    Config::parse(&text).with_context(|| format!("in {}", path.display()))
+    let mut config = Config::parse(&text).with_context(|| format!("in {}", path.display()))?;
+    let source = isolation::select(&mut config, &text)?;
+    Ok((config, source))
 }
 
 /// The sandbox user's files a run of KIND writes or removes beside the
@@ -456,21 +442,48 @@ fn github_token() -> Result<Option<String>> {
 }
 
 /// The watch of the run's ITEM, polled at INTERVAL where the configuration
-/// asks for one, with the agent's own read-only TOKEN and nothing more:
-/// a run without that token or without an item says why it watches
-/// nothing. GitHub's API is at API, where the CI system says it is.
-/// The item is read only then: a run that watches nothing never fails
-/// for it.
+/// asks for one. A run without an item says why it watches nothing.
+///
+/// Which forge the item is on is what the caller named and nothing else:
+/// a `https://` address is a GitLab issue, read anonymously
+/// at the installation SERVER the caller names
+/// and the item must be under; anything else is GitHub's
+/// `OWNER/NAME#NUMBER`, read with the agent's own token at API, where
+/// the CI system says it is.
 fn watch_item(
     interval: Option<Duration>,
     item: Option<&str>,
-    token: Option<String>,
+    github: Option<String>,
+    server: Option<String>,
     api: Option<String>,
 ) -> Result<Option<Watch>> {
     let Some(interval) = interval else {
         return Ok(None);
     };
-    let (Some(item), Some(token)) = (item, token) else {
+    let Some(item) = item else {
+        eprintln!(
+            "warning: session.watch-item is set, but the run's item is not watched: it needs \
+             --watch-item"
+        );
+        return Ok(None);
+    };
+    if item.starts_with("https://") {
+        let Some(server) = server.filter(|server| !server.is_empty()) else {
+            eprintln!(
+                "warning: session.watch-item is set, but the run's item is not watched: it \
+                 needs the GitLab installation's address {}",
+                steer::gitlab::SERVER_VAR
+            );
+            return Ok(None);
+        };
+        let target = steer::gitlab::Target::parse(item, &server)?;
+        return Ok(Some(Watch::Gitlab(steer::gitlab::Watch {
+            target,
+            interval,
+            roots: crate::sandbox::setup::agents::system_roots(),
+        })));
+    }
+    let Some(token) = github else {
         eprintln!(
             "warning: session.watch-item is set, but the run's item is not watched: it needs \
              --watch-item and the read-only token {}",
@@ -478,21 +491,21 @@ fn watch_item(
         );
         return Ok(None);
     };
-    let item: steer::Item = item.parse()?;
+    let item: steer::github::Item = item.parse()?;
     let api = api
         .filter(|url| !url.is_empty())
-        .unwrap_or_else(|| steer::DEFAULT_API.to_owned());
+        .unwrap_or_else(|| steer::github::DEFAULT_API.to_owned());
     // The token goes with every request.
     ensure!(
         api.starts_with("https://"),
         "{API_URL_VAR} {api:?} is not an https URL"
     );
-    Ok(Some(Watch {
+    Ok(Some(Watch::Github(steer::github::Watch {
         item,
         api: api.trim_end_matches('/').to_owned(),
         token,
         interval,
-    }))
+    })))
 }
 
 /// Refuses a provider's KEY that is also the agent's read-only GitHub
@@ -705,7 +718,7 @@ pub(crate) fn inference_addresses(endpoint: Option<&Endpoint>) -> Vec<String> {
 
 impl Plan {
     fn load(args: &Args) -> Result<Self> {
-        let mut config = load_config(&args.config, args.allow_writable_config)?;
+        let (mut config, isolation_source) = load_config(&args.config, args.allow_writable_config)?;
         // What `agentic-job config` held the file to, again: it is only
         // a file by the time `run` reads it.
         let Checked {
@@ -724,6 +737,7 @@ impl Plan {
             watch,
             args.watch_item.as_deref(),
             github_token()?,
+            std::env::var(steer::gitlab::SERVER_VAR).ok(),
             std::env::var(API_URL_VAR).ok(),
         )?;
         if limits.max_requests.is_none() && limits.budget_aic.is_none() {
@@ -793,6 +807,17 @@ impl Plan {
         } else {
             None
         };
+        // A credentialless run must hold none: the agent could read one
+        // left in this process's environment.
+        ensure!(
+            !matches!(
+                endpoint.as_ref().map(|endpoint| &endpoint.mode),
+                Some(inference::Mode::External)
+            ) || std::env::var_os(inference::RUN_TOKEN_VAR).is_none_or(|value| value.is_empty()),
+            "inference.register = \"external\" holds no credential, but {} is set: the agent \
+             could read it from run's environment; do not pass a run token to this job",
+            inference::RUN_TOKEN_VAR
+        );
         // Likewise the provider's key, which only this process holds.
         let api_key = matches!(
             endpoint.as_ref().map(|endpoint| &endpoint.mode),
@@ -806,8 +831,7 @@ impl Plan {
         if let (true, Some(home)) = (args.runner_gate, &args.runner_home) {
             ensure!(
                 !asks_watch,
-                "run --runner-gate: session.watch-item reads the run's item with the agent's \
-                 GitHub token, which a hardened run does not give it"
+                "run --runner-gate: a hardened run does not allow session.watch-item"
             );
             gate::check(&config, home)?;
         }
@@ -839,8 +863,11 @@ impl Plan {
             child: child.is_some(),
         })?;
         let sandbox = Sandbox::own(&config, home)?;
-        if config.sandbox.isolation == config::Isolation::External {
-            eprintln!("Host isolation: external (declared by caller; not proved by agentic-job)");
+        if let Some(source) = isolation_source {
+            eprintln!(
+                "Host isolation: external ({}; not proved by agentic-job)",
+                source.description()
+            );
         }
         let (commit, agent) = (
             std::mem::take(&mut config.commit),
@@ -848,7 +875,7 @@ impl Plan {
         );
         let max_requests = limits.max_requests;
         Ok(Self {
-            isolation: config.sandbox.isolation,
+            isolation_source,
             kind,
             limits,
             endpoint,
@@ -917,12 +944,17 @@ impl Plan {
                 found.push(*name);
             }
         }
-        let hand_back = brief::hand_back(
+        let mut hand_back = brief::hand_back(
             &self.policy,
             &self.sandbox.home,
             &checkout.dir,
             checkout.secondary.as_deref().map(|tree| tree.dir.as_path()),
         );
+        if let Some(bases) =
+            handback::ReplacementBases::new(&self.sandbox, &checkout.dir, &self.policy)
+        {
+            hand_back.push_str(&bases.guidance());
+        }
         Ok(if found.is_empty() {
             format!("{hand_back}{}", self.task)
         } else {
@@ -1049,12 +1081,7 @@ impl Plan {
             // The proxy has the run API and still gave no count: the
             // session would wait for one that never comes, and the cap
             // would never bind.
-            ensure!(
-                run.counted_at_registration().is_some(),
-                "limits.max-requests = {cap} would not bind: the inference proxy registered the \
-                 run without a count of its model requests (a {} record)",
-                inference::RECORD_SCHEMA
-            );
+            run.require_request_count(cap)?;
         }
         // Under `api-key` and `inference.front`, the proxy this process
         // serves, not the provider or the broker.
@@ -1110,7 +1137,7 @@ impl Plan {
                 &self.run_id,
                 &self.commit,
                 &public_base,
-                self.isolation,
+                self.isolation_source,
             )?),
         });
         let child = self.child.as_deref().and_then(|model| {
@@ -1207,15 +1234,16 @@ impl Plan {
         if self.kind != Kind::Fake {
             spec.command = launch::command(&self.exe, self.kind);
         }
-        let (requests, counter) = run
-            .and_then(|run| run.count(inference::COUNT_INTERVAL))
-            .unzip();
+        let (requests, counter) = run.and_then(Run::watch_requests).unzip();
         // The agent can read its token, and its words are in these lines
         // and in every file of the session.
         let mcp = mcp.zip(self.mcp_credential.as_deref());
+        // A credentialless run's token is public: refusing it would refuse
+        // a change to the source that names it.
+        let credential = run.filter(|run| !run.credentialless());
         let secrets = secrets(
-            run.map(|run| run.token()),
-            run.map(|run| run.agent_token()),
+            credential.map(|run| run.token()),
+            credential.map(|run| run.agent_token()),
             &self.identity,
             mcp.map(|(local, credential)| (local.token(), credential)),
         )
@@ -1562,7 +1590,10 @@ impl Plan {
             usage: settled.usage.as_ref(),
         });
         let shaped = staging.shape_warnings()?;
-        summary["host_isolation"] = json!(self.isolation);
+        summary["host_isolation"] = json!(isolation::mode(self.isolation_source));
+        if let Some(source) = self.isolation_source {
+            summary["host_isolation_source"] = json!(source);
+        }
         summary["handback_replacements"] = json!(handback_replacements);
         if !shaped.is_empty() {
             summary[summary::SECRET_SHAPED] = json!(shaped);
@@ -1575,14 +1606,20 @@ impl Plan {
             &mut summary,
         )?;
 
-        if self.isolation == config::Isolation::External && staging.safe_outputs().is_dir() {
+        if let Some(source) = self
+            .isolation_source
+            .filter(|_| staging.safe_outputs().is_dir())
+        {
             std::fs::write(
                 staging
                     .safe_outputs()
                     .join(crate::check::HOST_ISOLATION_FILE),
-                crate::check::EXTERNAL_ISOLATION_RECORD,
+                serde_json::to_vec(&isolation::Record {
+                    host_isolation: config::Isolation::External,
+                    host_isolation_source: source,
+                })?,
             )
-            .context("writing the external host isolation declaration")?;
+            .context("writing external host isolation provenance")?;
         }
         let gate = Gate {
             ended: settled.dead,
@@ -1699,7 +1736,7 @@ async fn end_run(run: Arc<Run>, work: &Path) -> Result<Settled> {
     let ending = Arc::clone(&run);
     // With time for a proxy that is restarting just then (#1796): until
     // the run is ended, nothing of it is uploaded.
-    let ended = tokio::task::spawn_blocking(move || ending.end(Retry::end_of_run()))
+    let ended = tokio::task::spawn_blocking(move || ending.finish())
         .await
         .context("ending the run at the proxy")?;
     let forgotten = matches!(ended, Ok(Ended::Forgotten));
@@ -2231,6 +2268,7 @@ mod tests {
             mode,
             anthropic_url: format!("{url}/anthropic"),
             openai_url: "http://[fd7a:115c:a1e0::1]:18081".to_owned(),
+            mistral_url: format!("{url}/mistral/v1"),
             front: false,
         };
         let gateway = endpoint("http://100.64.0.7:18080", inference::Mode::Plain);
@@ -2269,14 +2307,14 @@ mod tests {
                 Some("o/r#1"),
                 token(),
                 None,
-                Ok(Some(steer::DEFAULT_API)),
+                Ok(Some(steer::github::DEFAULT_API)),
             ),
             (
                 minute,
                 Some("o/r#1"),
                 token(),
                 some(""),
-                Ok(Some(steer::DEFAULT_API)),
+                Ok(Some(steer::github::DEFAULT_API)),
             ),
             (
                 minute,
@@ -2295,20 +2333,25 @@ mod tests {
             (minute, Some("o/r"), token(), None, Err("OWNER/NAME#NUMBER")),
         ];
         for (interval, item, token, api, want) in cases {
-            let got = watch_item(interval, item, token, api.clone());
+            let server = Some("https://gitlab.example".to_owned());
+            let got = watch_item(interval, item, token, server, api.clone());
             match want {
                 Ok(want) => {
                     let got = got.unwrap();
                     assert_eq!(
-                        got.as_ref().map(|w| w.api.as_str()),
+                        got.as_ref().map(|w| match w {
+                            Watch::Github(w) => w.api.as_str(),
+                            Watch::Gitlab(_) => unreachable!(),
+                        }),
                         want,
                         "{item:?} {api:?}"
                     );
                     if let Some(watch) = got {
-                        assert_eq!(
-                            (watch.token.as_str(), watch.interval),
-                            ("t", Duration::from_secs(60))
-                        );
+                        let (token, interval) = match &watch {
+                            Watch::Github(w) => (w.token.as_str(), w.interval),
+                            Watch::Gitlab(_) => unreachable!(),
+                        };
+                        assert_eq!((token, interval), ("t", Duration::from_secs(60)));
                     }
                 }
                 Err(want) => {
@@ -2316,6 +2359,81 @@ mod tests {
                     assert!(e.contains(want), "{e}");
                 }
             }
+        }
+    }
+
+    /// A `https://` item is a GitLab issue, read at the installation the
+    /// caller names — any path it is mounted under included, nowhere
+    /// else, whatever the GitHub API and token settings say.
+    #[test]
+    fn what_watches_a_gitlab_item() {
+        let minute = Some(Duration::from_secs(60));
+        let token = || Some("t".to_owned());
+        let some = |s: &str| Some(s.to_owned());
+        let server = || some("https://gitlab.example");
+        let item = "https://gitlab.example/g/s/p/-/issues/7";
+        let mounted = "https://shared.example/gitlab/g/s/p/-/issues/7";
+        for (item, github, server, api, want) in [
+            (item, token(), server(), None, {
+                Some("https://gitlab.example")
+            }),
+            (item, token(), None, None, None),
+            (item, None, server(), some("https://elsewhere/api"), {
+                Some("https://gitlab.example")
+            }),
+            (
+                mounted,
+                None,
+                some("https://shared.example/gitlab/"),
+                None,
+                Some("https://shared.example/gitlab"),
+            ),
+        ] {
+            let got = watch_item(minute, Some(item), github, server, api.clone());
+            let got = got.unwrap();
+            assert_eq!(
+                got.as_ref().map(|w| match w {
+                    Watch::Gitlab(w) => w.target.server.as_str(),
+                    Watch::Github(_) => unreachable!(),
+                }),
+                want,
+                "{item} {api:?}"
+            );
+            if let Some(Watch::Gitlab(watch)) = &got {
+                assert_eq!(watch.interval, Duration::from_secs(60));
+            }
+        }
+        for (item, server, why) in [
+            (
+                "https://gitlab.example/g/p/-/issues/x",
+                server(),
+                "is not a GitLab issue",
+            ),
+            (
+                "https://gitlab.example/p/-/issues/1",
+                server(),
+                "is not a GitLab issue",
+            ),
+            (
+                "https://gitlab.example/g/p/merge_requests/1",
+                server(),
+                "is not a GitLab issue",
+            ),
+            // Not under the installation the caller names.
+            (
+                "https://shared.example/g/p/-/issues/1",
+                some("https://shared.example/gitlab"),
+                "is not a GitLab issue",
+            ),
+            (item, some("http://gitlab.example"), "CI_SERVER_URL"),
+        ] {
+            let e = format!(
+                "{:#}",
+                watch_item(minute, Some(item), token(), server, None)
+                    .err()
+                    .unwrap()
+            );
+            assert!(e.contains(why), "{item}: {e}");
         }
     }
 

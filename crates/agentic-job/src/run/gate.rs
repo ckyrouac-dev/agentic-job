@@ -1,6 +1,7 @@
 //! `run --runner-gate`: what `run --runner-home` shows of the host before
 //! it starts an agent that is the runner's own user, refusing to start
-//! it otherwise. Off by default.
+//! it otherwise. Off by default, here and in the run action and reusable
+//! workflows that pass it on.
 //!
 //! Such an agent is one more process of the uid of `run`, of the runner
 //! and of every step of the job. Clearing its environment does not hide
@@ -44,6 +45,15 @@
 //! opening its own child's. Independently, immutable Yama no-attach
 //! (scope 3) is required; a scan is not process-memory isolation evidence.
 //! Allocated subordinate uids are refused until live probes exist for them.
+//!
+//! The installed rules redirect only IPv4 HTTP(S) to the proxy, so a host
+//! passes the egress checks over IPv6 only with IPv6 disabled at boot
+//! (`ipv6.disable=1`, and an `AF_INET6` socket failing with
+//! `EAFNOSUPPORT`); a missing route or per-interface disable does not
+//! count. The runner-read rule hides a running Worker's executable from
+//! the uid, so the runner's registration cannot be located on a hosted
+//! runner and the gate refuses it there; a usual install path is no proof
+//! of which runner is running.
 
 use std::ffi::OsString;
 use std::io::ErrorKind;
@@ -411,8 +421,8 @@ fn environment(known: &Known, pid: u32) -> Vec<String> {
             if name == agent::GITHUB_TOKEN_VAR {
                 format!(
                     "{name}, the agent's GitHub token, is in run's environment: a hardened run \
-                     gives the agent none (the run action's github-token input) until one can be \
-                     put in from outside its uid"
+                     gives the agent none (the run action's github-token input, the workflow's \
+                     github-reads: false) until one can be put in from outside its uid"
                 )
             } else {
                 format!(
@@ -506,14 +516,30 @@ fn privileges() -> Result<Vec<String>> {
         .iter()
         .flat_map(|group| group.sockets.iter().copied())
         .collect();
-    for socket in sockets {
-        if std::os::unix::net::UnixStream::connect(socket).is_ok() {
-            missing.push(format!(
-                "{socket} answers the uid, and its daemon grants root-equivalent access"
-            ));
-        }
-    }
+    missing.extend(sockets.into_iter().filter_map(|socket| {
+        daemon_socket_finding(
+            socket,
+            std::os::unix::net::UnixStream::connect(socket).map(|_| ()),
+        )
+    }));
     Ok(missing)
+}
+
+/// The uid's connection to a daemon's SOCKET: open if it connects,
+/// closed if the socket is missing, refused or denied, and otherwise not
+/// shown closed, which refuses as well.
+fn daemon_socket_finding(socket: &str, connected: std::io::Result<()>) -> Option<String> {
+    use ErrorKind::{ConnectionRefused, NotFound, PermissionDenied};
+    match connected {
+        Ok(()) => Some(format!(
+            "{socket} answers the uid, and its daemon grants root-equivalent access"
+        )),
+        Err(err) if matches!(err.kind(), NotFound | ConnectionRefused | PermissionDenied) => None,
+        Err(err) => Some(format!(
+            "{socket} is not shown closed to the uid ({})",
+            err.kind()
+        )),
+    }
 }
 
 fn helper_ownership(path: &Path) -> Vec<String> {
@@ -1924,5 +1950,35 @@ mod tests {
             let found = memory_findings(proc, Some(0), stdout, &[7], scope).unwrap();
             assert_eq!(found.is_empty(), scope == "3", "{found:?}");
         }
+    }
+
+    #[test]
+    fn daemon_sockets_refuse_unless_shown_closed() {
+        for (kind, refused) in [
+            (ErrorKind::NotFound, false),
+            (ErrorKind::ConnectionRefused, false),
+            (ErrorKind::PermissionDenied, false),
+            (ErrorKind::TimedOut, true),
+            (ErrorKind::WouldBlock, true),
+            (ErrorKind::Other, true),
+        ] {
+            let found = daemon_socket_finding("/run/daemon.sock", Err(kind.into()));
+            assert_eq!(found.is_some(), refused, "{kind:?}: {found:?}");
+        }
+        assert!(daemon_socket_finding("/run/daemon.sock", Ok(())).is_some());
+        // The kernel's answers: a live socket, a file that is no socket
+        // (refused, as a stale one is, without a closed listener whose
+        // descriptor another test's child may hold) and nothing.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sock");
+        let socket = path.to_str().unwrap();
+        let connect = || std::os::unix::net::UnixStream::connect(&path).map(|_| ());
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        assert!(daemon_socket_finding(socket, connect()).is_some());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(daemon_socket_finding(socket, connect()), None);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(daemon_socket_finding(socket, connect()), None);
     }
 }

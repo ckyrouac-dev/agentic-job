@@ -258,6 +258,43 @@ pub fn check_commit_author(author: &str) -> Result<()> {
     Ok(())
 }
 
+/// The most the bounds' `[provenance] footer` may be, in characters:
+/// what every published body ends with, so it must stay short enough to
+/// read as one attribution.
+pub const MAX_PROVENANCE_FOOTER_CHARS: usize = 500;
+
+/// Whether FOOTER may be a bounds file's `[provenance] footer`. It ends
+/// every published body, so an empty one names nobody, and one holding
+/// the applied marker would make `check` refuse every request: a body
+/// with the footer holds it.
+pub fn check_provenance_footer(footer: &str) -> Result<()> {
+    ensure!(
+        !footer.trim().is_empty(),
+        "provenance footer is empty, so a published body names no one"
+    );
+    ensure!(
+        footer.chars().count() <= MAX_PROVENANCE_FOOTER_CHARS,
+        "provenance footer is over {MAX_PROVENANCE_FOOTER_CHARS} characters"
+    );
+    ensure!(
+        !footer.chars().any(|c| c != '\n' && c.is_control()),
+        "provenance footer holds a control character"
+    );
+    ensure!(
+        !footer
+            .lines()
+            .any(|line| line.trim_start().starts_with('/')),
+        "provenance footer holds a line starting with `/`, which would publish as a live \
+         quick action on GitLab"
+    );
+    let marker = crate::check::APPLIED_MARKER;
+    ensure!(
+        !footer.to_ascii_lowercase().contains(marker),
+        "provenance footer holds {marker}, which check refuses in a body"
+    );
+    Ok(())
+}
+
 /// The transports a clone may use. `https` is what a caller's bounds
 /// admit; `file` reads only what the sandbox user can, and is for tests
 /// and a mirror on the machine. Anything else git knows (`ext::`, which
@@ -439,7 +476,7 @@ impl Secondary {
             protect_top_level_dot_folders: self.protect_top_level_dot_folders,
             unprotected_dot_folders: &self.unprotected_dot_folders,
             protected_paths: &self.protected_paths,
-            max_patch_files: self.max_patch_files,
+            max_patch_files: Some(self.max_patch_files),
             commit_author: None,
         }
     }
@@ -561,7 +598,9 @@ pub struct OutputLimit {
     pub document: Option<crate::document::Settings>,
     /// Labels an issue may name. Absent preserves the existing unrestricted
     /// behavior; an empty list permits no labels. Enforced by `check`, not
-    /// by the handler's silent filtering. For [`PERSON_OUTPUTS`], the
+    /// by the handler's silent filtering. For `create_pull_request` the
+    /// labels a new pull request may name, which agentic-job's own handler
+    /// adds only from this list. For [`PERSON_OUTPUTS`], the
     /// logins a request may name instead, required and nonempty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed: Option<Vec<String>>,
@@ -757,8 +796,10 @@ impl OutputLimit {
         } else {
             ensure!(
                 matches!(output, "create_issue" | "add_labels" | "remove_labels")
-                    || (self.allowed.is_none() && self.blocked.is_empty()),
-                "outputs.{output}: label limits are supported only for create_issue, add_labels and remove_labels"
+                    || (self.allowed.is_none() && self.blocked.is_empty())
+                    || (output == CREATE_PULL_REQUEST && self.blocked.is_empty()),
+                "outputs.{output}: label limits are supported only for create_issue, add_labels \
+                 and remove_labels, and an allowed list for create_pull_request"
             );
             ensure!(
                 !matches!(output, "add_labels" | "remove_labels") || self.allowed.is_some(),
@@ -872,10 +913,14 @@ pub struct Policy {
     /// What `run` clones.
     pub clone_url: String,
     pub base: String,
+    /// A trusted open PR head to build on, not a producer-selected destination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack_base: Option<StackBase>,
     pub kind: Kind,
     /// The most outputs in all.
     pub max_outputs: u32,
-    pub max_patch_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_patch_bytes: Option<u64>,
     /// The configuration gh-aw's collector reads (its `config.json`), and
     /// the rules `check` applies to a patch.
     pub safe_outputs: SafeOutputs,
@@ -918,6 +963,35 @@ pub struct Policy {
     /// what apply publishes with `agentic-job publish`, not gh-aw.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub native_handlers: Vec<String>,
+    /// The bounds' `[provenance] footer`: what apply writes under every
+    /// published body instead of its own line naming the caller, with
+    /// `{run_url}` where the run's link goes. Absent, that line; `check`
+    /// also holds body-bearing requests to it (see
+    /// [`crate::check::redirections_to`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance_footer: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StackBase {
+    pub repo: String,
+    pub commit: String,
+}
+
+/// The most files a raw external hand-back may hold, and so the most
+/// entries of an [`ExternalRun`]'s manifest.
+pub const MAX_EXTERNAL_FILES: usize = 256;
+
+/// `sha256:` and 64 lowercase hex digits, as the Actions API and the
+/// external receipt write a digest.
+pub fn is_sha256_digest(text: &str) -> bool {
+    text.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
 }
 
 /// The trusted caller's external receipt, reduced to check/apply identities.
@@ -931,6 +1005,81 @@ pub struct ExternalRun {
     pub run_id: u64,
     pub base_commit: String,
     pub raw_digest: String,
+    /// Each raw file the trusted fetch extracted, by name, with its
+    /// digest: the files check must find in the outputs directory, and
+    /// no others. Without it the caller's upload between fetch and check
+    /// could be substituted for the fetched hand-back.
+    pub files: BTreeMap<String, String>,
+    /// Present for a GitLab CI caller (specs/gitlab-caller.md). Then
+    /// `caller_repository` is its project path, `caller_run_id` its
+    /// pipeline ID and `caller_attempt` 1, GitLab having no pipeline
+    /// attempts; `repository` and `run_id` are the producer's project and
+    /// pipeline, and the target is a GitLab one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gitlab: Option<GitlabCaller>,
+}
+
+/// The GitLab caller identities [`ExternalRun`]'s GitHub-shaped fields lack.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitlabCaller {
+    /// The instance's HTTPS URL, as the caller's `CI_SERVER_URL`.
+    pub server: String,
+    pub caller_project_id: u64,
+}
+
+impl GitlabCaller {
+    /// An HTTPS origin, optionally with a relative path, and nothing a URL
+    /// could hide another host or a query in.
+    pub fn is_server(server: &str) -> bool {
+        server.strip_prefix("https://").is_some_and(|rest| {
+            !rest.is_empty()
+                && !rest.ends_with('/')
+                && rest.split('/').all(|part| !part.is_empty() && part != "..")
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-:/_".contains(&b))
+        })
+    }
+}
+
+/// The largest [`DetectionResult`] file read.
+pub const MAX_DETECTION_BYTES: u64 = 4 << 10;
+
+/// The only [`DetectionResult::outcome`] that releases.
+pub const DETECTION_SUCCESS: &str = "success";
+
+/// What a GitLab caller's detect job writes, only once the detector has
+/// accepted the checked upload, for its apply job to read through
+/// `needs:`. Binding the pipeline and the report's digest stops a result
+/// from another pipeline, or for another report, from releasing this one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DetectionResult {
+    pub outcome: String,
+    pub caller_pipeline_id: u64,
+    /// `sha256:` and the hex digest of the checked `report.json`'s bytes.
+    pub report: String,
+}
+
+impl DetectionResult {
+    /// The success detect writes for REPORT, the checked report's bytes,
+    /// in caller pipeline PIPELINE.
+    pub fn success(pipeline: u64, report: &[u8]) -> Self {
+        Self {
+            outcome: DETECTION_SUCCESS.to_owned(),
+            caller_pipeline_id: pipeline,
+            report: format!("sha256:{}", crate::replay::digest(report)),
+        }
+    }
+}
+
+/// A [`DetectionResult`] file's bytes, and those of the checked report
+/// it must be for.
+#[derive(Debug, Clone, Copy)]
+pub struct Detection<'a> {
+    pub result: &'a [u8],
+    pub report: &'a [u8],
 }
 
 /// Admitted target and producer attempt supplied by the trusted caller.
@@ -1118,6 +1267,11 @@ pub struct SafeOutputs {
     /// remains an independent source).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub own_branch_repos: Vec<Vec<String>>,
+    /// Caller opt-in, intersected across bounds files: a new pull request's
+    /// branch goes to the output repository itself where
+    /// [`Self::own_branch_repos`] accepts it (apply's `push target`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub in_repo_pull_requests: bool,
     /// Experimental caller ceiling, intersected across bounds files. Zero
     /// disables policy-based stack checking; not a gh-aw handler operation.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -1157,8 +1311,21 @@ pub struct PullRequest {
     #[serde(default, skip_serializing_if = "is_false")]
     pub ready_when_complete: bool,
     /// The largest patch, in KB.
-    pub max_patch_size: u64,
-    pub max_patch_files: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_patch_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_patch_files: Option<u32>,
+    /// The bounds' [`OutputLimit::allowed`] labels: check refuses a pull
+    /// request naming another. agentic-job's own handler reads them, and
+    /// adds no label without them; gh-aw's handler ignores the setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed: Option<Vec<String>>,
+}
+
+/// Preserve the legacy handler default for an explicit zero in JSON.
+/// Bounds TOML never generates zero; an omitted setting has no handler limit.
+pub(crate) fn handler_patch_size_kib(configured: Option<u64>) -> Option<u64> {
+    configured.map(|kib| if kib == 0 { 4096 } else { kib })
 }
 
 /// `push_to_pull_request_branch`'s configuration, in gh-aw's names but
@@ -1200,8 +1367,10 @@ pub struct Push {
     pub protected_paths: Vec<String>,
     pub protected_files_policy: ProtectedFilesPolicy,
     /// The largest patch, in KB.
-    pub max_patch_size: u64,
-    pub max_patch_files: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_patch_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_patch_files: Option<u32>,
 }
 
 /// What a patch may touch, whichever output carries it.
@@ -1214,7 +1383,7 @@ pub struct PatchRules<'a> {
     pub unprotected_dot_folders: &'a [String],
     /// Globs of paths a patch may not touch, from the bounds.
     pub protected_paths: &'a [String],
-    pub max_patch_files: u32,
+    pub max_patch_files: Option<u32>,
     /// [`Policy::commit_author`], which `check` sets: the outputs' own
     /// configuration does not carry it.
     pub commit_author: Option<&'a str>,
@@ -1246,10 +1415,10 @@ impl Push {
     }
 
     /// The most files a replacement series may touch in all.
-    pub fn replacement_files(&self) -> u32 {
+    pub fn replacement_files(&self) -> Option<u32> {
         match self.replacement_max_files {
             0 => self.max_patch_files,
-            max => max,
+            max => Some(max),
         }
     }
 }
@@ -1333,11 +1502,63 @@ impl SafeOutputs {
     }
 }
 
+/// The existing apply guard's patch ceiling. Bound whole-file reads even
+/// without a caller byte limit so an oversized patch cannot exhaust memory.
+pub const MAX_PATCH_ARTIFACT_BYTES: u64 = 64 << 20;
+
+/// The existing apply trial's transport ceiling for replacement JSON.
+pub const MAX_REPLACEMENT_ARTIFACT_BYTES: u64 = 4 << 20;
+
 impl Policy {
+    pub fn patch_read_limit(&self) -> u64 {
+        self.max_patch_bytes
+            .map_or(MAX_PATCH_ARTIFACT_BYTES, |max| {
+                max.min(MAX_PATCH_ARTIFACT_BYTES)
+            })
+    }
+
+    pub fn replacement_read_limit(&self) -> u64 {
+        self.patch_read_limit().min(MAX_REPLACEMENT_ARTIFACT_BYTES)
+    }
+
     /// Whether gh-aw's sanitizer keeps a link to HOST, as its
     /// `sanitizeUrlDomains` decides: the domain itself or a subdomain.
     pub fn keeps_link_to(&self, host: &str) -> bool {
         crate::keeps_link(&self.allowed_domains, host)
+    }
+
+    /// A GitLab caller's external policy is published only with its
+    /// detect job's [`DetectionResult`] for this caller pipeline and the
+    /// checked report about to be published. GitLab has no job outputs,
+    /// so the result arrives as a file (specs/gitlab-caller.md), and a
+    /// front end without one, the standalone CLI among them, refuses.
+    /// [`crate::apply::plan`] enforces this for every apply front end.
+    pub fn publishable(&self, detection: Option<&Detection<'_>>) -> Result<()> {
+        let Some(external) = self.external.as_ref().filter(|ext| ext.gitlab.is_some()) else {
+            ensure!(
+                detection.is_none(),
+                "a detection result file is only for a GitLab caller's external policy"
+            );
+            return Ok(());
+        };
+        let detection =
+            detection.context("external apply requires the GitLab caller's detection result")?;
+        let result: DetectionResult =
+            serde_json::from_slice(detection.result).context("invalid GitLab detection result")?;
+        let want = DetectionResult::success(external.caller_run_id, detection.report);
+        ensure!(
+            result.outcome == want.outcome,
+            "GitLab detection did not succeed"
+        );
+        ensure!(
+            result.caller_pipeline_id == want.caller_pipeline_id,
+            "GitLab detection result belongs to another caller pipeline"
+        );
+        ensure!(
+            result.report == want.report,
+            "GitLab detection result is for another checked report"
+        );
+        Ok(())
     }
 
     /// What the types cannot say: `policy` writes only the output types
@@ -1347,6 +1568,28 @@ impl Policy {
         if let Some(continuation) = &self.continuation {
             continuation.validate(self)?;
         }
+        if let Some(base) = &self.stack_base {
+            ensure!(
+                self.forge == Forge::Github
+                    && self.kind == Kind::Branch
+                    && !self.private
+                    && self.external.is_none()
+                    && self.advisory.is_none()
+                    && self.safe_outputs.push_to_pull_request_branch.is_none()
+                    && self.safe_outputs.create_pull_request.is_some()
+                    && self
+                        .native_handlers
+                        .iter()
+                        .any(|name| name == crate::CREATE_PULL_REQUEST)
+                    && REPO_RE.is_match(&base.repo)
+                    && !dotted(&base.repo)
+                    && !base.repo.ends_with(".git")
+                    && COMMIT_RE.is_match(&base.commit)
+                    && BASE_RE.is_match(&self.base)
+                    && !self.base.contains(".."),
+                "a stacked base requires a public GitHub branch run with native pull request publication"
+            );
+        }
         ensure!(
             self.forge.is_repo(&self.repo) && !dotted(&self.repo),
             "invalid {} repository {:?}",
@@ -1355,23 +1598,45 @@ impl Policy {
         );
         check_context(&self.context)?;
         if let Some(external) = &self.external {
+            let caller = match &external.gitlab {
+                Some(gitlab) => {
+                    ensure!(
+                        GitlabCaller::is_server(&gitlab.server)
+                            && gitlab.caller_project_id > 0
+                            && external.caller_attempt == 1,
+                        "invalid trusted GitLab caller identity"
+                    );
+                    Forge::Gitlab
+                }
+                None => Forge::Github,
+            };
+            let repo = |repo: &str| match caller {
+                Forge::Github => REPO_RE.is_match(repo),
+                _ => caller.is_repo(repo),
+            };
             ensure!(
-                REPO_RE.is_match(&external.caller_repository)
-                    && REPO_RE.is_match(&external.repository)
+                repo(&external.caller_repository)
+                    && repo(&external.repository)
                     && external.caller_run_id > 0
                     && external.caller_attempt > 0
                     && external.run_id > 0
                     && COMMIT_RE.is_match(&external.base_commit)
-                    && external
-                        .raw_digest
-                        .strip_prefix("sha256:")
-                        .is_some_and(|d| d.len() == 64
-                            && d.bytes()
-                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))),
+                    && is_sha256_digest(&external.raw_digest),
                 "invalid trusted external identity"
             );
             ensure!(
-                self.forge == Forge::Github
+                external.files.len() <= MAX_EXTERNAL_FILES
+                    && external.files.iter().all(|(name, digest)| {
+                        !name.is_empty()
+                            && name.len() <= 255
+                            && !name.contains(['/', '\\'])
+                            && !name.chars().any(char::is_control)
+                            && is_sha256_digest(digest)
+                    }),
+                "invalid trusted external file manifest"
+            );
+            ensure!(
+                self.forge == caller
                     && self.kind == Kind::Branch
                     && self.advisory.is_none()
                     && self.secondary_pull_request.is_none()
@@ -1381,7 +1646,12 @@ impl Policy {
                         .create_pull_request
                         .as_ref()
                         .is_some_and(|p| !p.ready_when_complete),
-                "external runs require one draft-only GitHub implement target"
+                "external runs require one draft-only {} implement target",
+                if caller == Forge::Github {
+                    "GitHub"
+                } else {
+                    "GitLab"
+                }
             );
         }
         if let Some(advisory) = &self.advisory {
@@ -1396,6 +1666,9 @@ impl Policy {
         )?;
         if let Some(author) = &self.commit_author {
             check_commit_author(author)?;
+        }
+        if let Some(footer) = &self.provenance_footer {
+            check_provenance_footer(footer)?;
         }
         if let Some(push_repo) = &self.push_repo {
             ensure!(
@@ -1433,6 +1706,14 @@ impl Policy {
             self.forge != Forge::Forgejo || self.safe_outputs.own_branch_repos.is_empty(),
             "own-branch-repos is supported only on GitHub and GitLab"
         );
+        ensure!(
+            self.forge == Forge::Github || !self.safe_outputs.in_repo_pull_requests,
+            "in-repo-pull-requests is supported only on GitHub"
+        );
+        validate_in_repo_pull_requests(
+            self.safe_outputs.in_repo_pull_requests,
+            &self.safe_outputs.own_branch_repos.concat(),
+        )?;
         for output in self.safe_outputs.others.keys() {
             ensure!(
                 OUTPUT_TYPES.contains(&output.as_str())
@@ -1557,6 +1838,19 @@ pub(crate) fn validate_own_branch_repos(patterns: &[String]) -> Result<()> {
         );
         glob(pattern).context("own-branch-repos: invalid pattern")?;
     }
+    Ok(())
+}
+
+/// `in-repo-pull-requests` names no repository itself: without
+/// `own-branch-repos` accepting one it would do nothing.
+pub(crate) fn validate_in_repo_pull_requests(
+    enabled: bool,
+    own_branch_repos: &[String],
+) -> Result<()> {
+    ensure!(
+        !enabled || !own_branch_repos.is_empty(),
+        "in-repo-pull-requests requires own-branch-repos naming the repositories it applies to"
+    );
     Ok(())
 }
 

@@ -272,8 +272,8 @@ impl Kind {
         !matches!(self, Self::Fake)
     }
 
-    /// Where the agent sends its model requests, of the two addresses
-    /// ENDPOINT has: none for an agent that makes none.
+    /// The configured address to check for direct egress: Vibe's route
+    /// is always under the root. `Fake` makes no requests.
     pub fn api_url(self, endpoint: &Endpoint) -> Option<&str> {
         match self {
             Self::Claude => Some(&endpoint.anthropic_url),
@@ -627,7 +627,7 @@ pub fn vibe(
         .unwrap_or(VIBE_OUTPUT_TOKENS);
     let provider = |name: &str| {
         json!({
-            "name": name, "api_base": format!("{}/mistral/v1", endpoint.url),
+            "name": name, "api_base": endpoint.mistral_url,
             "api_style": "openai", "backend": "generic", "api_key_env_var": "",
             "browser_auth_base_url": "", "browser_auth_api_base_url": "",
             "extra_headers": {"Authorization": format!("Bearer {}", token.expose())},
@@ -1357,6 +1357,15 @@ pub struct Workers {
     pub models: Vec<String>,
 }
 
+/// KIND's native profiles for WORKERS. opencode gets each model added to
+/// its sole provider, and the profile's `model` prefixed with that
+/// provider's name; a prefix for the same provider is accepted and
+/// stripped for the upstream request. A source model definition mapping
+/// the ID to another upstream `id`, or a `whitelist` or `blacklist`
+/// excluding it, is refused. Claude Code takes the ID as it is. Vibe gets
+/// a model under a private `worker-NAME` alias, selected by the profile's
+/// `active_model`; a source alias of that name is refused. Profiles carry
+/// `WORKER_MARKER` so that the next run removes only its own.
 pub fn workers(
     kind: Kind,
     workers: &[config::Subagent],
@@ -1586,6 +1595,7 @@ mod tests {
             mode,
             anthropic_url: "http://100.64.0.1:18080/anthropic".into(),
             openai_url: "http://100.64.0.1:18080/v1".into(),
+            mistral_url: "http://100.64.0.1:18080/mistral/v1".into(),
             front: false,
         }
     }
@@ -1703,6 +1713,29 @@ mod tests {
         assert_eq!(file(&got, CLAUDE_INSTRUCTIONS_FILE), Some("Be brief.\n"));
     }
 
+    /// An `external` run's agents get the broker's address and the public
+    /// placeholder its clients need as a key, and nothing else that could
+    /// authenticate them.
+    #[test]
+    fn external_runs_give_the_agent_no_credential() {
+        let configured = endpoint(Mode::External);
+        let placeholder = Token::new(super::super::inference::NO_CREDENTIAL).unwrap();
+        let got = claude(&configured, &placeholder, &Source::default());
+        assert_eq!(
+            json_file(&got, CLAUDE_ENV_FILE),
+            json!({"env": {
+                "ANTHROPIC_BASE_URL": "http://100.64.0.1:18080/anthropic",
+                "ANTHROPIC_AUTH_TOKEN": "agentic-job-no-credential",
+            }})
+        );
+        let managed = written_managed_settings(&got, &configured);
+        assert_eq!(managed["env"].get("ANTHROPIC_AUTH_TOKEN"), None);
+        let got = opencode(&configured, &placeholder, None, &opencode_source("")).unwrap();
+        let options = &json_file(&got, OPENCODE_CONFIG_FILE)["provider"]["praxis"]["options"];
+        assert_eq!(options["apiKey"], "agentic-job-no-credential");
+        assert_eq!(options["baseURL"], "http://100.64.0.1:18080/v1");
+    }
+
     /// Under `inference.front` the managed settings `sandbox setup` writes
     /// from the configuration are those `run` expects of the proxy it
     /// serves at its fixed port, and pin Claude Code there: a target
@@ -1723,6 +1756,7 @@ mod tests {
             url: root.clone(),
             anthropic_url: format!("{root}/anthropic"),
             openai_url: format!("{root}/openai"),
+            mistral_url: format!("{root}/mistral/v1"),
             ..configured.clone()
         };
         let got = claude(&agent, &token(), &Source::default());

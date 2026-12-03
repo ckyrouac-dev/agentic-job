@@ -64,16 +64,24 @@ on:
         description: Review task file in the trusted base checkout, never the review head
         type: string
         default: ""
+      review-shared-task:
+        description: Public GitHub OWNER/REPO@COMMIT providing workflow/review.md; review-task becomes optional caller-base additions
+        type: string
+        default: ""
       review-item:
         description: Positive pull request number for an operator-dispatched review (not an event run)
         type: string
         default: ""
       review-head:
         description: >-
-          With `review-item`, the full commit SHA its pull request must still be at, not a draft;
-          the review's task is then `review-task`, and `agent` and `model` must be set
+          With `review-item`, the full commit SHA its pull request must still be at, not a draft unless `review-draft-classifier` is set;
+          the review's task is then rendered by policy, and `agent` and `model` must be set
         type: string
         default: ""
+      review-draft-classifier:
+        description: Trusted caller opt-in for an exact-head draft review with one add_comment or noop; never forward a dispatch input
+        type: boolean
+        default: false
       push-item:
         description: >-
           Positive pull request number in `repo` whose branch a branch run starts from and pushes one
@@ -340,6 +348,9 @@ on:
       review-label-bound:
         description: Effective add_labels safe-output bound, for review validation; null when disabled
         value: ${{ jobs.policy.outputs.review-label-bound }}
+      review-draft-classifier:
+        description: True only for an admitted classifier dispatch; its snapshot is in the policy artifact
+        value: ${{ jobs.policy.outputs.review-draft-classifier }}
       continuation-context:
         description: Trusted admitted continuation repository, PR, head, run and attempt; empty by default
         value: ${{ jobs.policy.outputs.continuation-context }}
@@ -373,6 +384,9 @@ on:
       base:
         description: The branch the run starts from (the input, or an event's pull request's base)
         value: ${{ jobs.policy.outputs.base }}
+      stack-base-repo:
+        description: The admitted base and publication repository for a stacked pull request, or empty
+        value: ${{ jobs.policy.outputs.stack-base-repo }}
       comment-target:
         description: Where an `add_comment` goes, as decided here
         value: ${{ jobs.policy.outputs.comment-target }}
@@ -487,6 +501,7 @@ jobs:
     outputs:
       binary-artifact-id: ${{ steps.binary.outputs.artifact-id }}
       review-label-bound: ${{ steps.request.outputs.review-label-bound }}
+      review-draft-classifier: ${{ steps.dispatch-review.outputs.review-draft-classifier }}
       external-run-id: ${{ steps.request.outputs.external-run-id }}
       continuation-context: ${{ steps.request.outputs.continuation-context }}
       policy-artifact-id: ${{ steps.policy.outputs.artifact-id }}
@@ -499,6 +514,7 @@ jobs:
       # The branch the run starts from, and where its comments go, as
       # decided here: the inputs, or the event's pull request and item.
       base: ${{ steps.request.outputs.base }}
+      stack-base-repo: ${{ steps.request.outputs.stack-base-repo }}
       comment-target: ${{ steps.request.outputs.comment-target }}
       issue: ${{ steps.request.outputs.issue }}
       allowed-domains: ${{ steps.request.outputs.allowed-domains }}
@@ -528,12 +544,51 @@ jobs:
       status-comment: ${{ inputs.status-comment }}
       status-comment-mode: ${{ inputs.status-comment-mode }}
     steps:
-      # Outside the workspace, which the checkout below empties.
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      # Outside the workspace, which the checkout below empties. An artifact
+      # the caller's job uploaded seconds earlier may not be listed yet, so a
+      # failed download is retried twice with 60 seconds of backoff; an earlier
+      # attempt's error annotation then stays in the run's summary. A failed
+      # attempt can leave files behind (download-artifact extracts before it
+      # checks the digest), so each wait first empties the destination and
+      # only the successful attempt's files reach the gate below.
+      - id: task-artifact-1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: ${{ inputs.task-artifact != '' }}
+        continue-on-error: true
         with:
           name: ${{ inputs.task-artifact }}
           path: ${{ runner.temp }}/task-artifact
+      - name: Wait for the task artifact to be listed
+        if: ${{ steps.task-artifact-1.outcome == 'failure' }}
+        run: |
+          rm -rf -- "$RUNNER_TEMP/task-artifact"
+          sleep 20
+      - id: task-artifact-2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ steps.task-artifact-1.outcome == 'failure' }}
+        continue-on-error: true
+        with:
+          name: ${{ inputs.task-artifact }}
+          path: ${{ runner.temp }}/task-artifact
+      - name: Wait longer for the task artifact to be listed
+        if: ${{ steps.task-artifact-2.outcome == 'failure' }}
+        run: |
+          rm -rf -- "$RUNNER_TEMP/task-artifact"
+          sleep 40
+      - id: task-artifact-3
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ steps.task-artifact-2.outcome == 'failure' }}
+        continue-on-error: true
+        with:
+          name: ${{ inputs.task-artifact }}
+          path: ${{ runner.temp }}/task-artifact
+      - name: Require the task artifact
+        if: ${{ steps.task-artifact-3.outcome == 'failure' }}
+        env:
+          TASK_ARTIFACT: ${{ inputs.task-artifact }}
+        run: |
+          echo "::error::task-artifact $TASK_ARTIFACT could not be downloaded from this run after 3 attempts with 60 seconds of backoff; the attempts' logs give the cause"
+          exit 1
       - name: Check the proposals mode
         env:
           PROPOSALS: ${{ inputs.proposals-artifact }}
@@ -628,13 +683,15 @@ jobs:
       # at this commit, when that release was built from this commit's
       # source; a build of that source otherwise, or when the caller says
       # so. The action that secures a host gets its binary the same way,
-      # with the same script, which says why no cache is used.
+      # with the same script, which says why no cache is used. A review
+      # ignores the caller-wide main-artifact selection: a caller pins a
+      # review's source, which a newer main binary would otherwise replace.
       - name: Get the binary
         env:
           GH_TOKEN: ${{ github.token }}
           BUILD: ${{ inputs.build-binary }}
-          BUILD_ARTIFACTS: ${{ vars.SOURCE_BUILD_ARTIFACTS == 'true' }}
-          BUILD_COMMIT: ${{ vars.SOURCE_BUILD_COMMIT }}
+          BUILD_ARTIFACTS: ${{ !inputs.review && vars.SOURCE_BUILD_ARTIFACTS == 'true' }}
+          BUILD_COMMIT: ${{ !inputs.review && vars.SOURCE_BUILD_COMMIT || '' }}
           WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
           # Read the new ref field at runtime: pinned actionlint's job schema
           # predates it. Do not broaden the unknown-property lint suppression.
@@ -643,6 +700,36 @@ jobs:
         run: |
           [ "$BUILD" != true ] || set -- --build
           bash "$SOURCE_DIR/secure-host/binary.sh" get --out "$JOB_DIR/bin" "$@"
+      - name: Fetch the pinned shared code review task
+        if: ${{ inputs.review-shared-task != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHARED: ${{ inputs.review-shared-task }}
+          REVIEW: ${{ inputs.review }}
+          EVENT: ${{ inputs.event }}
+          ADVISORY: ${{ inputs.advisory }}
+          CLASSIFIER: ${{ inputs.review-draft-classifier }}
+          ITEM: ${{ inputs.review-item }}
+          HEAD: ${{ inputs.review-head }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          [ "$REVIEW/$ADVISORY/$CLASSIFIER" = true/false/false ] &&
+            { { [ "$EVENT" = true ] && [ -z "$ITEM$HEAD" ]; } || { [ "$EVENT" = false ] && [ -n "$ITEM" ] && [ -n "$HEAD" ]; }; } ||
+            { echo '::error::review-shared-task requires a code review event or exact-head dispatch'; exit 1; }
+          # A caller workflow running from a PR head could choose its own pin.
+          case "$EVENT/$GITHUB_EVENT_NAME" in
+            true/pull_request_target|true/issue_comment) ;;
+            false/workflow_dispatch) [ -n "$DEFAULT_BRANCH" ] && [ "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH" ] ||
+              { echo '::error::shared review dispatch must run from the caller default branch'; exit 1; } ;;
+            *) echo '::error::review-shared-task requires a trusted caller workflow revision'; exit 1 ;;
+          esac
+          [[ "$SHARED" =~ ^([A-Za-z0-9-]+/[A-Za-z0-9_-][A-Za-z0-9_.-]*)@([0-9a-f]{40})$ ]] ||
+            { echo '::error::review-shared-task must be OWNER/REPO@COMMIT with a full lowercase commit SHA'; exit 1; }
+          repo=${BASH_REMATCH[1]} sha=${BASH_REMATCH[2]}
+          # Require a real commit, not a mutable ref with a SHA-shaped name. Fetch only public bytes.
+          [ "$(gh api --hostname github.com "repos/$repo/git/commits/$sha" --jq .sha)" = "$sha" ]
+          status=$(curl -qfsS --max-time 30 --max-filesize 262144 -o "$RUNNER_TEMP/shared-review-task.md" -w '%{http_code}' "https://raw.githubusercontent.com/$repo/$sha/workflow/review.md")
+          [ "$status" = 200 ]
       # An event-triggered run (docs/events.md). What the decision needs
       # of the forge comes from the API with the job's token, which can
       # read and no more; the binary makes no request. The actor's
@@ -680,6 +767,7 @@ jobs:
           ACTOR: ${{ github.actor }}
           REVIEW: ${{ inputs.review }}
           REVIEW_TASK: ${{ inputs.review-task }}
+          SHARED: ${{ inputs.review-shared-task }}
           ADVISORY: ${{ inputs.advisory }}
           EVENT: ${{ inputs.event }}
           KIND: ${{ inputs.kind }}
@@ -693,14 +781,18 @@ jobs:
           APPLY_PARTIAL: ${{ inputs.apply-partial }}
           AGENT: ${{ inputs.agent }}
         run: |
-          if [ -n "$TASK_ARTIFACT" ]; then cp "$RUNNER_TEMP/task-artifact/task.md" "$RUNNER_TEMP/task.md"
+          task_arg=--task
+          if [ "$REVIEW" = true ]; then
+            args=()
+            if [ -n "$SHARED" ]; then args+=(--shared-task "$RUNNER_TEMP/shared-review-task.md"); task_arg=--composed-review-task; fi
+            "$JOB_DIR/bin/agentic-job" review task "${args[@]}" -- "$REVIEW_TASK" > "$RUNNER_TEMP/task.md"
+          elif [ -n "$TASK_ARTIFACT" ]; then cp "$RUNNER_TEMP/task-artifact/task.md" "$RUNNER_TEMP/task.md"
           else printf '%s\n' "$TASK" > "$RUNNER_TEMP/task.md"; fi
-          if [ "$REVIEW" = true ]; then "$JOB_DIR/bin/agentic-job" review task "$REVIEW_TASK" > "$RUNNER_TEMP/task.md"; fi
           [ ! -e "$RUNNER_TEMP/permission.json" ] || set -- "$@" --actor-permission "$RUNNER_TEMP/permission.json"
           [ ! -e "$RUNNER_TEMP/pull.json" ] || set -- "$@" --pull-request "$RUNNER_TEMP/pull.json"
           state=0
           "$JOB_DIR/bin/agentic-job" event --allow "$ALLOW" --event-name "$GITHUB_EVENT_NAME" --event "$GITHUB_EVENT_PATH" \
-            --actor "$ACTOR" --repository "$GITHUB_REPOSITORY" --task "$RUNNER_TEMP/task.md" --out "$JOB_DIR" "$@" || state=$?
+            --actor "$ACTOR" --repository "$GITHUB_REPOSITORY" "$task_arg" "$RUNNER_TEMP/task.md" --out "$JOB_DIR" "$@" || state=$?
           case "$state" in 0 | 1) ;; *) echo "::error::agentic-job event ended with exit state $state"; exit "$state" ;; esac
       # The binary writes the outputs, each on one line: a reason can name
       # event fields, and no text of the decision passes through the shell.
@@ -718,16 +810,17 @@ jobs:
       # read-only API access, never from agent text or the caller's task.
       # The binary checks the request before the call and prints only a SHA.
       # With `review-head` (review.yml's dispatch), the pull request must
-      # still be at that head, and the task is the trusted checkout's
-      # review task, then the pull request's number, head, and title and
-      # body fenced as untrusted text, as for an event review.
+      # still be at that head. The task is the trusted checkout's review
+      # task (or the shared pin plus trusted additions), then the PR's
+      # number, head, and title and body fenced as untrusted text.
       - name: Resolve a dispatched review
         id: dispatch-review
-        if: ${{ inputs.review-item != '' || inputs.review-head != '' }}
+        if: ${{ inputs.review-item != '' || inputs.review-head != '' || inputs.review-draft-classifier }}
         env:
           GH_TOKEN: ${{ github.token }}
           REQUESTED_HEAD: ${{ inputs.review-head }}
           REVIEW_TASK: ${{ inputs.review-task }}
+          SHARED: ${{ inputs.review-shared-task }}
           AGENT: ${{ inputs.agent }}
           MODEL: ${{ inputs.model }}
           REVIEW: ${{ inputs.review }}
@@ -742,13 +835,28 @@ jobs:
           BASE: ${{ inputs.base }}
           OUTPUT_REPO: ${{ inputs.output-repo }}
           APPLY_PARTIAL: ${{ inputs.apply-partial }}
+          REVIEW_DRAFT_CLASSIFIER: ${{ inputs.review-draft-classifier }}
+          PUSH_ITEM: ${{ inputs.push-item }}
         run: |
+          if [ "$REVIEW_DRAFT_CLASSIFIER" = true ]; then
+            [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ -z "$PUSH_ITEM" ] || { echo '::error::draft classification requires a review dispatch, not an event review or a push'; exit 1; }
+            export OUTPUT_REPO=${OUTPUT_REPO:-$GITHUB_REPOSITORY}
+          fi
           target=$("$JOB_DIR/bin/agentic-job" review dispatch-target)
           gh api "$(jq -r '"repos/\(.owner)/\(.repo)/pulls/\(.pull_number)"' <<< "$target")" > "$RUNNER_TEMP/dispatch-review.json"
           head=$("$JOB_DIR/bin/agentic-job" review resolve-dispatch --pull-request "$RUNNER_TEMP/dispatch-review.json")
           echo "review-head=$head" >> "$GITHUB_OUTPUT"
-          [ -z "$REQUESTED_HEAD" ] ||
-            "$JOB_DIR/bin/agentic-job" review task "$REVIEW_TASK" --pull-request "$RUNNER_TEMP/dispatch-review.json" > "$RUNNER_TEMP/review-task.md"
+          if [ -n "$REQUESTED_HEAD" ]; then
+            args=()
+            [ -z "$SHARED" ] || args+=(--shared-task "$RUNNER_TEMP/shared-review-task.md")
+            "$JOB_DIR/bin/agentic-job" review task --pull-request "$RUNNER_TEMP/dispatch-review.json" "${args[@]}" -- "$REVIEW_TASK" > "$RUNNER_TEMP/review-task.md"
+          fi
+          # Retain the very snapshot used to write the task. A producer must
+          # not be able to replace the title or body check holds its verdict to.
+          if [ "$REVIEW_DRAFT_CLASSIFIER" = true ]; then
+            cp "$RUNNER_TEMP/dispatch-review.json" "$JOB_DIR/dispatch-review.json"
+            echo 'review-draft-classifier=true' >> "$GITHUB_OUTPUT"
+          fi
       # A run that pushes to a pull request starts from its branch at the
       # head read here with the read-only token, never from agent text or
       # the caller's task; the binary checks the branch against the bounds
@@ -803,6 +911,7 @@ jobs:
           EXTERNAL_RECEIPT: ${{ inputs.external-receipt }}
           PROPOSALS_NAME: ${{ inputs.proposals-artifact }}
           BIND_CONTINUATION: ${{ inputs.bind-continuation }}
+          STACK_AUTHOR: ${{ vars.AGENTIC_JOB_STACK_AUTHOR }}
           GH_TOKEN: ${{ github.token }}
         run: |
           [[ -z "$ISSUE" || "$ISSUE" =~ ^[1-9][0-9]*$ ]] || { echo "::error::issue is not a number: $ISSUE"; exit 1; }
@@ -817,6 +926,10 @@ jobs:
             set -- --item-repo "$ITEM_REPO"
           fi
           base=$BASE target=${TARGET:-*}
+          if [[ "$BASE" == pr:* ]]; then
+            [ "$EVENT" != true ] && [ "$REVIEW" != true ] && [ -z "$REVIEW_ITEM$PUSH_ITEM$PROPOSALS_NAME$EXTERNAL_RECEIPT" ] ||
+              { echo '::error::pr:N bases require a local implement run'; exit 1; }
+          fi
           if [ -n "$PUSH_ITEM" ]; then
             base=$PUSH_BRANCH
             set -- "$@" --pull-request "$PUSH_ITEM" --head "$PUSH_HEAD" --pull-author "$PUSH_AUTHOR" --output-repo "${OUTPUT_REPO:-$GITHUB_REPOSITORY}"
@@ -853,8 +966,13 @@ jobs:
             # requires in external mode, rather than letting it assume one.
             [ "$PRIVATE" = true ] || set -- "$@" --output-repo "${OUTPUT_REPO:-$GITHUB_REPOSITORY}"
           fi
+          # An unprotected_files metadata rule exempts only a patch applied to
+          # the checkout, so name the destination where it is the checkout.
+          dest=${OUTPUT_REPO:-$GITHUB_REPOSITORY}
+          [ -n "$PUSH_ITEM$EXTERNAL_RECEIPT" ] || [ "$PRIVATE" = true ] || [ "${dest,,}" != "${REPO,,}" ] ||
+            set -- "$@" --output-repo "$REPO"
           "$JOB_DIR/bin/agentic-job" policy --allow "$ALLOW" --repo "$REPO" --clone-url "https://github.com/$REPO" --context-request "$CONTEXT_REPOS" \
-            --base "$base" --kind "$KIND" --outputs "$OUTPUTS" --max-outputs "$MAX_OUTPUTS" "$@" > "$JOB_DIR/policy.json" ||
+            --base "$base" --stack-author "$STACK_AUTHOR" --kind "$KIND" --outputs "$OUTPUTS" --max-outputs "$MAX_OUTPUTS" "$@" > "$JOB_DIR/policy.json" ||
             { echo "::error::The request was refused; this step's log says why"; exit 1; }
           if [ -n "$PUSH_ITEM" ]; then
             jq --arg base "$REPLACEMENT_BASE" '.safe_outputs.push_to_pull_request_branch.replacement_base = $base' "$JOB_DIR/policy.json" > "$JOB_DIR/policy-base.json"
@@ -871,7 +989,8 @@ jobs:
           fi
           # The top-level domains by their count: over a thousand.
           jq '.allowed_domains |= length' "$JOB_DIR/policy.json"
-          printf '%s\n' "base=$base" "comment-target=$target" "issue=$ISSUE" | tee -a "$GITHUB_OUTPUT"
+          printf '%s\n' "base=$(jq -er .base "$JOB_DIR/policy.json")" "comment-target=$target" "issue=$ISSUE" | tee -a "$GITHUB_OUTPUT"
+          echo "stack-base-repo=$(jq -r '.stack_base.repo // empty' "$JOB_DIR/policy.json")" >> "$GITHUB_OUTPUT"
           # The binary wrote and checked these: domain names, no comma.
           echo "allowed-domains=$(jq -r '.allowed_domains // [] | join(",")' "$JOB_DIR/policy.json")" >> "$GITHUB_OUTPUT"
           echo "external-run-id=$(jq -r '.external.run_id // empty' "$JOB_DIR/policy.json")" >> "$GITHUB_OUTPUT"
@@ -1027,6 +1146,7 @@ jobs:
             .agentic-job/config.toml
             .agentic-job/public-base.json
             .agentic-job/run.json
+            .agentic-job/dispatch-review.json
           retention-days: 30
           if-no-files-found: error
 

@@ -37,7 +37,7 @@ test:
 
 # Under 1 second; local fixtures, no forge or inference credentials.
 proxy-test:
-    python3 -m unittest discover -s egress -v
+    python3 -B -m unittest discover -s crates/secure-host/egress -v
 
 # 4 seconds including download; CI's markdownlint-cli2-action uses the same glob/config.
 markdown-lint:
@@ -120,11 +120,25 @@ world-write-evidence out:
     cargo build --locked -p agentic-job --bin agentic-job --bin world-write-evidence
     target/debug/world-write-evidence "$1" target/debug/agentic-job
 
+# The session server in a restricted rootless Podman container with a
+# fake caller-installed agent and the mock broker (docs/interactive.md);
+# no network or image pull. 25 seconds after the build. No CI job runs it yet.
+test-deployed-session:
+    cargo test --locked -p agentic-job --test run -- --ignored --exact a_deployed_session_server_attaches_restarts_and_stops
+
 world-write-test:
     cargo test --locked -p agentic-job --bin world-write-evidence --test world_write_worker
 
 test-binary:
     cargo test --locked -p agentic-job --test binary_sh
+
+# Opt-in AWF protocol spike. Use a disposable host with rootless Podman;
+# the fresh loopback-only namespace prevents accidental live upstream calls.
+# The PID namespace tears down descendants if the deadline kills its init.
+awf-spike checkout:
+    AWF_SPIKE_CHECKOUT="$1" ANTHROPIC_BASE_URL=http://127.0.0.1:10001 OPENAI_BASE_URL=http://127.0.0.1:10000/v1 \
+        timeout --kill-after=5s 4m podman unshare unshare --pid --fork --kill-child --net \
+        sh -ec 'ip link set lo up; exec cargo test --offline --locked -p agentic-job --test awf_spike -- --ignored --nocapture'
 
 # Disposable GitLab CE supplied by CI; no external forge access. Up to 25 minutes.
 test-gitlab:

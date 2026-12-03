@@ -17,6 +17,7 @@
 
 mod support;
 
+use std::ffi::OsStr;
 use std::io::Read;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -112,6 +113,7 @@ impl Job {
         let policy = Policy {
             external: None,
             continuation: None,
+            stack_base: None,
             advisory: None,
             context: Vec::new(),
             repo: format!("local/{}", self.name),
@@ -119,7 +121,7 @@ impl Job {
             base: "main".to_owned(),
             kind: Kind::Branch,
             max_outputs: 1,
-            max_patch_bytes: 1 << 20,
+            max_patch_bytes: Some(1 << 20),
             safe_outputs: SafeOutputs::default(),
             commit_author: None,
             push_repo: None,
@@ -132,6 +134,7 @@ impl Job {
             contract: agentic_job::policy::CONTRACT,
             secondary_pull_request: None,
             native_handlers: Vec::new(),
+            provenance_footer: None,
         };
         serde_json::to_string(&policy).unwrap()
     }
@@ -185,6 +188,12 @@ impl Job {
             .envs(PROXY_VARS.map(|name| (name, DEAD_PROXY)))
             // The agent gets a GitHub token only where a test gives one.
             .env_remove(GITHUB_TOKEN_VAR)
+            .env_remove("GITLAB_CI")
+            .env_remove("CI_DISPOSABLE_ENVIRONMENT")
+            .env_remove("CI_SHARED_ENVIRONMENT")
+            .env_remove("GITHUB_ACTIONS")
+            .env_remove("DOCKER_HOST")
+            .env_remove("CONTAINER_HOST")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -381,8 +390,42 @@ fn external_config(inference: &str) -> String {
     own_config(inference).replace("[sandbox]", "[host]\nisolation = 'external'")
 }
 
+#[derive(Clone, Copy)]
+enum Delegation {
+    Declared,
+    Detected,
+}
+
+impl Delegation {
+    fn source(self) -> &'static str {
+        match self {
+            Self::Declared => "declared",
+            Self::Detected => "detected",
+        }
+    }
+
+    fn config(self, inference: &str) -> String {
+        match self {
+            Self::Declared => external_config(inference),
+            Self::Detected => own_config(inference),
+        }
+    }
+
+    fn environment(self, command: &mut Command) {
+        if let Self::Detected = self {
+            command
+                .env("GITLAB_CI", "true")
+                .env("CI_DISPOSABLE_ENVIRONMENT", "true");
+        }
+    }
+}
+
 #[test]
 fn external_isolation_keeps_credential_and_session_refusals() {
+    credential_and_session_refusals(Delegation::Declared);
+}
+
+fn credential_and_session_refusals(delegation: Delegation) {
     let proxy = Proxy::start();
     let base = plain(&proxy);
     // Every same-uid refusal still applies; delegation must not turn a
@@ -397,7 +440,8 @@ fn external_isolation_keeps_credential_and_session_refusals() {
     ];
     for (name, inference, env, want) in cases {
         let job = Job::new(&format!("external-refused-{name}"));
-        let mut command = job.own_command(&external_config(&inference));
+        let mut command = job.own_command(&delegation.config(&inference));
+        delegation.environment(&mut command);
         if !env.is_empty() {
             command.env(env, "stand-in");
         }
@@ -408,6 +452,21 @@ fn external_isolation_keeps_credential_and_session_refusals() {
     }
     assert!(proxy.seen().is_empty());
 
+    let private = Job::new("external-private-refused");
+    let mut policy = private.json("policy.json");
+    policy["private"] = json!(true);
+    private.write("policy.json", &policy.to_string());
+    let mut command = private.own_command(&delegation.config(&base));
+    delegation.environment(&mut command);
+    let got = Finished::of(command.output().unwrap());
+    assert_eq!(got.code, Some(EXIT_ERROR), "{}", got.all());
+    assert!(
+        got.stderr.contains("a private run needs the egress proxy"),
+        "{}",
+        got.all()
+    );
+    assert!(!private.path("home").exists());
+
     for secret in [None, Some("too-short")] {
         let proxy = Proxy::start();
         proxy.admit_unproven();
@@ -416,9 +475,10 @@ fn external_isolation_keeps_credential_and_session_refusals() {
         job.own_repository();
         let config = format!(
             "{}[session]\nlisten = true\nbind = '127.0.0.1:7790'\n",
-            external_config(&base)
+            delegation.config(&base)
         );
         let mut command = job.own_command(&config);
+        delegation.environment(&mut command);
         command.env_remove(bridge::ATTACH_TOKEN_VAR);
         if let Some(secret) = secret {
             command.env(bridge::ATTACH_TOKEN_VAR, secret);
@@ -826,6 +886,55 @@ fn a_run_from_clone_to_the_end_of_its_run() {
         got.all()
     );
     assert!(!job.path("out/safe-outputs").exists());
+}
+
+/// `register = "external"`: the run asks the broker for nothing, holds
+/// no credential to end, and says so in its record; a request cap, which
+/// nothing would count, is refused before anything starts.
+#[test]
+fn an_external_run_asks_the_broker_for_nothing() {
+    let proxy = Proxy::start();
+    let inference = format!(
+        "[inference]\nurl = \"{}\"\nregister = \"external\"\n",
+        proxy.url
+    );
+    let job = Job::new("external-inference");
+    job.own_repository();
+    let got = job.own_run(&own_config(&inference));
+    assert_eq!(got.code, Some(EXIT_ERROR), "{}", got.all());
+    assert!(
+        got.stderr
+            .contains("register = \"external\" has no run API"),
+        "{}",
+        got.all()
+    );
+    let budget = own_config(&inference).replace("max-requests = 50", "budget = 100");
+    // Nor may the job hold a run token the agent could read from run.
+    let mut command = job.own_command(&budget);
+    command.env(
+        "AGENTIC_JOB_INFERENCE_RUN_TOKEN",
+        "left-by-an-earlier-job-not-secret",
+    );
+    let got = Finished::of(command.output().unwrap());
+    assert_eq!(got.code, Some(EXIT_ERROR), "{}", got.all());
+    assert!(
+        got.stderr
+            .contains("holds no credential, but AGENTIC_JOB_INFERENCE_RUN_TOKEN is set"),
+        "{}",
+        got.all()
+    );
+    let got = job.own_run(&budget);
+    assert_eq!(got.code, Some(EXIT_SUCCESS), "{}", got.all());
+    assert!(
+        got.stderr.contains("inference without a run credential"),
+        "{}",
+        got.all()
+    );
+    assert!(proxy.seen().is_empty(), "{:?}", proxy.seen());
+    let inference = job.json("out/work/inference.json");
+    assert_eq!(inference["register"], "external");
+    assert_eq!(inference["run_api"], false);
+    assert_eq!(inference["ended"], false);
 }
 
 /// The fake agent runs as this user, with the home `--runner-home`
@@ -1878,13 +1987,17 @@ fn a_session_run_talks_to_its_operator_and_hands_back() {
 
 #[test]
 fn a_taskless_session_waits_for_a_gateway_client() {
+    taskless_sessions([
+        (None, None),
+        (Some(""), None),
+        (Some(" \n\t"), None),
+        (None, Some(Delegation::Declared)),
+    ]);
+}
+
+fn taskless_sessions<'a>(cases: impl IntoIterator<Item = (Option<&'a str>, Option<Delegation>)>) {
     const ATTACH_SECRET: &str = "test-session-attach-secret-32-bytes";
-    for (task, external) in [
-        (None, false),
-        (Some(""), false),
-        (Some(" \n\t"), false),
-        (None, true),
-    ] {
+    for (task, delegation) in cases {
         let proxy = Proxy::start();
         proxy.admit_unproven();
         let job = Job::new("taskless-chat");
@@ -1900,14 +2013,16 @@ fn a_taskless_session_waits_for_a_gateway_client() {
         drop(listener);
         let config = format!(
             "{}[session]\nlisten = true\nbind = \"{address}\"\nidle-minutes = 1\n",
-            if external {
-                external_config(&plain(&proxy))
-            } else {
-                own_config(&plain(&proxy))
-            }
+            delegation.map_or_else(
+                || own_config(&plain(&proxy)),
+                |mode| mode.config(&plain(&proxy))
+            )
         );
-        let child = job
-            .own_command(&config)
+        let mut command = job.own_command(&config);
+        if let Some(mode) = delegation {
+            mode.environment(&mut command);
+        }
+        let child = command
             .env(bridge::ATTACH_TOKEN_VAR, ATTACH_SECRET)
             .spawn()
             .unwrap();
@@ -1997,7 +2112,15 @@ fn a_taskless_session_waits_for_a_gateway_client() {
         assert_eq!(result.code, Some(EXIT_SUCCESS), "{}", result.all());
         assert_eq!(
             job.json("out/run/summary.json")["host_isolation"],
-            if external { "external" } else { "managed" }
+            if delegation.is_some() {
+                "external"
+            } else {
+                "managed"
+            }
+        );
+        assert_eq!(
+            job.json("out/run/summary.json")["host_isolation_source"],
+            json!(delegation.map(Delegation::source))
         );
         let records: Vec<Value> = job
             .text("out/work/harness/acp.jsonl")
@@ -2290,12 +2413,12 @@ fn unchanged_claims_survive_only_as_diagnostics_across_the_cli_handoff() {
 }
 
 /// A real producer upload, not a checker-only invented receipt. The API fixture
-/// requires authentication and serves only the bounded read-only endpoints.
+/// requires authentication and detects any unexpected readiness write.
 #[test]
-fn unchanged_candidate_crosses_producer_collector_and_independent_checker() {
+fn unchanged_candidate_crosses_producer_collector_checker_and_apply() {
     use base64::Engine;
     use std::io::{BufRead, BufReader, Write};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     let proxy = Proxy::start();
@@ -2308,6 +2431,7 @@ fn unchanged_candidate_crosses_producer_collector_and_independent_checker() {
     ));
     job.allow(json!({"noop": {"max": 1}, "push_to_pull_request_branch": {
         "max": 1, "target": "7", "head": head, "protected_files": [],
+        "ready_when_complete": true,
         "protect_top_level_dot_folders": true, "protected_files_policy": "blocked",
         "max_patch_size": 65536, "max_patch_files": 10}}));
     let mut policy = job.json("policy.json");
@@ -2346,7 +2470,8 @@ fn unchanged_candidate_crosses_producer_collector_and_independent_checker() {
         "head_repository": {"full_name": repository},
         "event": "push", "head_sha": source, "path": ".github/workflows/verify.yml",
         "status": "completed", "conclusion": "success", "pull_requests": []});
-    let pull = json!({"number": 7, "state": "open", "head": {"sha": head, "repo": {"full_name": repository}},
+    let pull = json!({"number": 7, "state": "open", "draft": true, "node_id": "PR_fixture", "labels": [],
+        "head": {"sha": head, "repo": {"full_name": repository}},
         "base": {"sha": source, "repo": {"full_name": repository}}});
     let jobs = json!({"total_count": 1, "jobs": [{"name": "test", "run_id": 81, "run_attempt": 2,
         "head_sha": source, "status": "completed", "conclusion": "success", "steps": [
@@ -2354,11 +2479,14 @@ fn unchanged_candidate_crosses_producer_collector_and_independent_checker() {
             {"name": "Verify", "status": "completed", "conclusion": "success"}]}]});
     let mode = Arc::new(Mutex::new(String::new()));
     let stop = Arc::new(AtomicBool::new(false));
+    let mutations = Arc::new(AtomicUsize::new(0));
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let root = format!("http://{}", listener.local_addr().unwrap());
     let server_mode = mode.clone();
     let server_stop = stop.clone();
+    let server_mutations = mutations.clone();
+    let pull_request = format!("GET /repos/{repository}/pulls/7 ");
     let server = std::thread::spawn(move || {
         let mut last_mode = String::new();
         let mut run_reads = 0;
@@ -2374,8 +2502,10 @@ fn unchanged_candidate_crosses_producer_collector_and_independent_checker() {
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut request = String::new();
             reader.read_line(&mut request).unwrap();
-            assert!(request.starts_with("GET /repos/"), "{request}");
+            let mutation = request.starts_with("POST /graphql ");
+            assert!(mutation || request.starts_with("GET /repos/"), "{request}");
             let mut authenticated = false;
+            let mut length = 0;
             loop {
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
@@ -2384,8 +2514,24 @@ fn unchanged_candidate_crosses_producer_collector_and_independent_checker() {
                 }
                 authenticated |=
                     line.eq_ignore_ascii_case("authorization: bearer fixture-read-token\r\n");
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
             }
             assert!(authenticated);
+            if mutation {
+                let mut body = vec![0; length];
+                std::io::Read::read_exact(&mut reader, &mut body).unwrap();
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                let query = body["query"].as_str().unwrap();
+                assert!(
+                    query.contains("{ markPullRequestReadyForReview(input: {pullRequestId: $id})"),
+                    "{body}"
+                );
+                assert_eq!(body["variables"], json!({"id": "PR_fixture"}), "{body}");
+            }
             let mode = server_mode.lock().unwrap().clone();
             if mode != last_mode {
                 run_reads = 0;
@@ -2396,10 +2542,14 @@ fn unchanged_candidate_crosses_producer_collector_and_independent_checker() {
             if mode == "wrong-checkout" {
                 workflow["jobs"]["test"]["steps"][0]["with"]["ref"] = json!("b".repeat(40));
             }
-            let mut value = if request.contains("/contents/") {
+            let mut value = if mutation {
+                server_mutations.fetch_add(1, Ordering::SeqCst);
+                json!({"data": {"markPullRequestReadyForReview": {"pullRequest": {"isDraft": false}}}})
+            } else if request.contains("/contents/") {
                 json!({"type": "file", "path": ".github/workflows/verify.yml", "encoding": "base64",
                     "content": base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec_pretty(&workflow).unwrap())})
             } else if request.contains("/pulls/") {
+                assert!(request.starts_with(&pull_request), "{request}");
                 let mut pull = pull.clone();
                 if mode == "stale-pr" {
                     pull["head"]["sha"] = json!("b".repeat(40));
@@ -2480,7 +2630,8 @@ fn unchanged_candidate_crosses_producer_collector_and_independent_checker() {
         }
     });
     let check = |context: &str| {
-        Finished::of(
+        let before = mutations.load(Ordering::SeqCst);
+        let result = Finished::of(
             Command::new(BIN)
                 .args([
                     "check",
@@ -2506,7 +2657,13 @@ fn unchanged_candidate_crosses_producer_collector_and_independent_checker() {
                 .current_dir(&job.dir)
                 .output()
                 .unwrap(),
-        )
+        );
+        assert_eq!(
+            mutations.load(Ordering::SeqCst),
+            before,
+            "check must not write"
+        );
+        result
     };
     let got = check(&identity.to_string());
     assert_eq!(got.code, Some(EXIT_SUCCESS), "{}", got.all());
@@ -2517,6 +2674,109 @@ fn unchanged_candidate_crosses_producer_collector_and_independent_checker() {
         json!(["test"])
     );
     assert!(report["patch"].is_null());
+
+    // Supply the serialized checker report and the apply metadata for a noop.
+    // The completion step says ready, but finish must still require a push.
+    job.write("report.json", &report.to_string());
+    job.write("config.json", &policy["safe_outputs"].to_string());
+    job.write(
+        "agent_output.json",
+        &json!({"items": report["items"], "errors": []}).to_string(),
+    );
+    let applied = json!({"made": [], "already_applied": [], "pull_request": null});
+    job.write("applied.json", &applied.to_string());
+
+    let workflow = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/apply.yml");
+    let yaml = std::fs::read_to_string(workflow).unwrap();
+    let docs = yaml_rust2::YamlLoader::load_from_str(&yaml).unwrap();
+    let steps = docs[0]["jobs"]["apply"]["steps"].as_vec().unwrap();
+    let run_step = |key: &str, value: &str, ready: &str| {
+        let step = steps
+            .iter()
+            .find(|step| step[key].as_str() == Some(value))
+            .unwrap();
+        if !ready.is_empty() {
+            assert_eq!(
+                step["env"]["READY"].as_str(),
+                Some("${{ steps.complete.outputs.ready }}")
+            );
+        }
+        let script = step["run"].as_str().unwrap();
+        let output = job.path("step-output");
+        std::fs::write(&output, "").unwrap();
+        let got = Finished::of(
+            Command::new("bash")
+                .args(["-euo", "pipefail", "-c", script])
+                .env("EXIT", "0")
+                .env("REPORT", job.path("report.json"))
+                .env("GH_AW_TMP", &job.dir)
+                .env("RUNNER_TEMP", &job.dir)
+                .env("GITHUB_OUTPUT", &output)
+                .env("GITHUB_STEP_SUMMARY", job.path("step-summary"))
+                .env("GH_AW_SAFE_OUTPUTS_URLS", "allowed-or-code-region")
+                .env("GH_AW_ALLOWED_DOMAINS", "github.com")
+                .env(
+                    "RUN_URL",
+                    format!("https://github.com/{repository}/actions/runs/{RUN_ID}"),
+                )
+                .env("CHECKED_ARTIFACT_ID", "42")
+                .env("OUTPUT_REPO", &repository)
+                .env("READY", ready)
+                .env("GITHUB_RUN_ID", RUN_ID)
+                .env("GITHUB_API_URL", &root)
+                .env("GH_TOKEN", "fixture-read-token")
+                .env_remove("APPLY_ROLE_BINDINGS")
+                .current_dir(&job.dir)
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(got.code, Some(EXIT_SUCCESS), "{value}: {}", got.all());
+        std::fs::read_to_string(output).unwrap()
+    };
+    std::fs::create_dir(job.path("apply-binary")).unwrap();
+    std::fs::copy(BIN, job.path("apply-binary/agentic-job")).unwrap();
+    job.write("step-summary", "");
+    let complete = run_step("id", "complete", "");
+    let ready = complete
+        .lines()
+        .find_map(|line| line.strip_prefix("ready="))
+        .unwrap();
+    assert_eq!(ready, "true", "{complete}");
+    let result = run_step("id", "result", "");
+    assert!(
+        result.lines().any(|line| line == "no-result=true"),
+        "{result}"
+    );
+    assert!(result.lines().any(|line| line == "result-url="), "{result}");
+    run_step(
+        "name",
+        "Mark a continued pull request ready, or a draft at a checkpoint",
+        ready,
+    );
+    assert_eq!(
+        mutations.load(Ordering::SeqCst),
+        0,
+        "unchanged evidence must not cause a readiness write"
+    );
+    assert_eq!(job.json("applied.json"), applied);
+    // Control: the same finish script does mark an opted-in draft ready once
+    // a push is recorded, so the assertion above is not vacuous.
+    job.write(
+        "applied.json",
+        &json!({"made": [{"type": "push_to_pull_request_branch"}], "already_applied": [],
+            "pull_request": null})
+        .to_string(),
+    );
+    run_step(
+        "name",
+        "Mark a continued pull request ready, or a draft at a checkpoint",
+        ready,
+    );
+    assert_eq!(mutations.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        job.json("applied.json")["readiness"],
+        json!({"draft": false})
+    );
     for failure in [
         "wrong-source",
         "wrong-workflow",
@@ -2661,11 +2921,11 @@ fn unchanged_candidate_crosses_producer_collector_and_independent_checker() {
 /// The whole path of a change: the agent edits the tree and words its
 /// pull request, `run` hands that back as gh-aw's safe outputs, `collect`
 /// reads the requests, and `check` accepts the hand-back. The
-/// commit's message is the request's title and body, and nothing in the
-/// body can end the message early or start a patch of its own.
+/// commit's message is the request's title and the trailers: nothing in
+/// the body, written for reviewers, reaches history.
 #[test]
 fn a_change_is_handed_back_and_the_check_accepts_it() {
-    change_is_handed_back(false);
+    change_is_handed_back(None);
 }
 
 #[test]
@@ -2738,10 +2998,84 @@ fn producer_refuses_unchanged_candidates_for_changed_stopped_or_incomplete_work(
 
 #[test]
 fn external_isolation_is_recorded_and_check_can_see_it() {
-    change_is_handed_back(true);
+    change_is_handed_back(Some(Delegation::Declared));
 }
 
-fn change_is_handed_back(external: bool) {
+#[test]
+#[ignore = "requires a non-root runner in a detectable container"]
+fn detected_isolation_starts_task_and_session() {
+    assert!(rustix::process::geteuid().as_raw() != 0);
+    gitlab_shell_hints_do_not_delegate_isolation();
+    change_is_handed_back(Some(Delegation::Detected));
+    taskless_sessions([(None, Some(Delegation::Detected))]);
+    credential_and_session_refusals(Delegation::Detected);
+}
+
+#[test]
+fn gitlab_shell_hints_do_not_delegate_isolation() {
+    let cases = [
+        ("shared", false, Some(("CI_SHARED_ENVIRONMENT", "true")), ""),
+        (
+            "ambiguous",
+            true,
+            Some(("CI_SHARED_ENVIRONMENT", "true")),
+            "",
+        ),
+        ("env-only", false, Some(("container", "podman")), ""),
+        ("github", true, Some(("GITHUB_ACTIONS", "true")), ""),
+        // Never connected to: an engine address alone keeps managed.
+        (
+            "engine",
+            true,
+            Some(("DOCKER_HOST", "unix:///nonexistent/engine.sock")),
+            "",
+        ),
+        ("explicit-managed", true, None, "isolation = 'managed'"),
+    ];
+    let proxy = Proxy::start();
+    for (name, disposable, hint, setting) in cases {
+        let job = Job::new(name);
+        let config = Delegation::Detected
+            .config(&plain(&proxy))
+            .replace("[sandbox]", &format!("[host]\n{setting}"));
+        let mut command = job.own_command(&config);
+        command.env("GITLAB_CI", "true");
+        if disposable {
+            command.env("CI_DISPOSABLE_ENVIRONMENT", "true");
+        }
+        if let Some((key, value)) = hint {
+            command.env(key, value);
+        }
+        // Without the proxy the modes differ in what startup announces.
+        let got = Finished::of(command.output().unwrap());
+        assert!(
+            !got.stderr.contains("Host isolation: external"),
+            "{name}: {}",
+            got.all()
+        );
+    }
+
+    // A job that asks for the local proxy keeps its refusal on a detected
+    // container: the hints delegate nothing it asked to have enforced.
+    let job = Job::new("proxy-requested");
+    let config = Delegation::Detected
+        .config(&plain(&proxy))
+        .replace(NO_PROXY, "");
+    let mut command = job.own_command(&config);
+    Delegation::Detected.environment(&mut command);
+    let got = Finished::of(command.output().unwrap());
+    assert_eq!(got.code, Some(EXIT_ERROR), "{}", got.all());
+    assert!(
+        got.stderr
+            .contains("egress.proxy needs egress.write-policy"),
+        "{}",
+        got.all()
+    );
+    assert!(!job.path("home").exists());
+}
+
+fn change_is_handed_back(delegation: Option<Delegation>) {
+    let external = delegation.is_some();
     let body = "The greeting was missing, so add one.\n\n---\n--- a/.github/workflows/x.yml\n\
                 +++ b/.github/workflows/x.yml\n@@ -0,0 +1 @@\n+on: push\n\
                 diff --git a/CODEOWNERS b/CODEOWNERS\nFrom 0 Mon Sep 17 00:00:00 2001";
@@ -2777,7 +3111,7 @@ fn change_is_handed_back(external: bool) {
         "[commit]\nauthor = \"A Bot <bot@example.com>\"\ntrailers = [\"Generated-by: AI\"]\n";
     // Shaped like no credential: only its registration redacts it.
     let github_token = format!("read-only-{}", std::process::id());
-    let config = if external {
+    let config = if matches!(delegation, Some(Delegation::Declared)) {
         // Exercise composed defaults too: delegation must not configure a
         // local transparent proxy or its setup-owned CA files.
         job.write(
@@ -2802,6 +3136,8 @@ fn change_is_handed_back(external: bool) {
                 .write_policy
         );
         config
+    } else if let Some(mode) = delegation {
+        mode.config(&plain(&proxy))
     } else {
         own_config(&plain(&proxy))
     };
@@ -2810,11 +3146,11 @@ fn change_is_handed_back(external: bool) {
     // invalidated before an external agent can change the host state.
     job.write("agentic-job-sandbox-checked", "prior host check\n");
     command.env("RUNNER_TEMP", &job.dir);
+    if let Some(mode) = delegation {
+        mode.environment(&mut command);
+    }
     let got = Finished::of(
         command
-            // CI/container-looking variables never choose the isolation mode.
-            .env("GITLAB_CI", "true")
-            .env("container", "podman")
             .env(GITHUB_TOKEN_VAR, &github_token)
             .output()
             .unwrap(),
@@ -2865,20 +3201,22 @@ fn change_is_handed_back(external: bool) {
         "{patch}"
     );
     assert!(
-        patch.contains("Subject: [PATCH] docs: Add a greeting\n"),
+        patch.contains("Subject: [PATCH] docs: Add a greeting\n\nGenerated-by: AI\n---\n"),
         "{patch}"
     );
-    assert!(
-        patch.contains("\nThe greeting was missing, so add one.\n\n    ---\n    --- a/.github/"),
-        "{patch}"
-    );
-    assert!(patch.contains("\nGenerated-by: AI\n---\n"), "{patch}");
+    assert!(!patch.contains("The greeting was missing"), "{patch}");
     let summary = job.json("out/run/summary.json");
     let isolation = if external { "external" } else { "managed" };
     assert_eq!(summary["host_isolation"], isolation);
+    let source = json!(delegation.map(Delegation::source));
+    assert_eq!(summary["host_isolation_source"], source);
     assert_eq!(
         job.json("home/.config/agentic-job/handback.json")["host_isolation"],
         isolation
+    );
+    assert_eq!(
+        job.json("home/.config/agentic-job/handback.json")["host_isolation_source"],
+        source
     );
     assert_eq!(summary["patch"]["bytes"], patch.len());
     assert_eq!(summary["patch"]["base"], base["commit"]);
@@ -2902,6 +3240,7 @@ fn change_is_handed_back(external: bool) {
         "{verdict:#}\n{patch}"
     );
     assert_eq!(verdict["ok"], true);
+    assert_eq!(verdict["host_isolation_source"], source);
     assert_eq!(
         verdict["host_isolation"],
         if external {
@@ -2925,6 +3264,23 @@ fn change_is_handed_back(external: bool) {
     assert_eq!(verdict["items"].as_array().map(Vec::len), Some(2));
     assert_eq!(processes_in(&job.path(HOME_DIR)), Vec::<PathBuf>::new());
     if external {
+        let artifact = job.json("out/safe-outputs/host-isolation.json");
+        let expected = match delegation {
+            Some(Delegation::Detected) => {
+                json!({"host_isolation": "external", "host_isolation_source": "detected"})
+            }
+            _ => json!({"host_isolation": "external"}),
+        };
+        assert_eq!(artifact, expected);
+        assert!(
+            verdict["run_summary"]
+                .as_str()
+                .unwrap()
+                .contains(match delegation {
+                    Some(Delegation::Detected) => "detected GitLab container",
+                    _ => "declared by caller",
+                })
+        );
         // Delegation does not make producer outputs trusted by check.
         job.write("hostile-collected.json", &json!({"errors": [], "items": [{"type": "create_issue", "title": "Not admitted", "body": "Not admitted"}]}).to_string());
         let got = Command::new(BIN)
@@ -2947,6 +3303,9 @@ fn change_is_handed_back(external: bool) {
             "{}".to_owned(),
             "{\"host_isolation\":\"managed\"}".to_owned(),
             "{\"host_isolation\":\"external\",\"proved\":true}".to_owned(),
+            "{\"host_isolation\":\"external\",\"host_isolation_source\":\"proved\"}".to_owned(),
+            "{\"host_isolation\":\"external\",\"host_isolation_source\":null}".to_owned(),
+            "[\"external\",\"detected\"]".to_owned(),
             " ".repeat(129),
         ] {
             job.write("out/safe-outputs/host-isolation.json", &content);
@@ -3719,4 +4078,456 @@ fn a_signal_ends_the_run_and_the_agent() {
             got.all()
         );
     }
+}
+
+/// Where a deployed session server finds its files, inside its container.
+const DEPLOYED_CONFIG: &str = "/etc/agentic-job";
+const DEPLOYED_STATE: &str = "/var/lib/agentic-job";
+const DEPLOYED_BIN: &str = "/opt/agentic-job/bin/agentic-job";
+const DEPLOYED_REPO: &str = "/srv/target";
+/// The caller's installation: its adapter on the agent's `PATH`, here a
+/// wrapper that plays the fake agent under the Claude adapter's name.
+const DEPLOYED_AGENT_BIN: &str = "/opt/agent/bin";
+const DEPLOYED_FAKE_AGENT: &str = "/opt/agent/libexec/fake-agent";
+const ADAPTER: &str = "claude-agent-acp";
+/// The deployment's synthetic attach secret: same-UID processes,
+/// the agent's among them, can read it (docs/interactive.md).
+const DEPLOYED_ATTACH_SECRET: &str = "deployed-fixture-attach-secret-32b";
+/// A broker that is restarting, which a start tries again.
+const RESTARTING: Fault = Fault::Status(503, "restarting\n");
+
+/// The server's user and group in its container: not root, nor the
+/// rootless user that owns, and so is root over, its image.
+const DEPLOYED_USER: &str = "1000:1000";
+/// What a session run executes of its image (docs/sandbox.md lists what
+/// `run` needs), found on this host's `PATH`, and git's helpers.
+const DEPLOYED_PROGRAMS: [&str; 14] = [
+    "sh", "env", "timeout", "git", "getent", "rm", "chmod", "test", "mkdir", "cat", "head", "tail",
+    "find", "dirname",
+];
+/// Under `git --exec-path`.
+const GIT_HELPERS: [&str; 2] = ["git", "git-upload-pack"];
+
+/// `agentic-job run` deployed as a session server in a restricted
+/// rootless Podman container: a non-root user, a read-only image of no
+/// more than `run` executes, no capabilities, no new privileges, its
+/// configuration and Claude Code's managed settings mounted read-only,
+/// and writable only its state directory and `/tmp`. The host network
+/// is shared so that it reaches the mock broker and the test reaches
+/// its attach port, both on loopback.
+///
+/// The image is copied from this host, as this user: inside, files the
+/// rootless user owns are root's, which `run` requires of the programs
+/// it trusts, where the host's own root-owned `/usr` would be nobody's.
+/// The server's files are another user's here, reached through
+/// `podman unshare`.
+struct Deployment {
+    job: Job,
+    rootfs: PathBuf,
+    settings: PathBuf,
+    attach: std::net::SocketAddr,
+}
+
+/// Runs ARGS as the rootless user's root, which owns the server's files.
+fn unshare(args: &[&OsStr]) -> Output {
+    let out = Command::new("podman")
+        .arg("unshare")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "podman unshare {args:?}: {out:?}");
+    out
+}
+
+/// Copies the programs at PATHS from this host into ROOTFS, at the same
+/// places, with the libraries `ldd` says each loads; the libraries alone
+/// for each of LOADERS, which are mounted.
+fn copy_image(rootfs: &Path, paths: &[PathBuf], loaders: &[&Path]) {
+    let copy = |from: &Path| {
+        let to = rootfs.join(from.strip_prefix("/").unwrap());
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        // Following links: the copy is the rootless user's, and so root's.
+        std::fs::copy(from, &to).unwrap_or_else(|e| panic!("{}: {e}", from.display()));
+    };
+    paths.iter().for_each(|path| copy(path));
+    for path in paths
+        .iter()
+        .map(PathBuf::as_path)
+        .chain(loaders.iter().copied())
+    {
+        let ldd = sh(&format!("ldd {}", path.display()));
+        ldd.split_whitespace()
+            .filter(|word| word.starts_with('/'))
+            .for_each(|lib| copy(Path::new(lib)));
+    }
+}
+
+impl Deployment {
+    fn new(proxy: &Proxy) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+
+        let job = Job::new("deployed");
+        job.own_repository();
+        let rootfs = job.path("rootfs");
+        for dir in [
+            "usr/bin",
+            "usr/lib",
+            "usr/lib64",
+            "etc",
+            "proc",
+            "dev",
+            "sys",
+            "tmp",
+        ] {
+            std::fs::create_dir_all(rootfs.join(dir)).unwrap();
+        }
+        // As a merged /usr has them, so that libraries are where ldd says.
+        for link in ["bin", "lib", "lib64"] {
+            std::os::unix::fs::symlink(format!("usr/{link}"), rootfs.join(link)).unwrap();
+        }
+        let exec_path = PathBuf::from(sh("git --exec-path"));
+        let programs: Vec<PathBuf> = DEPLOYED_PROGRAMS
+            .iter()
+            .map(|program| {
+                ["/usr/bin", "/bin"]
+                    .iter()
+                    .map(|dir| Path::new(dir).join(program))
+                    .find(|path| path.is_file())
+                    .unwrap_or_else(|| panic!("no {program} in /usr/bin or /bin"))
+            })
+            .chain(GIT_HELPERS.iter().map(|helper| exec_path.join(helper)))
+            .collect();
+        copy_image(
+            &rootfs,
+            &programs,
+            &[Path::new(BIN), Path::new(env!("CARGO_BIN_EXE_fake-agent"))],
+        );
+        let agent = job.path("agent");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::write(
+            agent.join(ADAPTER),
+            format!("#!/bin/sh\nexec {DEPLOYED_FAKE_AGENT} demo\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(agent.join(ADAPTER), PermissionsExt::from_mode(0o755)).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let attach = listener.local_addr().unwrap();
+        drop(listener);
+        let config_dir = job.path("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let config = format!(
+            "[agent]\nname = \"claude\"\n[host]\nenv = {{ PATH = \"{DEPLOYED_AGENT_BIN}:/usr/bin:/bin\" }}\n\
+             {LIMITS}{NO_PROXY}{}[session]\nlisten = true\nbind = \"{attach}\"\nidle-minutes = 1\n",
+            plain(proxy)
+        );
+        std::fs::write(config_dir.join("config.toml"), &config).unwrap();
+        let mut policy = job.json("policy.json");
+        policy["clone_url"] = json!(format!("file://{DEPLOYED_REPO}"));
+        std::fs::write(config_dir.join("policy.json"), policy.to_string()).unwrap();
+        // What `sandbox setup` would write for this configuration, as a
+        // trusted image builder must supply it.
+        let parsed = agentic_job::config::Config::parse(&config).unwrap();
+        let endpoint = agentic_job::run::inference::Endpoint::from_config(&parsed.inference)
+            .unwrap()
+            .unwrap();
+        let (_, settings) = agentic_job::run::agent::managed_settings(
+            agentic_job::run::agent::Kind::Claude,
+            Some(&endpoint),
+        )
+        .unwrap();
+        let deployment = Self {
+            settings: job.path("managed-settings.json"),
+            job,
+            rootfs,
+            attach,
+        };
+        std::fs::write(&deployment.settings, settings).unwrap();
+        // git serves only its user's repositories.
+        unshare(&[
+            "chown".as_ref(),
+            "-R".as_ref(),
+            DEPLOYED_USER.as_ref(),
+            deployment.job.path("repo").as_os_str(),
+        ]);
+        deployment
+    }
+
+    /// The container of one start of the server, as attempt ATTEMPT of
+    /// the CI run, with SETTINGS as its managed settings; its state
+    /// directory is new, holding the fake agent's SCRIPT.
+    fn start(&self, name: &str, attempt: u32, settings: &Path, script: &Value) -> Command {
+        let config = self.job.path("config");
+        std::fs::write(
+            config.join(format!("meta-{attempt}.json")),
+            json!({"run_id": RUN_ID, "run_attempt": attempt}).to_string(),
+        )
+        .unwrap();
+        let state = self.state(name);
+        let script_path = state.join(HOME_DIR).join(SCRIPT_PATH);
+        std::fs::create_dir_all(script_path.parent().unwrap()).unwrap();
+        std::fs::write(script_path, script.to_string()).unwrap();
+        unshare(&[
+            "chown".as_ref(),
+            "-R".as_ref(),
+            DEPLOYED_USER.as_ref(),
+            state.as_os_str(),
+        ]);
+        let ro = |from: &Path, to: &str| format!("{}:{to}:ro", from.display());
+        let mut command = Command::new("podman");
+        command
+            // No systemd user session is needed for this.
+            .arg("--cgroup-manager=cgroupfs")
+            .args(["run", "--rm", "--name"])
+            .arg(self.container(name))
+            .args([
+                "--rootfs",
+                "--read-only",
+                "--read-only-tmpfs=false",
+                "--tmpfs=/tmp",
+            ])
+            .args(["--user", DEPLOYED_USER, "--cap-drop=all"])
+            .args(["--security-opt=no-new-privileges", "--network=host"])
+            .args(["--http-proxy=false", "--pull=never"])
+            .args(["-v", &ro(Path::new(BIN), DEPLOYED_BIN)])
+            .args(["-v", &ro(&self.job.path("agent"), DEPLOYED_AGENT_BIN)])
+            .args([
+                "-v",
+                &ro(
+                    Path::new(env!("CARGO_BIN_EXE_fake-agent")),
+                    DEPLOYED_FAKE_AGENT,
+                ),
+            ])
+            .args(["-v", &ro(&config, DEPLOYED_CONFIG)])
+            .args([
+                "-v",
+                &ro(settings, agentic_job::run::agent::MANAGED_SETTINGS_FILE),
+            ])
+            .args(["-v", &ro(&self.job.path("repo"), DEPLOYED_REPO)])
+            .arg("-v")
+            .arg(format!("{}:{DEPLOYED_STATE}", state.display()))
+            // From this process's environment, never on a command line.
+            .args(["-e", bridge::ATTACH_TOKEN_VAR])
+            .env(bridge::ATTACH_TOKEN_VAR, DEPLOYED_ATTACH_SECRET)
+            .args(["--workdir", DEPLOYED_CONFIG])
+            // In the image's place: with --rootfs, the root's directory.
+            .arg(&self.rootfs)
+            .args([DEPLOYED_BIN, "run"])
+            .args(["--policy", "policy.json", "--config", "config.toml"])
+            .arg("--meta")
+            .arg(format!("meta-{attempt}.json"))
+            .arg("--out")
+            .arg(format!("{DEPLOYED_STATE}/out"))
+            .arg("--runner-home")
+            .arg(format!("{DEPLOYED_STATE}/{HOME_DIR}"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    fn state(&self, name: &str) -> PathBuf {
+        self.job.path("state").join(name)
+    }
+
+    /// The server NAME's file at PATH under its state directory, or
+    /// nothing while there is none.
+    fn text(&self, name: &str, path: &str) -> String {
+        let out = Command::new("podman")
+            .args(["unshare", "cat"])
+            .arg(self.state(name).join(path))
+            .stderr(Stdio::null())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// Starts the server NAME and attaches to it once it listens. No
+    /// other podman command runs meanwhile: on some hosts none can join
+    /// the user namespace of a running container.
+    fn spawn(
+        &self,
+        name: &str,
+        attempt: u32,
+        script: &Value,
+    ) -> (std::process::Child, WebSocket<TcpStream>) {
+        let mut server = self
+            .start(name, attempt, &self.settings, script)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(socket) = self.attach() {
+                return (server, socket);
+            }
+            if server.try_wait().unwrap().is_some() || Instant::now() > deadline {
+                stop(&server);
+                panic!(
+                    "{name}: {}",
+                    Finished::of(server.wait_with_output().unwrap()).all()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    fn container(&self, name: &str) -> String {
+        format!("agentic-job-{}-{name}", std::process::id())
+    }
+
+    /// A client attached with the attach secret, if the server admits one.
+    fn attach(&self) -> Option<WebSocket<TcpStream>> {
+        let mut request = tungstenite::client::IntoClientRequest::into_client_request(format!(
+            "ws://{}/",
+            self.attach
+        ))
+        .unwrap();
+        request.headers_mut().insert(
+            "Authorization",
+            format!("Bearer {DEPLOYED_ATTACH_SECRET}").parse().unwrap(),
+        );
+        let stream = TcpStream::connect(self.attach).ok()?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        Some(tungstenite::client(request, stream).ok()?.0)
+    }
+}
+
+/// SIGTERM to the foreground `podman run` of SERVER, which passes it on
+/// to the server (`--sig-proxy`, on by default), as a supervisor
+/// stopping it would.
+fn stop(server: &std::process::Child) {
+    let pid = rustix::process::Pid::from_child(server);
+    let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+}
+
+impl Drop for Deployment {
+    /// Before the job's own removal, which cannot remove the server's.
+    fn drop(&mut self) {
+        let _ = Command::new("podman")
+            .args(["unshare", "rm", "-rf", "--"])
+            .arg(&self.job.dir)
+            .status();
+    }
+}
+
+/// The session server as a deployment runs it (`Deployment`), with a
+/// caller-installed adapter and synthetic settings against the mock
+/// broker. In turn: managed settings other than the configuration's are
+/// refused before the agent starts; a start the broker answers 503
+/// twice registers on its third try, and a client attaches, prompts and
+/// leaves; a restart with the same run identifier is refused, not
+/// registered twice; a broker that keeps failing is given up on after
+/// the bounded tries; and SIGTERM to a waiting server ends it and its
+/// registration (the container's end would take its agent with it
+/// regardless; `a_signal_ends_the_run_and_the_agent` shows `run` ending
+/// it). Each start reads the same mounted
+/// settings, which none changes. What this cannot show of same-UID
+/// isolation is in docs/interactive.md.
+#[test]
+#[ignore = "needs rootless Podman; see `just test-deployed-session`"]
+fn a_deployed_session_server_attaches_restarts_and_stops() {
+    assert_ne!(
+        rustix::process::geteuid().as_raw(),
+        0,
+        "the image's ownership needs rootless Podman"
+    );
+    let proxy = Proxy::start();
+    proxy.admit_unproven();
+    let deployment = Deployment::new(&proxy);
+    let settings = std::fs::read(&deployment.settings).unwrap();
+    let said = json!([{"say": "Hello from the deployed agent."}]);
+    let run = |name: &str, attempt: u32, settings: &Path| {
+        let mut command = deployment.start(name, attempt, settings, &said);
+        Finished::of(command.output().unwrap())
+    };
+
+    let other = deployment.job.path("other-settings.json");
+    std::fs::write(&other, "{}\n").unwrap();
+    let got = run("mismatch", 1, &other);
+    assert_ne!(got.code, Some(EXIT_SUCCESS), "{}", got.all());
+    assert!(
+        got.stderr
+            .contains("is not what this run's configuration calls for"),
+        "{}",
+        got.all()
+    );
+
+    proxy.fail_registrations(std::iter::repeat_n(RESTARTING, 2));
+    let registrations = proxy.seen().len();
+    let (server, mut socket) = deployment.spawn("attach", 2, &said);
+    let mut got = Vec::new();
+    let new = bridge_request(&mut socket, &mut got, 1, "session/new", json!({}));
+    let sid = new["result"]["sessionId"].clone();
+    assert!(sid.is_string(), "{new}");
+    let answer = bridge_request(
+        &mut socket,
+        &mut got,
+        2,
+        "session/prompt",
+        json!({"sessionId": sid, "prompt": [{"type": "text", "text": "Hello, agent."}]}),
+    );
+    assert_eq!(answer["result"]["stopReason"], "end_turn", "{answer}");
+    assert!(
+        got.iter()
+            .any(|msg| msg.to_string().contains("Hello from the deployed agent.")),
+        "{got:?}"
+    );
+    let _ = socket.close(Some(tungstenite::protocol::CloseFrame {
+        code: tungstenite::protocol::frame::coding::CloseCode::Normal,
+        reason: "done".into(),
+    }));
+    while socket.read().is_ok() {}
+    let got = Finished::of(server.wait_with_output().unwrap());
+    assert_eq!(got.code, Some(EXIT_SUCCESS), "{}", got.all());
+    let posts = proxy.seen()[registrations..]
+        .iter()
+        .filter(|r| *r == "POST /v1/runs")
+        .count();
+    assert_eq!(posts, 3, "{:?}", proxy.seen());
+    // Written as the server's user, in the one place it may write.
+    let owner = unshare(&[
+        "stat".as_ref(),
+        "-c%u:%g".as_ref(),
+        deployment.state("attach").join("out").as_os_str(),
+    ]);
+    assert_eq!(String::from_utf8_lossy(&owner.stdout).trim(), DEPLOYED_USER);
+
+    let got = run("repeat", 2, &deployment.settings);
+    assert_eq!(got.code, Some(EXIT_NOT_STARTED), "{}", got.all());
+    assert!(
+        got.stderr
+            .contains("refused to register this run again (HTTP 409"),
+        "{}",
+        got.all()
+    );
+
+    // As many as `run` tries (inference::Retry::default()).
+    proxy.fail_registrations(std::iter::repeat_n(RESTARTING, 4));
+    let started = Instant::now();
+    let got = run("unreachable", 3, &deployment.settings);
+    assert_eq!(got.code, Some(EXIT_NOT_STARTED), "{}", got.all());
+    assert!(got.stderr.contains("after 4 tries"), "{}", got.all());
+    assert!(started.elapsed() < Duration::from_secs(60));
+
+    // Stopped while it waits for a prompt, with the client still attached.
+    let (server, mut socket) = deployment.spawn("stopped", 4, &said);
+    let new = bridge_request(&mut socket, &mut Vec::new(), 1, "session/new", json!({}));
+    assert!(new["result"]["sessionId"].is_string(), "{new}");
+    let stopped = Instant::now();
+    stop(&server);
+    let got = Finished::of(server.wait_with_output().unwrap());
+    assert_eq!(got.code, Some(EXIT_FAILURE), "{}", got.all());
+    assert!(got.stderr.contains("stopped by SIGTERM"), "{}", got.all());
+    assert!(stopped.elapsed() < Duration::from_secs(30));
+    let ended: Value =
+        serde_json::from_str(&deployment.text("stopped", "out/work/inference.json")).unwrap();
+    assert_eq!(ended["ended"], true);
+
+    assert_eq!(
+        proxy.run_states(),
+        ["finished"; 3],
+        "the mismatched, attached and stopped starts"
+    );
+    assert_eq!(std::fs::read(&deployment.settings).unwrap(), settings);
 }

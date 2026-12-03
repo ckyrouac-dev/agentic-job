@@ -57,7 +57,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::check::{self, PatchReading, handler_limits};
-use crate::contract::{PatchRules, Policy};
+use crate::contract::{Detection, MAX_DETECTION_BYTES, PatchRules, Policy};
 use crate::{
     CREATE_PULL_REQUEST, CREATE_REVIEW_COMMENT, ITEM_NUMBER, KIND_TARGETS, MISSING_DATA, NOOP,
     PUSH_TO_PULL_REQUEST_BRANCH,
@@ -157,7 +157,7 @@ const MAX_TITLE_CHARS: usize = 128;
 const MAX_BODY_CHARS: usize = 65_000;
 
 /// check's own bound on the collector's result, which the report repeats.
-const MAX_REPORT_BYTES: u64 = 4 << 20;
+pub const MAX_REPORT_BYTES: u64 = 4 << 20;
 
 /// The longest run link the footer takes.
 const MAX_RUN_URL: usize = 2048;
@@ -349,6 +349,8 @@ pub struct Close {
 pub struct PullRequest {
     pub replay: Option<crate::replay::Receipt>,
     pub base: String,
+    /// When stacking, open the PR in the checked base's repository.
+    pub base_repo: Option<String>,
     /// The commit check read the patch against, on `base`.
     pub base_commit: String,
     /// The fork `branch` is pushed to, never the target repository.
@@ -488,6 +490,9 @@ pub struct Upload<'a> {
     /// The content of the regular file at a path, if it is at most the
     /// given bytes: never through a link.
     pub read: &'a dyn Fn(&Path, u64) -> Result<Vec<u8>>,
+    /// A GitLab caller's detection result file, outside the upload: see
+    /// [`Policy::publishable`].
+    pub detection: Option<&'a Path>,
 }
 
 /// What [`check::redirections_to`] asks of the publishers here: whether
@@ -560,10 +565,20 @@ pub fn plan(
             policy.forge
         ));
     }
-    if let Err(err) = footer(target.provenance.name, target.run_url) {
+    if let Err(err) = footer(
+        policy.provenance_footer.as_deref(),
+        target.provenance.name,
+        target.run_url,
+    ) {
         errors.push(format!("{err:#}"));
     }
-    let report = match read_report(checked) {
+    // The detection result is held to the very bytes parsed here.
+    let report = match report_bytes(checked).and_then(|bytes| {
+        if let Err(err) = publishable(checked, policy, &bytes) {
+            errors.push(format!("{err:#}"));
+        }
+        parse_report(checked, &bytes)
+    }) {
         Ok(report) => report,
         Err(err) => {
             errors.push(format!("{err:#}"));
@@ -632,6 +647,7 @@ pub fn plan(
                     issue,
                     body: with_footer(
                         &mentions::filter(body, target.forge.syntax()),
+                        policy.provenance_footer.as_deref(),
                         target.provenance.name,
                         target.run_url,
                     ),
@@ -648,7 +664,7 @@ pub fn plan(
                 }
             }
             output if NO_WRITE.contains(&output) => {}
-            _ => match metadata(item, target) {
+            _ => match metadata(item, policy, target) {
                 Ok(Some(op)) => ops.push(op),
                 Ok(None) => {}
                 Err(err) => errors.push(format!("{err:#}")),
@@ -724,11 +740,36 @@ pub fn plan(
 
 /// Check's report in the upload.
 pub fn read_report(checked: &Upload<'_>) -> Result<Report> {
+    parse_report(checked, &report_bytes(checked)?)
+}
+
+fn report_bytes(checked: &Upload<'_>) -> Result<Vec<u8>> {
     let path = checked.dir.join(REPORT_FILE);
-    let bytes = (checked.read)(&path, MAX_REPORT_BYTES)
-        .with_context(|| format!("check's report {}", path.display()))?;
-    serde_json::from_slice(&bytes)
-        .with_context(|| format!("{} is not check's report", path.display()))
+    (checked.read)(&path, MAX_REPORT_BYTES)
+        .with_context(|| format!("check's report {}", path.display()))
+}
+
+fn parse_report(checked: &Upload<'_>, bytes: &[u8]) -> Result<Report> {
+    serde_json::from_slice(bytes).with_context(|| {
+        format!(
+            "{} is not check's report",
+            checked.dir.join(REPORT_FILE).display()
+        )
+    })
+}
+
+/// [`Policy::publishable`], with the detection result CHECKED names, if
+/// any, held to REPORT, its report's bytes.
+pub fn publishable(checked: &Upload<'_>, policy: &Policy, report: &[u8]) -> Result<()> {
+    let result = checked
+        .detection
+        .map(|path| {
+            (checked.read)(path, MAX_DETECTION_BYTES)
+                .with_context(|| format!("detection result {}", path.display()))
+        })
+        .transpose()?;
+    let detection = result.as_deref().map(|result| Detection { result, report });
+    policy.publishable(detection.as_ref())
 }
 
 /// The pull request of `item`, with its patch read again and held to the
@@ -777,6 +818,7 @@ fn pull_request(
     let draft = pr_rules.draft && !(pr_rules.ready_when_complete && report.checkpoint.is_none());
     Ok(PullRequest {
         replay: None,
+        base_repo: None,
         base: policy.base.clone(),
         base_commit,
         push_repo: push_repo.to_owned(),
@@ -794,6 +836,7 @@ fn pull_request(
         ),
         body: with_footer(
             &mentions::filter(body, target.forge.syntax()),
+            policy.provenance_footer.as_deref(),
             target.provenance.name,
             target.run_url,
         ),
@@ -945,7 +988,7 @@ fn checked_patch(
         patch.base_commit
     );
     // `name` is one plain file name: `patch_file_name` takes out `/`.
-    let bytes = (checked.read)(&checked.dir.join(&name), policy.max_patch_bytes)
+    let bytes = (checked.read)(&checked.dir.join(&name), policy.patch_read_limit())
         .with_context(|| format!("the patch {name}"))?;
     anyhow::ensure!(
         bytes.len() == patch.bytes,
@@ -953,6 +996,16 @@ fn checked_patch(
         bytes.len(),
         patch.bytes
     );
+    // An external hand-back's patch is the one the caller's fetch
+    // receipted, which check bound it to: not a same-size substitute
+    // staged after check.
+    if let Some(external) = &policy.external {
+        anyhow::ensure!(
+            external.files.get(&name).map(String::as_str)
+                == Some(format!("sha256:{}", crate::replay::digest(&bytes)).as_str()),
+            "the patch {name} differs from the external receipt's digest"
+        );
+    }
     let rules = PatchRules {
         commit_author: policy.commit_author.as_deref(),
         ..rules
@@ -1000,7 +1053,7 @@ fn unmapped(item: &Map<String, Value>, output: &str, forge: Forge) -> Result<()>
 /// target and labels are held to the policy by
 /// [`check::redirections_to`], as every request is; what the forge says
 /// of them, by [`Publisher::preflight`]. None for a type with no op.
-fn metadata(item: &Map<String, Value>, target: &Target<'_>) -> Result<Option<Op>> {
+fn metadata(item: &Map<String, Value>, policy: &Policy, target: &Target<'_>) -> Result<Option<Op>> {
     let forge = target.forge;
     let output = check::item_type(item);
     if !FIELDS.iter().any(|(name, _)| *name == output) {
@@ -1023,6 +1076,7 @@ fn metadata(item: &Map<String, Value>, target: &Target<'_>) -> Result<Option<Op>
         let body = required("body", MAX_BODY_CHARS)?;
         Ok(with_footer(
             &mentions::filter(body, forge.syntax()),
+            policy.provenance_footer.as_deref(),
             target.provenance.name,
             target.run_url,
         ))
@@ -1124,9 +1178,10 @@ pub fn owner(repo: &str) -> &str {
 }
 
 /// gh-aw's footer, adapted: the run a post came from, so that a reader
-/// can find its log and what it was asked. The NAME and the link are the
-/// caller's ([`Provenance::name`]).
-pub fn footer(name: &str, run_url: &str) -> Result<String> {
+/// can find its log and what it was asked. Without POLICY_FOOTER, the
+/// caller's NAME and the link; with it, the bounds' `[provenance]
+/// footer`, whose `{run_url}` the link takes the place of.
+pub fn footer(policy_footer: Option<&str>, name: &str, run_url: &str) -> Result<String> {
     let plain = run_url
         .strip_prefix("https://")
         .or_else(|| run_url.strip_prefix("http://"))
@@ -1139,15 +1194,19 @@ pub fn footer(name: &str, run_url: &str) -> Result<String> {
                 .any(|c| c.is_whitespace() || c.is_control() || "()[]<>\"'`".contains(c)),
         "--run-url {run_url:?} is not a plain http(s) link"
     );
-    Ok(format!("> Generated by [{name}]({run_url})"))
+    Ok(match policy_footer {
+        Some(footer) => footer.replace("{run_url}", run_url),
+        None => format!("> Generated by [{name}]({run_url})"),
+    })
 }
 
 /// BODY with the footer: before its trailer block if it ends in one, so
 /// that the block stays its last lines byte for byte (a merger may read
 /// `Closes #N` and `Key: value` trailers only there), after it otherwise.
-pub fn with_footer(body: &str, name: &str, run_url: &str) -> String {
-    // `plan` refuses before any write when the link is not one.
-    let footer = footer(name, run_url).unwrap_or_default();
+/// The footer is [`footer`]'s of POLICY_FOOTER, NAME and RUN_URL, which
+/// `plan` has refused before any write when it is not one.
+pub fn with_footer(body: &str, policy_footer: Option<&str>, name: &str, run_url: &str) -> String {
+    let footer = footer(policy_footer, name, run_url).unwrap_or_default();
     match trailer_start(body) {
         Some(0) => format!("{footer}\n\n{body}"),
         Some(start) => format!(
@@ -1247,7 +1306,11 @@ mod tests {
     }
 
     pub(super) fn upload(dir: &Path) -> Upload<'_> {
-        Upload { dir, read: &read }
+        Upload {
+            dir,
+            read: &read,
+            detection: None,
+        }
     }
 
     /// The collector's configuration for POLICY, as agentic-job's
@@ -1438,6 +1501,138 @@ mod tests {
     fn on_gitlab(_: &Path, policy: &mut Policy, target: &mut Target<'static>) {
         policy.forge = crate::Forge::Gitlab;
         target.forge = Forge::Gitlab;
+    }
+
+    /// A GitLab caller's external identity, for caller pipeline 5001, with
+    /// FILES as its receipt's manifest.
+    fn gitlab_external(files: BTreeMap<String, String>) -> crate::contract::ExternalRun {
+        crate::contract::ExternalRun {
+            caller_repository: "group/caller".to_owned(),
+            caller_run_id: 5001,
+            caller_attempt: 1,
+            repository: "group/producer".to_owned(),
+            run_id: 5002,
+            base_commit: BASE.to_owned(),
+            raw_digest: format!("sha256:{}", crate::replay::digest(b"")),
+            files,
+            gitlab: Some(crate::contract::GitlabCaller {
+                server: "https://gitlab.example.com".to_owned(),
+                caller_project_id: 11,
+            }),
+        }
+    }
+
+    /// An external patch is planned only as the bytes the receipt names:
+    /// a staged substitute of the same size and paths is refused.
+    #[test]
+    fn external_patch_is_the_receipted_one() {
+        let dir = checked(&[pull_request_item()]);
+        let report = std::fs::read(dir.path().join(REPORT_FILE)).unwrap();
+        let digest = |bytes: &[u8]| format!("sha256:{}", crate::replay::digest(bytes));
+        let detection = dir.path().join("detection.json");
+        let result = json!({"outcome": "success", "caller_pipeline_id": 5001,
+            "report": digest(&report)});
+        std::fs::write(&detection, result.to_string()).unwrap();
+        let receipted = patch();
+        let substitute = receipted.replace("+x\n", "+y\n");
+        assert_eq!(substitute.len(), receipted.len());
+        let manifest = BTreeMap::from([(PATCH_NAME.to_owned(), digest(receipted.as_bytes()))]);
+        let refused = "differs from the external receipt's digest";
+        for (staged, files, want) in [
+            (&receipted, manifest.clone(), ""),
+            (&substitute, manifest, refused),
+            (&receipted, BTreeMap::new(), refused),
+        ] {
+            std::fs::write(dir.path().join(PATCH_NAME), staged).unwrap();
+            let (mut policy, mut target) = (policy(), target(None));
+            on_gitlab(dir.path(), &mut policy, &mut target);
+            policy.external = Some(gitlab_external(files));
+            let checked = Upload {
+                detection: Some(&detection),
+                ..upload(dir.path())
+            };
+            match plan(&checked, &policy, &target) {
+                Ok(ops) if want.is_empty() => {
+                    assert!(matches!(ops[0], Op::PullRequest(_)), "{ops:?}")
+                }
+                Err(errors) if !want.is_empty() => {
+                    assert!(errors.join(";").contains(want), "{want}: {errors:?}")
+                }
+                other => panic!("{want:?}: {other:?}"),
+            }
+        }
+    }
+
+    /// A GitLab caller's external policy is planned only with a successful
+    /// detection result for its caller pipeline and the very report
+    /// planned. Without one, as the standalone CLI has none, it is refused.
+    #[test]
+    fn gitlab_external_needs_its_detection_result() {
+        let dir = checked(&[json!({"type": NOOP, "message": "No change"})]);
+        let report = std::fs::read(dir.path().join(REPORT_FILE)).unwrap();
+        let digest = |bytes: &[u8]| format!("sha256:{}", crate::replay::digest(bytes));
+        let result = |outcome: &str, pipeline: u64, report: &str| {
+            json!({"outcome": outcome, "caller_pipeline_id": pipeline, "report": report})
+                .to_string()
+        };
+        let matching = result("success", 5001, &digest(&report));
+        let refused = "requires the GitLab caller's detection result";
+        let cases: &[(bool, Option<String>, &str)] = &[
+            (true, None, refused),
+            (true, Some(matching.clone()), ""),
+            (
+                true,
+                Some(result("failure", 5001, &digest(&report))),
+                "did not succeed",
+            ),
+            (
+                true,
+                Some(result("skipped", 5001, &digest(&report))),
+                "did not succeed",
+            ),
+            (
+                true,
+                Some(result("success", 5002, &digest(&report))),
+                "another caller pipeline",
+            ),
+            (
+                true,
+                Some(result("success", 5001, &digest(b"{}"))),
+                "another checked report",
+            ),
+            (
+                true,
+                Some("{}".to_owned()),
+                "invalid GitLab detection result",
+            ),
+            (false, None, ""),
+            (false, Some(matching), "only for a GitLab caller's"),
+        ];
+        for (gitlab, file, want) in cases {
+            let (mut policy, mut target) = (policy(), target(None));
+            on_gitlab(dir.path(), &mut policy, &mut target);
+            let mut external = gitlab_external(BTreeMap::new());
+            if !gitlab {
+                external.gitlab = None;
+            }
+            policy.external = Some(external);
+            let path = dir.path().join("detection.json");
+            let _ = std::fs::remove_file(&path);
+            if let Some(file) = file {
+                std::fs::write(&path, file).unwrap();
+            }
+            let checked = Upload {
+                detection: file.as_ref().map(|_| path.as_path()),
+                ..upload(dir.path())
+            };
+            match plan(&checked, &policy, &target) {
+                Ok(_) if want.is_empty() => {}
+                Err(errors) if !want.is_empty() => {
+                    assert!(errors.join(";").contains(want), "{want}: {errors:?}")
+                }
+                other => panic!("{gitlab} {file:?}: {other:?}"),
+            }
+        }
     }
 
     /// On GitLab, bounds naming no fork whose `own-branch-repos` accept
@@ -1839,7 +2034,11 @@ mod tests {
             ),
         ];
         for (body, want) in cases {
-            assert_eq!(with_footer(body, PROVENANCE.name, RUN), want, "{body:?}");
+            assert_eq!(
+                with_footer(body, None, PROVENANCE.name, RUN),
+                want,
+                "{body:?}"
+            );
         }
 
         // A pull request's body and a comment's alike.
@@ -1862,6 +2061,58 @@ mod tests {
                 body: format!("Why.{tail}")
             }
         );
+    }
+
+    /// The bounds' `[provenance] footer` replaces apply's own line under
+    /// every body, with `{run_url}` where the run's link goes; without
+    /// one, the line is what it has always been.
+    #[test]
+    fn a_configured_provenance_footer() {
+        const TEMPLATE: &str = "> Generated by an LLM operated by Example Org \
+                                 [on this run]({run_url}); it has not been reviewed yet.";
+        let line = footer(Some(TEMPLATE), PROVENANCE.name, RUN).unwrap();
+        assert_eq!(
+            line,
+            format!(
+                "> Generated by an LLM operated by Example Org [on this run]({RUN}); \
+                 it has not been reviewed yet."
+            )
+        );
+        // More than one `{run_url}`, and none at all: both the caller's.
+        assert_eq!(
+            footer(Some("see {run_url} and {run_url}"), PROVENANCE.name, RUN).unwrap(),
+            format!("see {RUN} and {RUN}")
+        );
+        assert_eq!(
+            footer(Some("reviewed by no one"), PROVENANCE.name, RUN).unwrap(),
+            "reviewed by no one"
+        );
+        // The run link is held to however the footer spells it.
+        assert!(footer(Some(TEMPLATE), PROVENANCE.name, "not a url").is_err());
+        // The default, byte for byte as without the key.
+        assert_eq!(
+            footer(None, PROVENANCE.name, RUN).unwrap(),
+            format!("> Generated by [{}]({RUN})", PROVENANCE.name)
+        );
+        // Placed as the default line is: under a body, before its
+        // trailer block.
+        let generated = "Generated-by: https://example.com/#llms";
+        for (body, want) in [
+            ("Why.", format!("Why.\n\n{line}")),
+            ("Why.\n\n", format!("Why.\n\n{line}")),
+            ("Closes #5", format!("{line}\n\nCloses #5")),
+            (
+                &format!("Why.\n\n{generated}\nCloses #5"),
+                format!("Why.\n\n{line}\n\n{generated}\nCloses #5"),
+            ),
+        ] {
+            assert_eq!(
+                with_footer(body, Some(TEMPLATE), PROVENANCE.name, RUN),
+                want,
+                "{body:?}"
+            );
+        }
+        // What a forge receives is `tests/provenance_footer.rs`'s.
     }
 
     /// Every refusal is decided before any write, and names its reason.

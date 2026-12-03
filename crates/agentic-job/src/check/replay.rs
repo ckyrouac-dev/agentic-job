@@ -2,7 +2,8 @@
 //! threat is an agent using a placeholder as a wildcard to recover arbitrary
 //! base bytes (or make a privileged publisher apply a different tree).
 
-use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
 use safe_outputs::apply::git::Git;
@@ -12,14 +13,28 @@ use super::{CREATE_PULL_REQUEST, Verdict};
 use crate::policy::{Forge, Policy};
 use crate::{exit::Exit, files};
 
+/// Replays the verdict's patch from CONTENTS, the hand-back's files as check
+/// read and verified them, never from its directory again: a file replaced
+/// since then is not what the receipt below digests.
 pub fn check(
     verdict: &mut Verdict,
-    outputs: &Path,
+    contents: &BTreeMap<String, Vec<u8>>,
     policy: &Policy,
     literals: Option<&[Literal]>,
 ) -> Result<()> {
     let Some(literals) = literals else {
         return Ok(());
+    };
+    let read = |name: &str, max: u64| -> Result<&[u8]> {
+        let bytes = contents
+            .get(name)
+            .with_context(|| format!("{name} was not read by check"))?;
+        ensure!(
+            bytes.len() as u64 <= max,
+            "{name} is {} bytes, over {max}",
+            bytes.len()
+        );
+        Ok(bytes)
     };
     // Replacement and secondary carriers deliberately get no alternative
     // replay semantics. Their endpoint-bearing hand-backs must be regenerated.
@@ -28,17 +43,26 @@ pub fn check(
         .iter()
         .chain(verdict.patch.iter().filter(|p| p.commit_files.is_some()))
     {
-        let bytes = files::read_regular(&outputs.join(&info.file), policy.max_patch_bytes)?;
+        let limit = if info.commit_files.is_some() {
+            policy.replacement_read_limit()
+        } else {
+            policy
+                .secondary_pull_request
+                .as_ref()
+                .context("secondary patch without policy")?
+                .max_patch_bytes
+        };
+        let bytes = read(&info.file, limit)?;
         ensure!(
-            !String::from_utf8_lossy(&bytes).contains(safe_outputs::replay::PLACEHOLDER),
+            !String::from_utf8_lossy(bytes).contains(safe_outputs::replay::PLACEHOLDER),
             "endpoint replay is unsupported for replacement/secondary patches; regenerate without endpoint substitutions"
         );
     }
     let Some(info) = verdict.patch.as_mut().filter(|p| p.commit_files.is_none()) else {
         return Ok(());
     };
-    let bytes = files::read_regular(&outputs.join(&info.file), policy.max_patch_bytes)?;
-    let text = std::str::from_utf8(&bytes)?;
+    let bytes = read(&info.file, policy.patch_read_limit())?;
+    let text = std::str::from_utf8(bytes)?;
     if !text.lines().any(|line| {
         matches!(line.as_bytes().first(), Some(b'-' | b' '))
             && line.contains(safe_outputs::replay::PLACEHOLDER)
@@ -58,12 +82,12 @@ pub fn check(
         "endpoint replay requires the primary native GitHub create_pull_request publisher; legacy, push and other forge paths are unsupported"
     );
     let mut receipt = Receipt {
-        patch_sha256: safe_outputs::replay::digest(&bytes),
+        patch_sha256: safe_outputs::replay::digest(bytes),
         base_commit: info.base_commit.clone(),
         literals: literals.to_vec(),
         tree: String::new(),
     };
-    receipt.tree = trial(policy, &bytes, &receipt, &info.files)?;
+    receipt.tree = trial(policy, bytes, &receipt, &info.files)?;
     info.replay = Some(receipt);
     Ok(())
 }
@@ -88,7 +112,7 @@ pub fn trial(policy: &Policy, patch: &[u8], receipt: &Receipt, files: &[String])
             "-q",
             "--no-tags",
             "--",
-            &policy.clone_url,
+            &crate::run::clone::base_url(policy),
             &format!("refs/heads/{}", policy.base),
         ],
         None,
@@ -163,7 +187,7 @@ pub fn run(args: &Args) -> Result<Exit> {
         safe_outputs::check::is_patch_file_name(&patch.file),
         "invalid replay patch filename"
     );
-    let bytes = files::read_regular(&args.checked.join(&patch.file), policy.max_patch_bytes)?;
+    let bytes = files::read_regular(&args.checked.join(&patch.file), policy.patch_read_limit())?;
     let rules = policy
         .safe_outputs
         .create_pull_request
@@ -196,6 +220,7 @@ mod tests {
         upload::{Gate, Staging},
     };
     use serde_json::json;
+    use std::path::Path;
 
     const ADDRESS: &str = "inference.example.test:8443";
     const NAME: &str = "aw-agent-run-7.patch";
@@ -311,6 +336,18 @@ mod tests {
             std::fs::read_to_string(self.staging.safe_outputs().join(NAME)).unwrap()
         }
 
+        /// The hand-back's files as check reads them.
+        fn contents(&self) -> BTreeMap<String, Vec<u8>> {
+            std::fs::read_dir(self.staging.safe_outputs())
+                .unwrap()
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    let name = entry.file_name().into_string().unwrap();
+                    (name, std::fs::read(entry.path()).unwrap())
+                })
+                .collect()
+        }
+
         fn verdict(&self) -> Verdict {
             let verdict = crate::check::check_run_outputs(
                 &self.staging.safe_outputs(),
@@ -332,15 +369,13 @@ mod tests {
             assert!(patch.contains(INFERENCE_PLACEHOLDER) && !patch.contains(ADDRESS));
             let mut verdict = f.verdict();
             let literals = [Literal::new(ADDRESS).unwrap()];
-            check(
-                &mut verdict,
-                &f.staging.safe_outputs(),
-                &f.policy,
-                Some(&literals),
-            )
-            .unwrap();
+            check(&mut verdict, &f.contents(), &f.policy, Some(&literals)).unwrap();
             let info = verdict.patch.as_ref().unwrap();
             let receipt = info.replay.as_ref().unwrap();
+            assert_eq!(
+                receipt.patch_sha256,
+                safe_outputs::replay::digest(patch.as_bytes())
+            );
             let serialized = serde_json::to_string(&verdict).unwrap();
             assert!(!serialized.contains(ADDRESS));
             assert_eq!(
@@ -469,41 +504,31 @@ mod tests {
             assert!(!result.unwrap_err().to_string().contains(ADDRESS));
         }
         let mut verdict = f.verdict();
+        let contents = f.contents();
         let mut secondary = verdict.clone();
         secondary.secondary_patch = secondary.patch.take();
-        assert!(
-            check(
-                &mut secondary,
-                &f.staging.safe_outputs(),
-                &f.policy,
-                Some(&literals)
-            )
-            .is_err()
-        );
+        assert!(check(&mut secondary, &contents, &f.policy, Some(&literals)).is_err());
         let mut replacement = verdict.clone();
         replacement.patch.as_mut().unwrap().commit_files =
             Some(vec![vec!["sample.txt".to_owned()]]);
+        assert!(check(&mut replacement, &contents, &f.policy, Some(&literals)).is_err());
+        let mut legacy = f.policy.clone();
+        legacy.native_handlers.clear();
+        assert!(check(&mut verdict, &contents, &legacy, Some(&literals)).is_err());
+        // Nor is a patch check did not read, or one over its own bound.
         assert!(
             check(
-                &mut replacement,
-                &f.staging.safe_outputs(),
+                &mut verdict.clone(),
+                &BTreeMap::new(),
                 &f.policy,
                 Some(&literals)
             )
             .is_err()
         );
-        let mut legacy = f.policy.clone();
-        legacy.native_handlers.clear();
-        assert!(
-            check(
-                &mut verdict,
-                &f.staging.safe_outputs(),
-                &legacy,
-                Some(&literals)
-            )
-            .is_err()
-        );
-        check(&mut verdict, &f.staging.safe_outputs(), &f.policy, None).unwrap();
+        let mut small = f.policy.clone();
+        small.max_patch_bytes = Some(1);
+        assert!(check(&mut verdict.clone(), &contents, &small, Some(&literals)).is_err());
+        check(&mut verdict, &contents, &f.policy, None).unwrap();
         assert!(verdict.patch.unwrap().replay.is_none());
 
         let ordinary = Fixture::new(false, false);
@@ -511,7 +536,7 @@ mod tests {
         let mut verdict = ordinary.verdict();
         check(
             &mut verdict,
-            &ordinary.staging.safe_outputs(),
+            &ordinary.contents(),
             &ordinary.policy,
             Some(&literals),
         )
@@ -580,7 +605,7 @@ mod tests {
     fn endpoint_replay_trusted_capture_check_report_and_apply_cli() {
         use crate::policy::Load;
         let f = Fixture::new(true, true);
-        f.redact_and_collect();
+        let patch = f.redact_and_collect();
         let config = f._dir.path().join("config.toml");
         std::fs::write(&config, format!("[commit]\nreplay-redacted-endpoints = true\n[inference]\nurl = 'http://{ADDRESS}'\nregister = 'plain'\n")).unwrap();
         let policy = f._dir.path().join("policy.json");
@@ -611,12 +636,31 @@ mod tests {
             comment_target: None,
             review_head: None,
             run_summary: None,
+            stage: Some(checked.clone()),
+            stopped: false,
         };
+        // Replay and staging take the bytes check read, not a patch
+        // swapped in on disk once it has read them.
+        let outputs = f.staging.safe_outputs();
+        let swapped = patch.replace("before", "swapped");
+        super::super::AFTER_READ.set(Some(Box::new({
+            let swapped = swapped.clone();
+            move || std::fs::write(outputs.join(NAME), swapped).unwrap()
+        })));
         assert_eq!(super::super::run(&args).unwrap(), Exit::Success);
+        assert_eq!(
+            std::fs::read_to_string(f.staging.safe_outputs().join(NAME)).unwrap(),
+            swapped
+        );
         let report_text = std::fs::read_to_string(&report).unwrap();
         assert!(!report_text.contains(ADDRESS));
+        let reported: serde_json::Value = serde_json::from_str(&report_text).unwrap();
+        assert_eq!(
+            reported["patch"]["replay"]["patch_sha256"],
+            json!(safe_outputs::replay::digest(patch.as_bytes()))
+        );
+        assert_eq!(std::fs::read_to_string(checked.join(NAME)).unwrap(), patch);
         std::fs::copy(&policy, checked.join("policy.json")).unwrap();
-        std::fs::copy(f.staging.safe_outputs().join(NAME), checked.join(NAME)).unwrap();
         assert_eq!(
             run(&Args {
                 checked: checked.clone()

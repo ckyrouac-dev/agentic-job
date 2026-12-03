@@ -36,6 +36,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 pub use self::patch::{BASE_COMMIT_HEADER, PatchReading, read_patch};
+use crate::apply::ADD_COMMENT;
 use crate::contract::{COMMIT_RE, PatchRules, Policy, Secondary, update_fields};
 use crate::{
     CREATE_PULL_REQUEST, CREATE_REVIEW_COMMENT, Forge, HIDE_COMMENT, KIND_TARGETS, MARK_READY,
@@ -181,6 +182,11 @@ fn drop_collectors_incomplete(items: &mut Vec<Map<String, Value>>) {
 /// publishing hides the line naming it ([`crate::apply::publish`]).
 pub const APPLIED_MARKER: &str = "agentic-job-applied";
 
+/// The fields whose text a request publishes for readers, which the
+/// bounds' `[provenance] footer` is to end: a body, a check run's summary
+/// and text, and a project's draft issue body.
+const FOOTERED_FIELDS: &[&str] = &["body", "summary", "text", "draft_body"];
+
 fn holds_marker(value: &Value) -> bool {
     match value {
         Value::String(text) => text.to_ascii_lowercase().contains(APPLIED_MARKER),
@@ -281,6 +287,53 @@ pub fn redirections_to(
                 )
             }),
     );
+    // A repository the bounds admit only for a push to the bot's own pull
+    // request gets a comment only on that pull request, where a fix run
+    // disputes a finding: on any other item it would be a write the
+    // bounds never admitted there.
+    if output == ADD_COMMENT
+        && let Some(push) = policy
+            .safe_outputs
+            .push_to_pull_request_branch
+            .as_ref()
+            .filter(|push| push.author.is_some())
+        && !comment.is_some_and(|(repo, target)| {
+            repo.eq_ignore_ascii_case(&policy.repo) && target.to_string() == push.target
+        })
+    {
+        problems.push(format!(
+            "an add_comment in a run admitted for its own_author's pull request goes only to \
+             that pull request, #{}",
+            push.target
+        ));
+    }
+    // The bounds' `[provenance] footer` is the caller's attribution
+    // policy, which apply writes last under every body it publishes. On
+    // GitHub a type `native_handlers` does not route is gh-aw's handler's,
+    // which writes its own footer or none, so its text would publish
+    // without the policy's: refuse it here rather than publish text the
+    // policy does not allow. A request that publishes no text, such as an
+    // update of a title alone, stays allowed.
+    if policy.provenance_footer.is_some()
+        && policy.forge == Forge::Github
+        && !policy.native_handlers.iter().any(|routed| routed == output)
+    {
+        problems.extend(
+            FOOTERED_FIELDS
+                .iter()
+                .filter(|field| {
+                    item.get(**field)
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| !text.is_empty())
+                })
+                .map(|field| {
+                    format!(
+                        "a {output} with a {field}, which native_handlers leaves to gh-aw's \
+                         handler: it does not write the policy's provenance footer"
+                    )
+                }),
+        );
+    }
     if output == "add_comment"
         && let Some((_, target)) = comment
     {
@@ -593,16 +646,30 @@ pub fn redirections_to(
             .and_then(|limit| limit.category.as_deref());
         problems.extend(differs("category", &|category| Some(category) == pinned));
     }
-    if matches!(output, CREATE_ISSUE | "add_labels" | "remove_labels")
-        && let Some(limit) = policy.safe_outputs.others.get(output)
-        && (limit.allowed.is_some() || !limit.blocked.is_empty())
+    // A pull request's labels are bounded by `allowed` alone.
+    let label_limits = match output {
+        CREATE_ISSUE | "add_labels" | "remove_labels" => {
+            policy.safe_outputs.others.get(output).map(|limit| {
+                let per_request = (output != CREATE_ISSUE).then_some(limit.max);
+                (&limit.allowed, &limit.blocked[..], per_request)
+            })
+        }
+        CREATE_PULL_REQUEST => policy
+            .safe_outputs
+            .create_pull_request
+            .as_ref()
+            .map(|pr| (&pr.allowed, &[][..], None)),
+        _ => None,
+    };
+    if let Some((allowed, blocked, per_request)) = label_limits
+        && (allowed.is_some() || !blocked.is_empty())
         && let Some(labels) = item.get("labels")
     {
         match labels.as_array() {
             Some(labels) => {
                 // The pinned label handlers use max for both requests and
                 // labels per request. Refuse rather than silently drop labels.
-                if output != CREATE_ISSUE && labels.len() > limit.max as usize {
+                if per_request.is_some_and(|max| labels.len() > max as usize) {
                     problems.push(format!("a {output} exceeding the per-request label limit"));
                 }
                 for label in labels {
@@ -618,11 +685,10 @@ pub fn redirections_to(
                                     && label.bytes().all(|b| {
                                         b.is_ascii_alphanumeric() || b" -_./:".contains(&b)
                                     })))
-                            && !limit
-                                .blocked
+                            && !blocked
                                 .iter()
                                 .any(|blocked| blocked.eq_ignore_ascii_case(label))
-                            && limit.allowed.as_ref().is_none_or(|allowed| {
+                            && allowed.as_ref().is_none_or(|allowed| {
                                 allowed
                                     .iter()
                                     .any(|allowed| allowed.eq_ignore_ascii_case(label))
@@ -746,6 +812,71 @@ fn unsupported_label_fields(item: &Map<String, Value>, policy: &Policy) -> bool 
                     key != "item_number"
                 }
         })
+}
+
+/// Whether POLICY admits its run only for a push to its `own_author`'s
+/// pull request.
+pub fn own_author_run(policy: &Policy) -> bool {
+    policy
+        .safe_outputs
+        .push_to_pull_request_branch
+        .as_ref()
+        .is_some_and(|push| push.author.is_some())
+}
+
+/// Native publisher's plain SHA note, the comment's first line so the
+/// agent's text cannot start it as a command; it adds length but no links
+/// or mentions.
+pub(crate) fn verified_push_note(commit: &str) -> String {
+    format!("Fix run reply after its verified pushed commit `{commit}`.\n\n")
+}
+
+/// Why POLICY's run, admitted only for a push to its `own_author`'s pull
+/// request, may not comment there: agentic-job publish posts the comment
+/// only once it has made the checked push, or the applied guard found it
+/// made (docs/safe-outputs.md#pushing-to-a-pull-requests-branch), so it
+/// has to publish both.
+pub fn own_comment_routing(policy: &Policy) -> Option<String> {
+    let routed = |output: &str| policy.native_handlers.iter().any(|routed| routed == output);
+    (own_author_run(policy) && !(routed(ADD_COMMENT) && routed(PUSH_TO_PULL_REQUEST_BRANCH))).then(
+        || {
+            format!(
+                "an add_comment in a run admitted for its own_author's pull request, where \
+                 native_handlers does not route both {ADD_COMMENT} and \
+                 {PUSH_TO_PULL_REQUEST_BRANCH} to agentic-job publish"
+            )
+        },
+    )
+}
+
+/// The refusals of ITEMS' comments in a run admitted only for a push to
+/// its `own_author`'s pull request: the push is what holds the comment to
+/// the head the run was asked for, so there is none without it.
+fn unpushed_own_comment(policy: &Policy, items: &[Map<String, Value>]) -> Vec<String> {
+    if !own_author_run(policy) || !items.iter().any(|item| item_type(item) == ADD_COMMENT) {
+        return Vec::new();
+    }
+    let mut problems = Vec::new();
+    if !items
+        .iter()
+        .any(|item| item_type(item) == PUSH_TO_PULL_REQUEST_BRANCH)
+    {
+        problems.push(format!(
+            "an add_comment without a {PUSH_TO_PULL_REQUEST_BRANCH}, in a run admitted for its \
+             own_author's pull request"
+        ));
+    }
+    problems.extend(own_comment_routing(policy));
+    if let Some(push) = &policy.safe_outputs.push_to_pull_request_branch {
+        let extra = verified_push_note(&push.head).len();
+        problems.extend(
+            items
+                .iter()
+                .filter(|item| item_type(item) == ADD_COMMENT)
+                .flat_map(|item| handler_limits::refusals_with_extra_length(item, extra)),
+        );
+    }
+    problems
 }
 
 /// The field naming the one item an output acts on, for those that must
@@ -961,6 +1092,7 @@ pub fn check(
             target.repo, target.max
         ));
     }
+    errors.extend(unpushed_own_comment(policy, &items));
     for (output, count) in counts {
         match policy.safe_outputs.max_of(output) {
             None => errors.push(format!(
@@ -1039,6 +1171,7 @@ pub fn check(
         .push_to_pull_request_branch
         .as_ref()
         .map(|push| push.head.as_str())
+        .or_else(|| policy.stack_base.as_ref().map(|base| base.commit.as_str()))
         .or_else(|| {
             policy
                 .external
@@ -1177,7 +1310,7 @@ pub fn check(
         } else if !patch_names.is_empty() || handback.base.is_some() || secondary_patch.is_some() {
             errors.push("a replacement alongside a patch or base.json".into());
         } else if let Some(push) = &policy.safe_outputs.push_to_pull_request_branch {
-            match replacement::check(content, push, policy.max_patch_bytes) {
+            match replacement::check(content, push, policy.replacement_read_limit()) {
                 Ok(info) => patch = Some(info),
                 Err(error) => errors.push(format!("replacement: {error}")),
             }
@@ -1229,12 +1362,9 @@ pub fn check(
             ) {
                 ([_], Some(content), Some(base)) => {
                     // Read within the larger of the two patches' budgets.
-                    if content.len() as u64 > policy.max_patch_bytes {
-                        errors.push(format!(
-                            "{want} is {} bytes, over {}",
-                            content.len(),
-                            policy.max_patch_bytes
-                        ));
+                    let limit = policy.patch_read_limit();
+                    if content.len() as u64 > limit {
+                        errors.push(format!("{want} is {} bytes, over {limit}", content.len()));
                     }
                     // What is not UTF-8 in it is in a file's content, where
                     // the rules look only at the first byte of a line.

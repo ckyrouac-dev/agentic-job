@@ -158,6 +158,68 @@ fn staged_apply_escapes_preview_and_reports_no_publication() {
 }
 
 #[test]
+fn apply_guard_wiring_uses_policy_binary_after_partial_mark() {
+    let doc = definition("apply.yml");
+    let steps = doc["jobs"]["apply"]["steps"].as_vec().unwrap();
+    let position = |name| {
+        steps
+            .iter()
+            .position(|s| s["name"].as_str() == Some(name))
+            .unwrap()
+    };
+    let trial = position(TRIAL);
+    let require = position("Require policy's binary");
+    let download = steps
+        .iter()
+        .position(|s| s["with"]["path"].as_str() == Some("${{ runner.temp }}/apply-binary"))
+        .unwrap();
+    let trusted_binary = "${{ fromJSON(inputs.policy).apply-staged != 'true' || fromJSON(inputs.policy).external-run-id != '' }}";
+    for index in [require, download] {
+        assert!(index < trial);
+        assert_eq!(steps[index]["if"].as_str(), Some(trusted_binary));
+    }
+    let guard_name = "Leave out what an earlier attempt applied";
+    assert!(position("Mark what a partial run opens or posts") < position(guard_name));
+    let guard = step(&doc, "apply", guard_name);
+    let handlers = step(&doc, "apply", "Apply the outputs with gh-aw's handlers");
+    assert_eq!(guard["id"].as_str(), Some("applied"));
+    assert_eq!(handlers["id"].as_str(), Some("apply"));
+    assert_eq!(guard["if"], handlers["if"]);
+    assert!(
+        guard["run"]
+            .as_str()
+            .unwrap()
+            .contains("\"$RUNNER_TEMP/apply-binary/agentic-job\" applied --dir \"$GH_AW_TMP\" ")
+    );
+    for (key, value) in [
+        (
+            "GH_TOKEN",
+            "${{ inputs.role-bindings == '' && (secrets.SAFE_OUTPUTS_PAT || github.token) || secrets.PUBLICATION_TOKEN }}",
+        ),
+        ("TOKEN_IS_PAT", "${{ secrets.SAFE_OUTPUTS_PAT != '' }}"),
+        ("REPLACEMENT_HEAD", "${{ steps.trial.outputs.head }}"),
+    ] {
+        assert_eq!(guard["env"][key].as_str(), Some(value), "{key}");
+    }
+    assert!(
+        steps[trial]["run"]
+            .as_str()
+            .unwrap()
+            .contains("\"$RUNNER_TEMP/apply-binary/agentic-job\" replacement trial ")
+    );
+}
+
+#[test]
+fn apply_status_wiring_leaves_status_to_conclude() {
+    let doc = definition("apply.yml");
+    let status = step(&doc, "conclude", "Edit the status comment");
+    assert_eq!(
+        status["run"].as_str().unwrap().trim(),
+        "chmod +x \"$RUNNER_TEMP/conclude-binary/agentic-job\"\n\"$RUNNER_TEMP/conclude-binary/agentic-job\" status"
+    );
+}
+
+#[test]
 fn optional_pat_is_forwarded_only_to_policy_and_apply() {
     let apply = definition("apply.yml");
     assert_eq!(
@@ -441,9 +503,13 @@ fn advisory_uses_the_same_check_artifact_and_cancellation_gates() {
             .contains(".workflow_run.id")
     );
     let check = definition("check.yml");
+    // Advisory has neither switch: only verdict reviews and classifier
+    // claims (which must also prove they are reviews) take this step.
     assert_eq!(
         step(&check, "check", "Validate the review verdict")["if"].as_str(),
-        Some("${{ fromJSON(inputs.policy).review == 'true' }}")
+        Some(
+            "${{ fromJSON(inputs.policy).review == 'true' || fromJSON(inputs.policy).review-draft-classifier != '' }}"
+        )
     );
     let admission = step(&policy, "policy", "Check the proposals mode");
     let dir = TempDir::new().unwrap();
@@ -1059,7 +1125,8 @@ fn caller_branch_acceptance_is_not_a_handler_operation() {
     let dir = TempDir::new().unwrap();
     let (out, config) = handlers(
         dir.path(),
-        &json!({"own_branch_repos": [["example-org/*"]], "stack_max_steps": 3, "noop": {"max": 1}}),
+        &json!({"own_branch_repos": [["example-org/*"]], "in_repo_pull_requests": true,
+            "stack_max_steps": 3, "noop": {"max": 1}}),
         &[],
     );
     status(&out, 0);
@@ -1101,10 +1168,27 @@ fn fork_routing_is_decided_before_fetching_the_patch_base() {
             .unwrap()
             .contains("/apply-binary/agentic-job\" push target ")
     );
+    // An in-repo pull request's branch is checked under the policy's prefix.
+    assert!(
+        fork_step["run"]
+            .as_str()
+            .unwrap()
+            .contains("--branch-prefix \"$BRANCH_PREFIX\"")
+    );
+    assert_eq!(
+        fork_step["env"]["BRANCH_PREFIX"].as_str(),
+        Some("${{ fromJSON(inputs.policy).branch-prefix }}")
+    );
     assert!(steps.iter().any(|step| step["with"]["ref"].as_str()
         == Some(
-            "${{ fromJSON(inputs.policy).push-item == '' && fromJSON(inputs.policy).base || '' }}"
+            "${{ fromJSON(inputs.policy).push-item == '' && env.STACK_REPO == '' && fromJSON(inputs.policy).base || '' }}"
         )));
+    assert!(
+        fork_step["run"]
+            .as_str()
+            .unwrap()
+            .contains("--policy \"$GH_AW_TMP/policy.json\"")
+    );
     let policy = definition("policy.yml");
     assert_eq!(
         policy["on"]["workflow_call"]["outputs"]["push-item"]["value"].as_str(),
@@ -1113,6 +1197,10 @@ fn fork_routing_is_decided_before_fetching_the_patch_base() {
     assert_eq!(
         policy["jobs"]["policy"]["outputs"]["push-item"].as_str(),
         Some("${{ inputs.push-item }}")
+    );
+    assert_eq!(
+        policy["on"]["workflow_call"]["outputs"]["stack-base-repo"]["value"].as_str(),
+        Some("${{ jobs.policy.outputs.stack-base-repo }}")
     );
 }
 
@@ -1162,7 +1250,8 @@ fn fork_handler_configuration_preserves_destinations_and_literal_prefixes() {
         let mut expected = json!({"noop": {"max": 1}});
         if !fork.is_empty() {
             expected["create_pull_request"] = json!({
-                "max": 1, "draft": true, "signed_commits": false,
+                "max": 1, "draft": true, "max_patch_size": (1u64 << 53) - 1,
+                "max_patch_files": (1u64 << 53) - 1, "signed_commits": false,
                 "fallback_as_issue": false, "preserve_branch_name": true,
                 "auto_close_issue": false, "target-repo": "owner/other",
                 "base_branch": "main", "branch_prefix": branch,
@@ -1504,7 +1593,13 @@ fn hide_comment_and_review_threads_are_held_to_triggering_item() {
 #[test]
 fn carriers_exempt_at_most_github_of_policy_dot_folders() {
     let (pr, push) = handler_settings();
-    for carrier in ["create_pull_request", "push_to_pull_request_branch"] {
+    // A push's head is apply's fork or one `push target` admitted, which
+    // refuses the exemption where the head does not accept workflow pushes.
+    for (carrier, head) in [
+        ("create_pull_request", "bot/repo"),
+        ("push_to_pull_request_branch", "bot/repo"),
+        ("push_to_pull_request_branch", "carol/repo"),
+    ] {
         for folders in [
             None,
             Some(json!([])),
@@ -1527,7 +1622,7 @@ fn carriers_exempt_at_most_github_of_policy_dot_folders() {
                     ("READY", ""),
                     ("PULL_REQUEST", &pr),
                     ("PUSH", &push),
-                    ("FORK", "bot/repo"),
+                    ("FORK", head),
                 ],
             );
             status(&out, 0);
@@ -1549,8 +1644,13 @@ fn carriers_exempt_at_most_github_of_policy_dot_folders() {
             );
             assert_eq!(got["protected_files_policy"], "blocked");
             assert_eq!(got["protected_files"], json!(["CODEOWNERS"]));
-            assert_eq!(got["head-repo"], "bot/repo");
-            assert_eq!(got["allowed_repos"], json!(["bot/repo"]));
+            // The bounds set no patch limit, so the handlers get none of
+            // their own; an explicit one is kept, as the push test shows.
+            for key in ["max_patch_size", "max_patch_files"] {
+                assert_eq!(got[key], json!((1u64 << 53) - 1), "{carrier}: {key}");
+            }
+            assert_eq!(got["head-repo"], head);
+            assert_eq!(got["allowed_repos"], json!([head]));
             let other = if carrier == "create_pull_request" {
                 "push_to_pull_request_branch"
             } else {

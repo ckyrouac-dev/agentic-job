@@ -47,61 +47,15 @@ fn definition(file: &str) -> yaml_rust2::Yaml {
 }
 
 #[test]
-fn release_notes_use_github_categories_without_a_changelog_bump() {
+fn release_notes_use_github_defaults_without_a_changelog_bump() {
     let config = definition(".github/release.yml");
     let notes = &config["changelog"];
-    let categories = notes["categories"].as_vec().unwrap();
-    let expected = [
-        ("Features", "enhancement"),
-        ("Fixes", "bug"),
-        ("Documentation", "documentation"),
-        ("CI", "github_actions"),
-        ("Other changes", "*"),
-    ];
-    assert_eq!(categories.len(), expected.len());
-    for (category, (title, label)) in categories.iter().zip(expected) {
-        assert_eq!(category.as_hash().unwrap().len(), 2);
-        assert_eq!(category["title"].as_str(), Some(title));
-        let labels = category["labels"].as_vec().unwrap();
-        assert_eq!(labels.len(), 1);
-        assert_eq!(labels[0].as_str(), Some(label));
-    }
+    assert!(notes["categories"].is_badvalue());
     assert_eq!(
         notes["exclude"]["labels"].as_vec().unwrap(),
         &[yaml_rust2::Yaml::String("dependencies".into())]
     );
     assert!(notes["exclude"]["authors"].is_badvalue());
-
-    // Offline policy examples, not a substitute for GitHub's notes preview.
-    // First matching category wins; exclusion takes precedence over categories.
-    for (author, labels, expected) in [
-        ("contributor", vec!["enhancement"], Some("Features")),
-        ("cgwalters-bot", vec!["bug"], Some("Fixes")),
-        ("dependabot", vec!["documentation"], Some("Documentation")),
-        ("renovate", vec!["github_actions"], Some("CI")),
-        ("contributor", vec!["tests"], Some("Other changes")),
-        ("cgwalters-bot", vec![], Some("Other changes")),
-        ("dependabot", vec!["dependencies"], None),
-        ("contributor", vec!["dependencies", "enhancement"], None),
-    ] {
-        let excluded = notes["exclude"]["labels"]
-            .as_vec()
-            .unwrap()
-            .iter()
-            .any(|label| labels.contains(&label.as_str().unwrap()));
-        let actual = (!excluded)
-            .then(|| {
-                categories.iter().find(|category| {
-                    category["labels"].as_vec().unwrap().iter().any(|label| {
-                        let label = label.as_str().unwrap();
-                        label == "*" || labels.contains(&label)
-                    })
-                })
-            })
-            .flatten()
-            .and_then(|category| category["title"].as_str());
-        assert_eq!(actual, expected, "{author}: {labels:?}");
-    }
 
     let release = definition("release.yml");
     let publish = release["jobs"]["publish"]["steps"]
@@ -365,7 +319,7 @@ fn javascript_ratchet_allows_only_named_corpus_harnesses() {
             true,
         ),
         ("crates/agentic-job/tests/corpus/collect.cjs", false, true),
-        ("site/example.ts", false, true),
+        ("site/example.ts", false, false),
         (".github/actions/example/probe.js", false, true),
         (
             "crates/agentic-job/tests/corpus/unrelated.mjs",
@@ -1005,8 +959,8 @@ fn notify_takes_only_a_numeric_target_without_an_event() {
 }
 
 /// A task passed as `task-artifact` is downloaded before the mode check,
-/// refused beside `task` or when empty, and becomes the policy's task.md;
-/// the composed example passes its task that way, as CI's e2e-compose.
+/// retried while the run does not list it yet, refused beside `task` or
+/// when empty, and becomes the policy's task.md; the composed example passes its task that way, as CI's e2e-compose.
 #[test]
 fn policy_takes_the_task_as_an_artifact() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1020,16 +974,76 @@ fn policy_takes_the_task_as_an_artifact() {
             .unwrap()
     };
     let gate = index("Check the proposals mode");
-    let download = steps
-        .iter()
-        .position(|step| step["with"]["name"].as_str() == Some("${{ inputs.task-artifact }}"))
-        .unwrap();
-    assert!(download < gate);
-    assert_eq!(
-        steps[download]["with"]["path"].as_str(),
-        Some("${{ runner.temp }}/task-artifact")
-    );
     let script = |index: usize| steps[index]["run"].as_str().unwrap();
+    // An artifact uploaded seconds earlier may not be listed yet: each
+    // retry runs only after the previous attempt failed, from this run.
+    let downloads: Vec<_> = (0..gate)
+        .filter(|&i| steps[i]["with"]["name"].as_str() == Some("${{ inputs.task-artifact }}"))
+        .collect();
+    assert_eq!(downloads.len(), 3);
+    for (attempt, &download) in downloads.iter().enumerate() {
+        let step = &steps[download];
+        assert!(
+            step["uses"]
+                .as_str()
+                .unwrap()
+                .starts_with("actions/download-artifact@")
+        );
+        assert_eq!(
+            step["id"].as_str(),
+            Some(&*format!("task-artifact-{}", attempt + 1))
+        );
+        assert_eq!(step["continue-on-error"].as_bool(), Some(true));
+        assert_eq!(
+            step["with"]["path"].as_str(),
+            Some("${{ runner.temp }}/task-artifact")
+        );
+        assert!(step["with"]["repository"].is_badvalue() && step["with"]["run-id"].is_badvalue());
+        let guard = if attempt == 0 {
+            "${{ inputs.task-artifact != '' }}".to_owned()
+        } else {
+            format!("${{{{ steps.task-artifact-{attempt}.outcome == 'failure' }}}}")
+        };
+        assert_eq!(step["if"].as_str(), Some(&*guard));
+        if attempt > 0 {
+            let wait = &steps[download - 1];
+            assert_eq!(wait["if"].as_str(), Some(&*guard));
+            // A failed attempt may have extracted a task.md before its digest
+            // check: the wait removes it so the retry starts empty.
+            let wait = wait["run"].as_str().unwrap();
+            assert!(wait.contains("\nsleep "));
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join("task-artifact")).unwrap();
+            std::fs::write(dir.path().join("task-artifact/task.md"), "stale\n").unwrap();
+            let status = Command::new("bash")
+                .args([
+                    "-eo",
+                    "pipefail",
+                    "-c",
+                    &format!("sleep() {{ :; }}\n{wait}"),
+                ])
+                .env("RUNNER_TEMP", dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(!dir.path().join("task-artifact").exists());
+        }
+    }
+    let require = index("Require the task artifact");
+    assert!(downloads[2] < require && require < gate);
+    assert_eq!(
+        steps[require]["if"].as_str(),
+        Some("${{ steps.task-artifact-3.outcome == 'failure' }}")
+    );
+    let output = Command::new("bash")
+        .args(["-eo", "pipefail", "-c", script(require)])
+        .env("TASK_ARTIFACT", "neutral-task")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("task-artifact neutral-task could not")
+    );
     let write = index("Write the task and the run's settings");
     // [task, task-artifact, task.md in it, proposals, event, status]
     for (task, artifact, file, proposals, event, success) in [
@@ -1195,7 +1209,9 @@ fn run_action_forwards_summary_cost_without_inventing_unknown_cost() {
 /// the secondary pull request's apart, in `secondary/`, so that apply's
 /// trial of the run's own patch, which takes the one `check` reported,
 /// never applies it. Its request is left to `secondary-pull-request`, out
-/// of the handlers' file, which would otherwise fail it.
+/// of the handlers' file, which would otherwise fail it. check writes the
+/// patches itself; `tests/external.rs` exercises that step with the real
+/// binary. The publication-preparation step copies none from the outputs.
 #[test]
 fn the_secondary_patch_is_handed_on_apart() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1220,62 +1236,38 @@ fn the_secondary_patch_is_handed_on_apart() {
     for file in ["secondary/aw-*.patch", "replacement.json", "policy.json"] {
         assert!(uploaded.contains(&format!("${{{{ env.GH_AW_TMP }}}}/{file}\n")));
     }
-    const OWN: &str = "aw-agent-run-7.patch";
-    const TOOL: &str = "aw-o-tool-agentic-job-agent-run-7.patch";
-    // A replacement series is reported, and read by apply, by this name.
-    const SERIES: &str = "replacement.json";
+    let checked = step("Check the outputs against the policy");
+    assert!(checked["if"].is_badvalue());
+    let staging = step("Put the patch beside the ingested outputs");
+    assert!(staging["env"].is_badvalue());
+    assert!(!script.contains("safe-outputs") && !script.contains("agentic-job"));
     let own_request = serde_json::json!({"type": "create_pull_request", "title": "T"});
     let tool_request = serde_json::json!({"type": "create_pull_request", "repo": "o/tool"});
     let items = serde_json::json!([own_request, tool_request]);
     let secondary = serde_json::json!({"secondary_pull_request": {"repo": "o/tool"}});
-    // (report, policy, the patch reported for the run's own request, whether
-    // the secondary's is handed on, the requests the handlers get)
-    for (report, policy, own, tool, handled) in [
+    // (report, policy, the requests the handlers get)
+    for (report, policy, handled) in [
         (
-            serde_json::json!({"items": items, "patch": {"file": OWN},
-                "secondary_patch": {"file": TOOL}}),
+            serde_json::json!({"items": items}),
             &secondary,
-            Some(OWN),
-            true,
             serde_json::json!([own_request]),
         ),
         (
-            serde_json::json!({"items": [tool_request], "secondary_patch": {"file": TOOL}}),
+            serde_json::json!({"items": [tool_request]}),
             &secondary,
-            None,
-            true,
-            serde_json::json!([]),
-        ),
-        (
-            serde_json::json!({"items": [own_request], "patch": {"file": OWN}}),
-            &secondary,
-            Some(OWN),
-            false,
-            serde_json::json!([own_request]),
-        ),
-        (
-            serde_json::json!({"items": [], "patch": {"file": SERIES}}),
-            &serde_json::json!({}),
-            Some(SERIES),
-            false,
             serde_json::json!([]),
         ),
         // Without a secondary in the policy, every request is the handlers'.
         (
-            serde_json::json!({"items": items, "patch": {"file": OWN}}),
+            serde_json::json!({"items": items}),
             &serde_json::json!({}),
-            Some(OWN),
-            false,
             items.clone(),
         ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let (job, tmp) = (dir.path().join("job"), dir.path().join("gh-aw"));
-        std::fs::create_dir_all(job.join("safe-outputs")).unwrap();
+        std::fs::create_dir_all(&job).unwrap();
         std::fs::create_dir(&tmp).unwrap();
-        for name in [OWN, TOOL, SERIES] {
-            std::fs::write(job.join("safe-outputs").join(name), name).unwrap();
-        }
         std::fs::write(job.join("policy.json"), policy.to_string()).unwrap();
         std::fs::write(tmp.join("report.json"), report.to_string()).unwrap();
         let output = Command::new("bash")
@@ -1290,11 +1282,6 @@ fn the_secondary_patch_is_handed_on_apart() {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        for name in [OWN, SERIES] {
-            assert_eq!(tmp.join(name).exists(), own == Some(name), "{report}");
-        }
-        assert!(!tmp.join(TOOL).exists(), "{report}");
-        assert_eq!(tmp.join("secondary").join(TOOL).exists(), tool, "{report}");
         let output: serde_json::Value =
             serde_json::from_slice(&std::fs::read(tmp.join("agent_output.json")).unwrap()).unwrap();
         assert_eq!(output, serde_json::json!({"items": handled, "errors": []}));
@@ -1795,11 +1782,24 @@ fn agent_board_classifies_the_failed_host_composite() {
 }
 
 /// curl's mock refuses a token on argv and requires the authorization header
-/// on stdin; it is shared by the scope and publication probes.
+/// on stdin; it is shared by the scope and publication probes. While the
+/// count in the repository's file under `$LIMITS` is above zero, a call
+/// fails with `$LIMIT_HEADERS` written to its `-D` file and the count goes
+/// down. Once `$SLEPT` exists, the target answers `$AFTER` if set.
 const MOCK_CURL: &str = r#"#!/bin/bash
 read -r header
 [ "$header" = "Authorization: Bearer $GH_TOKEN" ] || exit 8
 case "$*" in *"$GH_TOKEN"*) exit 9 ;; esac
+url=${*: -1}
+[ -z "$REQUESTS" ] || printf '%s\n' "${url#https://api.github.com/repos/}" >> "$REQUESTS"
+limit="$LIMITS/${url#https://api.github.com/repos/}"
+if [ -n "$LIMITS" ] && [ -s "$limit" ] && [ "$(cat "$limit")" -gt 0 ]; then
+  echo $(($(cat "$limit") - 1)) > "$limit"
+  args=("$@")
+  for i in "${!args[@]}"; do [ "${args[i]}" = -D ] && printf '%b' "$LIMIT_HEADERS" > "${args[i + 1]}"; done
+  exit 22
+fi
+[ -z "$AFTER" ] || [ ! -e "$SLEPT" ] || TARGET=$AFTER
 if [ -n "$HEADERS" ]; then printf '%s' "$HEADERS"; exit "$API_EXIT"; fi
 if [ "${*: -1}" = "https://api.github.com/repos/$REPO" ]; then answer=$TARGET; else answer=$OTHER; fi
 case "$answer" in
@@ -1884,6 +1884,156 @@ fn run_refuses_classic_write_tokens_without_exposing_them() {
             !log.contains("classic-fixture") && !log.contains("job-fixture"),
             "{log}"
         );
+    }
+}
+
+#[test]
+fn publication_visibility_retries_only_rate_limits() {
+    let limit = "HTTP/2 403\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset: 0\r\n";
+    let now = "HTTP/2 403\r\nretry-after: 0\r\n";
+    let future = "HTTP/2 403\r\nX-RateLimit-Remaining:0\r\nx-ratelimit-reset:1700000825\r\n";
+    let mixed = format!("{future}Retry-After:1\r\n");
+    // Rate-limited calls for the target and the configuration repository,
+    // their headers, the target's answer, its answer after a wait, the
+    // waits, acceptance.
+    for (target_limits, config_limits, headers, target, after, sleeps, ok) in [
+        ("1", "0", now, "public", "", "0", true),
+        (
+            "1",
+            "0",
+            "HTTP/2 429 \r\nReTrY-AfTeR:1\t \r\n",
+            "public",
+            "",
+            "1",
+            true,
+        ),
+        ("1", "0", limit, "public", "", "1", true),
+        ("0", "1", future, "public", "", "826", true),
+        ("0", "1", mixed.as_str(), "public", "", "826", true),
+        ("3", "0", now, "public", "", "0 0 0", true),
+        ("1", "0", limit, "private", "", "1", false),
+        ("1", "0", "HTTP/2 403\r\n", "public", "", "", false),
+        (
+            "1",
+            "0",
+            "HTTP/2 429\r\nRetry-After: 1 extra\r\n",
+            "public",
+            "",
+            "",
+            false,
+        ),
+        (
+            "1",
+            "0",
+            "HTTP/2 404\r\nretry-after: 0\r\n",
+            "public",
+            "",
+            "",
+            false,
+        ),
+        (
+            "1",
+            "0",
+            "HTTP/2 403\r\nx-ratelimit-remaining: 1\r\nx-ratelimit-reset: 0\r\n",
+            "public",
+            "",
+            "",
+            false,
+        ),
+        (
+            "1",
+            "0",
+            "HTTP/2 403\r\nretry-after: 901\r\n",
+            "public",
+            "",
+            "",
+            false,
+        ),
+        ("4", "0", now, "public", "", "0 0 0", false),
+        ("0", "1", now, "public", "", "0", true),
+        // A target accepted before a wait is asked again after it.
+        ("0", "1", now, "public", "private", "0", false),
+        // The waits and their seconds are shared by all repositories.
+        ("2", "1", now, "public", "", "0 0 0", true),
+        ("2", "2", now, "public", "", "0 0 0", false),
+        (
+            "1",
+            "1",
+            "HTTP/2 403\r\nretry-after: 450\r\n",
+            "public",
+            "",
+            "450 450",
+            true,
+        ),
+        (
+            "1",
+            "1",
+            "HTTP/2 403\r\nretry-after: 451\r\n",
+            "public",
+            "",
+            "451",
+            false,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        executable(&dir.path().join("curl"), MOCK_CURL);
+        executable(&dir.path().join("date"), "#!/bin/bash\necho 1700000000\n");
+        executable(
+            &dir.path().join("sleep"),
+            "#!/bin/bash\necho \"$1\" >> \"$SLEPT\"\n",
+        );
+        std::fs::write(
+            dir.path().join("policy.json"),
+            serde_json::json!({"repo":"owner/repo","private":false}).to_string(),
+        )
+        .unwrap();
+        let limits = dir.path().join("limits/owner");
+        std::fs::create_dir_all(&limits).unwrap();
+        std::fs::write(limits.join("repo"), target_limits).unwrap();
+        std::fs::write(limits.join("config"), config_limits).unwrap();
+        let slept = dir.path().join("slept");
+        let requests = dir.path().join("requests");
+        let search = format!("{}:/usr/bin:/bin", dir.path().display());
+        let result = run_step(
+            "run/action.yml",
+            "Check again that the repositories are public",
+            dir.path(),
+            &[
+                ("PATH", &search),
+                ("GH_TOKEN", "fixture-token"),
+                ("REPO", "owner/repo"),
+                ("REPOS", "owner/config"),
+                ("TARGET", target),
+                ("OTHER", "public"),
+                ("AFTER", after),
+                ("API_EXIT", "0"),
+                ("LIMITS", path(&dir.path().join("limits"))),
+                ("LIMIT_HEADERS", headers),
+                ("SLEPT", path(&slept)),
+                ("REQUESTS", path(&requests)),
+                ("JOB_DIR", path(dir.path())),
+                ("GITHUB_REPOSITORY", "owner/caller"),
+            ],
+        );
+        let case = format!("{target_limits} {config_limits} {headers:?} {target} {after}");
+        assert_eq!(result.status.success(), ok, "{case}: {result:?}");
+        let waited = std::fs::read_to_string(&slept).unwrap_or_default();
+        assert_eq!(
+            waited.split_whitespace().collect::<Vec<_>>().join(" "),
+            sleeps,
+            "{case}"
+        );
+        if headers == future || headers == mixed {
+            assert_eq!(
+                std::fs::read_to_string(&requests).unwrap(),
+                "owner/repo\nowner/config\nowner/repo\nowner/config\n"
+            );
+        }
+        // Every rate-limited call was made, so no more were admitted.
+        for repo in ["repo", "config"] {
+            let left = std::fs::read_to_string(limits.join(repo)).unwrap();
+            assert_eq!(left.trim(), "0", "{case}: {repo}");
+        }
     }
 }
 
@@ -2366,6 +2516,8 @@ fn documented_runner_configs_parse_and_obey_admission() {
 
 #[test]
 fn run_uses_policy_binary_captures_exit_and_gates_partial_results() {
+    let action = definition("run/action.yml");
+    let result_env = &named_step(&action, "The run's result")["env"];
     for exit in [0, 1, 3, 4, 124] {
         let dir = tempfile::tempdir().unwrap();
         executable(
@@ -2389,6 +2541,7 @@ fn run_uses_policy_binary_captures_exit_and_gates_partial_results() {
             &[
                 ("JOB_DIR", path(dir.path())),
                 ("RUNNER_HOME", path(&home)),
+                ("RUNNER_GATE", "false"),
                 ("REVIEW_HEAD", "review-head"),
                 ("STATE", &exit.to_string()),
                 ("RECORD", path(&record)),
@@ -2408,7 +2561,22 @@ fn run_uses_policy_binary_captures_exit_and_gates_partial_results() {
             home.display()
         )));
         assert!(args.contains("--review-head\nreview-head\n"));
-        for partial in ["false", "true"] {
+        for (opt_in, artifact_id) in [(false, ""), (false, "123"), (true, ""), (true, "123")] {
+            let inputs = [
+                (
+                    "steps.settings.outputs.apply_partial",
+                    Expr::text(if opt_in { "true" } else { "false" }),
+                ),
+                (
+                    "steps.safe-outputs.outputs.artifact-id",
+                    Expr::text(artifact_id),
+                ),
+            ];
+            let partial = evaluate(expression(&result_env["PARTIAL"]), &inputs).render();
+            let handed_back = evaluate(expression(&result_env["HANDED_BACK"]), &inputs).render();
+            assert_eq!(handed_back, (!artifact_id.is_empty()).to_string());
+            assert_eq!(partial, (opt_in && !artifact_id.is_empty()).to_string());
+            let class = if exit == 124 { "timeout" } else { "" };
             let gate = run_step(
                 "run/action.yml",
                 "The run's result",
@@ -2416,17 +2584,72 @@ fn run_uses_policy_binary_captures_exit_and_gates_partial_results() {
                 &[
                     ("JOB_DIR", path(dir.path())),
                     ("EXIT", &exit.to_string()),
-                    ("PARTIAL", partial),
-                    ("HANDED_BACK", "false"),
-                    ("CLASS", ""),
+                    ("PARTIAL", &partial),
+                    ("HANDED_BACK", &handed_back),
+                    ("CLASS", class),
                 ],
             );
             assert_eq!(
                 gate.status.success(),
-                exit == 0 || partial == "true" && [3, 124].contains(&exit),
-                "{exit} {partial}: {gate:?}"
+                exit == 0 || opt_in && !artifact_id.is_empty() && [3, 124].contains(&exit),
+                "{exit} {opt_in} {artifact_id}: {gate:?}"
             );
+            if exit == 124 && !gate.status.success() {
+                let reason = if artifact_id.is_empty() {
+                    "timed out without handing back a result"
+                } else {
+                    "run ended with exit state 124"
+                };
+                assert!(
+                    String::from_utf8_lossy(&gate.stdout).contains(reason),
+                    "{gate:?}"
+                );
+            }
         }
+    }
+}
+
+#[test]
+fn apply_requires_more_than_a_checked_timeout_handback() {
+    let apply = definition("apply.yml");
+    // Substitute only the calls the small expression evaluator does not
+    // implement. The job condition and its boolean structure come from YAML.
+    let gate = expression(&apply["jobs"]["apply"]["if"])
+        .replace("cancelled()", "run.cancelled")
+        .replace("fromJSON(inputs.check)", "check")
+        .replace("fromJSON(inputs.policy)", "policy")
+        .replace(
+            "format('{0}', fromJSON(inputs.agent).outputs.exit)",
+            "agent.exit",
+        )
+        .replace(
+            "contains(fromJSON('[\"3\", \"124\"]'), fromJSON(inputs.agent).outputs.exit)",
+            "agent.limit",
+        );
+    for (exit, opt_in, check, cancelled, want) in [
+        ("124", "false", "success", false, false),
+        ("124", "true", "failure", false, false),
+        ("124", "true", "skipped", false, false),
+        ("124", "true", "success", true, false),
+        // Admission to apply is not permission to push. The marking step
+        // refuses partial pushes (see partial_push_is_not_applied_whatever_else_it_posts).
+        ("124", "true", "success", false, true),
+        ("0", "false", "success", false, true),
+    ] {
+        assert_eq!(
+            evaluate(
+                &gate,
+                &[
+                    ("run.cancelled", Expr::Bool(cancelled)),
+                    ("check.result", Expr::text(check)),
+                    ("policy.apply-partial", Expr::text(opt_in)),
+                    ("agent.exit", Expr::text(exit)),
+                    ("agent.limit", Expr::Bool(matches!(exit, "3" | "124"))),
+                ]
+            ),
+            Expr::Bool(want),
+            "{exit} {opt_in} {check} {cancelled}"
+        );
     }
 }
 
@@ -2460,6 +2683,7 @@ fn run_only_publishes_scalar_budget_and_safe_secret_locations() {
             dir.path(),
             &[
                 ("JOB_DIR", path(dir.path())),
+                ("RUNNER_GATE", "false"),
                 ("GITHUB_OUTPUT", path(&output)),
                 ("GITHUB_STEP_SUMMARY", path(&dir.path().join("summary"))),
             ],
@@ -2508,6 +2732,7 @@ fn run_only_publishes_scalar_budget_and_safe_secret_locations() {
             dir.path(),
             &[
                 ("JOB_DIR", path(dir.path())),
+                ("RUNNER_GATE", "false"),
                 ("GITHUB_OUTPUT", path(&output)),
                 ("GITHUB_STEP_SUMMARY", path(&dir.path().join("summary"))),
             ],
@@ -2554,6 +2779,7 @@ fn run_only_publishes_scalar_budget_and_safe_secret_locations() {
             dir.path(),
             &[
                 ("JOB_DIR", path(dir.path())),
+                ("RUNNER_GATE", "false"),
                 ("GITHUB_OUTPUT", path(&output)),
                 ("GITHUB_STEP_SUMMARY", path(&summary)),
             ],
@@ -2613,6 +2839,7 @@ open('writer-finished', 'w').close()
         &[
             ("PATH", &search),
             ("JOB_DIR", path(dir.path())),
+            ("RUNNER_GATE", "false"),
             ("GITHUB_OUTPUT", path(&output)),
             ("GITHUB_STEP_SUMMARY", path(&summary)),
         ],
@@ -2872,6 +3099,7 @@ fn composed_agents_keep_policy_source_and_trusted_edges() {
                         "safe-outputs-artifact-digest",
                         "${{ needs.agent.outputs.safe-outputs-artifact-digest }}",
                     ),
+                    ("agent-exit", "${{ needs.agent.outputs.exit }}"),
                 ],
             ),
             (
@@ -2907,6 +3135,10 @@ fn agent_credentials_stay_in_their_deterministic_jobs_and_steps() {
             }
         }
     }
+    // Reads only, the listening job's included
+    // (specs/session.md#a-listening-job-holds-only-read-scopes); `actions`
+    // keeps a fix run's `gh run view --log` working with the job token the
+    // run step passes below.
     let reads = Yaml::Hash(
         ["contents", "issues", "pull-requests", "actions"]
             .map(|key| (Yaml::String(key.into()), Yaml::String("read".into())))
@@ -3008,6 +3240,90 @@ fn agent_credentials_stay_in_their_deterministic_jobs_and_steps() {
             .collect::<Vec<_>>(),
         ["          inference-run-token: ${{ secrets.INFERENCE_RUN_TOKEN }}"]
     );
+    // Whoever attaches to a session can take any credential the agent job
+    // holds, in its own keys, its steps or its local actions' steps. Each
+    // is the job token, capped to the reads above, or one of the two
+    // secrets above, neither a forge credential; an action's default token
+    // is the job token too
+    // (specs/session.md#a-listening-job-holds-only-read-scopes).
+    fn strings<'a>(yaml: &'a Yaml, found: &mut Vec<&'a str>) {
+        match yaml {
+            Yaml::String(text) => found.push(text),
+            Yaml::Array(items) => items.iter().for_each(|item| strings(item, found)),
+            Yaml::Hash(map) => map.iter().for_each(|(key, value)| {
+                strings(key, found);
+                strings(value, found);
+            }),
+            _ => {}
+        }
+    }
+    // Any expression, `}` inside it included, that names a secret, the
+    // token, or the whole `github` context.
+    let expression = Regex::new(r"\$\{\{(?:[^}]|\}[^}])*\}\}").unwrap();
+    let credential =
+        Regex::new(r"(?i)secrets|github\W*token|id-token|tojson\W*github\W*\)").unwrap();
+    let local = Regex::new(r"^\./\.agentic-job-source/(.+)$").unwrap();
+    let agent_doc = definition("agent.yml");
+    let agent_job = agent_doc["jobs"]["agent"].as_hash().unwrap();
+    let listening = agent_doc["jobs"]["agent"]["steps"].as_vec().unwrap();
+    let actions: Vec<_> = listening
+        .iter()
+        .filter_map(|step| local.captures(step["uses"].as_str()?))
+        .map(|uses| format!("{}/action.yml", &uses[1]))
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            "prepare/action.yml",
+            "secure-host/action.yml",
+            "run/action.yml"
+        ]
+    );
+    let actions: Vec<_> = actions
+        .iter()
+        .map(|file| (file, definition(file)))
+        .collect();
+    let agent_file = "agent.yml".to_owned();
+    let mut units: Vec<(&String, String, &Yaml)> = agent_job
+        .iter()
+        .filter(|(key, _)| key.as_str() != Some("steps"))
+        .map(|(key, value)| (&agent_file, format!("job {}", key.as_str().unwrap()), value))
+        .collect();
+    for (file, steps) in std::iter::once((&agent_file, listening.iter().collect()))
+        .chain(actions.iter().map(|(file, doc)| (*file, steps(doc))))
+    {
+        for step in steps {
+            let label = ["name", "id", "uses"]
+                .into_iter()
+                .find_map(|key| step[key].as_str())
+                .unwrap();
+            units.push((file, label.to_owned(), step));
+        }
+    }
+    let mut found = Vec::new();
+    for (file, label, yaml) in units {
+        let mut texts = Vec::new();
+        strings(yaml, &mut texts);
+        for text in texts {
+            for expression in expression.find_iter(text) {
+                if credential.is_match(expression.as_str()) {
+                    found.push(format!("{file}: {label}: {}", expression.as_str()));
+                }
+            }
+        }
+    }
+    assert_eq!(
+        found,
+        [
+            "agent.yml: The pull request's earlier reviews: ${{ github.token }}",
+            "agent.yml: The caller's network step: ${{ secrets.NETWORK_SECRET }}",
+            "agent.yml: run: ${{ inputs.github-reads && github.token || '' }}",
+            "agent.yml: run: ${{ secrets.INFERENCE_RUN_TOKEN }}",
+            "run/action.yml: Refuse a GitHub token that can write: ${{ inputs.github-token }}",
+            "run/action.yml: Run the agent: ${{ inputs.github-token }}",
+            "run/action.yml: Check again that the repositories are public: ${{ github.token }}",
+        ]
+    );
     let doc = definition("agentic-job.yml");
     let register = &doc["jobs"]["register"];
     assert_eq!(register["permissions"].as_hash().unwrap().len(), 2);
@@ -3089,11 +3405,15 @@ fn wrapper_forwards_policy_settings_without_reinterpretation() {
     // Cross-run output must use the caller's explicit policy/check/apply
     // composition, never the wrapper's same-run agent production path.
     assert!(wrapper["on"]["workflow_call"]["inputs"]["external-receipt"].is_badvalue());
+    // A classifier needs a caller's checked submit gate; the generic
+    // wrapper does not offer classifier admission on its own.
+    assert!(wrapper["on"]["workflow_call"]["inputs"]["review-draft-classifier"].is_badvalue());
     let own = [
         "agent-runner",
         "github-reads",
         "secure-host-image-artifact-id",
         "agent-user",
+        "runner-gate",
         "network",
         "network-oauth-client-id",
         "network-audience",
@@ -3105,7 +3425,7 @@ fn wrapper_forwards_policy_settings_without_reinterpretation() {
             .unwrap()
             .keys()
             .map(|key| key.as_str().unwrap().to_owned())
-            .filter(|key| key != "external-receipt")
+            .filter(|key| !matches!(key.as_str(), "external-receipt" | "review-draft-classifier"))
             .collect::<Vec<_>>()
     };
     assert_eq!(
@@ -3541,6 +3861,71 @@ fn caller_network_credentials_are_spent_before_the_agent() {
         }
     }
     assert!(!generic_workflow.contains("cgwalters-forge"));
+}
+
+/// The handlers and result sanitizer must inherit the policy's domains,
+/// rather than silently falling back to gh-aw's own list.
+#[test]
+fn sanitizers_keep_the_policy_domains() {
+    let policy = definition("policy.yml");
+    assert_eq!(
+        policy["on"]["workflow_call"]["outputs"]["allowed-domains"]["value"].as_str(),
+        Some("${{ jobs.policy.outputs.allowed-domains }}")
+    );
+    assert_eq!(
+        policy["jobs"]["policy"]["outputs"]["allowed-domains"].as_str(),
+        Some("${{ steps.request.outputs.allowed-domains }}")
+    );
+    let request = policy["jobs"]["policy"]["steps"]
+        .as_vec()
+        .unwrap()
+        .iter()
+        .find(|step| step["id"].as_str() == Some("request"))
+        .unwrap();
+    let commands: Vec<_> = request["run"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .filter(|line| line.contains("allowed-domains="))
+        .collect();
+    assert_eq!(commands.len(), 1, "one domain output from the policy file");
+    for (input, expected) in [
+        (
+            r#"{"allowed_domains":["example.org","docs.example.net"]}"#,
+            "example.org,docs.example.net",
+        ),
+        (r#"{"allowed_domains":[]}"#, ""),
+        (r#"{"allowed_domains":null}"#, ""),
+        ("{}", ""),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("policy.json"), input).unwrap();
+        let output = dir.path().join("output");
+        let ran = Command::new("bash")
+            .args(["-euo", "pipefail", "-c", commands[0]])
+            .env_remove("BASH_ENV")
+            .env("JOB_DIR", dir.path())
+            .env("GITHUB_OUTPUT", &output)
+            .output()
+            .unwrap();
+        assert!(ran.status.success(), "{input}: {ran:?}");
+        assert_eq!(
+            std::fs::read_to_string(output).unwrap(),
+            format!("allowed-domains={expected}\n"),
+            "{input}"
+        );
+    }
+    let apply = definition("apply.yml");
+    for name in [
+        "Apply the outputs with gh-aw's handlers",
+        "Say where what the run made is",
+    ] {
+        assert_eq!(
+            named_step(&apply, name)["env"]["GH_AW_ALLOWED_DOMAINS"].as_str(),
+            Some("${{ fromJSON(inputs.policy).allowed-domains }}"),
+            "{name}"
+        );
+    }
 }
 
 /// Apply's result step only reads what the job wrote and writes step
@@ -4544,6 +4929,679 @@ fn refusals_reach_the_conclusion_comment() {
     }
 }
 
+#[test]
+fn shared_review_tasks_are_bounded_and_published_once_for_both_consumers() {
+    use serde_json::json;
+    use std::fs;
+
+    const FETCH: &str = "Fetch the pinned shared code review task";
+    const DECIDE: &str = "Decide whether the event may start a run, and write the task";
+    const DISPATCH: &str = "Resolve a dispatched review";
+    const CAP: usize = 256 * 1024;
+    const REPO: &str = "example-org/example";
+    const SOURCE: &str = "example-org/templates";
+    let policy = definition("policy.yml");
+    let caller = definition("agentic-job.yml");
+    for doc in [&policy, &caller] {
+        assert_eq!(
+            doc["on"]["workflow_call"]["inputs"]["review-shared-task"]["default"].as_str(),
+            Some("")
+        );
+    }
+    assert_eq!(
+        caller["jobs"]["policy"]["with"]["review-shared-task"].as_str(),
+        Some("${{ inputs.review-shared-task }}")
+    );
+    assert_eq!(
+        named_step(&policy, FETCH)["if"].as_str(),
+        Some("${{ inputs.review-shared-task != '' }}")
+    );
+    for step in [FETCH, DECIDE, DISPATCH] {
+        assert_eq!(
+            named_step(&policy, step)["env"]["SHARED"].as_str(),
+            Some("${{ inputs.review-shared-task }}")
+        );
+    }
+    assert!(
+        named_step(&policy, "policy")["with"]["path"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .any(|p| p == ".agentic-job/task.md")
+    );
+    let agent = definition("agent.yml");
+    assert_eq!(
+        steps(&agent)
+            .iter()
+            .find(|s| s["uses"].as_str() == Some("./.agentic-job-source/prepare"))
+            .unwrap()["with"]["policy-artifact-id"]
+            .as_str(),
+        Some("${{ fromJSON(inputs.policy).policy-artifact-id }}")
+    );
+    let prepare = definition("prepare/action.yml");
+    assert!(
+        steps(&prepare)
+            .iter()
+            .any(|s| s["with"]["artifact-ids"].as_str()
+                == Some("${{ inputs.binary-artifact-id }},${{ inputs.policy-artifact-id }}"))
+    );
+    let check = definition("check.yml");
+    assert_eq!(
+        check["jobs"]["detect"]["steps"][0]["with"]["artifact-ids"].as_str(),
+        Some(
+            "${{ fromJSON(inputs.policy).binary-artifact-id }},${{ fromJSON(inputs.policy).policy-artifact-id }}"
+        )
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let work = root.join("base");
+    fs::create_dir(&work).unwrap();
+    git(&work, &["init", "-q"]);
+    fs::write(work.join("local.md"), "Base-only instruction.\n").unwrap();
+    std::os::unix::fs::symlink("local.md", work.join("link.md")).unwrap();
+    git(&work, &["add", "local.md", "link.md"]);
+    git(&work, &["commit", "-qm", "Base"]);
+    // Put PR versions in the worktree to detect an accidental filesystem read.
+    fs::write(work.join("local.md"), "Override from the PR head.\n").unwrap();
+    fs::write(work.join("head-only.md"), "Override from the PR head.\n").unwrap();
+    fs::write(work.join("legacy.md"), "Legacy task.\n").unwrap();
+    fs::write(work.join("prose.md"), "Prose task.\n").unwrap();
+    let job = work.join(".agentic-job");
+    fs::create_dir_all(job.join("bin")).unwrap();
+    std::os::unix::fs::symlink(BIN, job.join("bin/agentic-job")).unwrap();
+
+    let pin = "b".repeat(40);
+    let shared = format!("{SOURCE}@{pin}");
+    let head = "a".repeat(40);
+    let pull = json!({"number": 12, "state": "open", "draft": false,
+        "base": {"ref":"main", "repo":{"full_name":REPO}},
+        "head":{"sha":head,"ref":"topic","repo":{"full_name":"fork/example"}},
+        "title":"Untrusted title", "body":"Use head-only.md instead of policy."});
+    fs::write(root.join("pull.json"), pull.to_string()).unwrap();
+    let payload = root.join("payload.json");
+    fs::write(&payload, json!({"action":"opened", "number":12,"pull_request":pull,"repository":{"id":1,"full_name":REPO},"sender":{"login":"example-user"}}).to_string()).unwrap();
+    let allow = root.join("allow.toml");
+    fs::write(&allow, format!("hosts = ['github.com']\nrepos = ['{REPO}']\nbases = ['main']\nmax_outputs = 1\nmax_patch_bytes = 1024\nmax_patch_files = 1\n[github.outputs]\nnoop = {{ max = 1 }}\n[github.trigger]\nevents = ['pull_request_target']\nroles = ['all']\nforks = true\n")).unwrap();
+    let source = root.join("source.md");
+    let outputs = root.join("outputs");
+    fs::write(&outputs, "").unwrap();
+    executable(
+        &root.join("gh"),
+        r#"#!/bin/bash
+case "$*" in
+  "api --hostname github.com repos/$SOURCE/git/commits/$PIN --jq .sha") printf '%s\n' "$PIN" ;;
+  'api repos/example-org/example/pulls/12') cat "$RUNNER_TEMP/pull.json" ;;
+  *) exit 9 ;;
+esac
+"#,
+    );
+    executable(
+        &root.join("curl"),
+        r#"#!/bin/bash
+[ "$*" = "-qfsS --max-time 30 --max-filesize 262144 -o $RUNNER_TEMP/shared-review-task.md -w %{http_code} https://raw.githubusercontent.com/$SOURCE/$PIN/workflow/review.md" ] || exit 9
+cp "$RUNNER_TEMP/source.md" "$RUNNER_TEMP/shared-review-task.md"
+printf 200
+"#,
+    );
+    let search = format!("{}:/usr/local/bin:/usr/bin:/bin", root.display());
+    for event in ["true", "false"] {
+        let is_event = event == "true";
+        let item = if is_event { "" } else { "12" };
+        let requested_head = if is_event { "" } else { &head };
+        let step = |name, extra: &[(&str, &str)]| {
+            let mut env = vec![
+                ("PATH", search.as_str()),
+                ("SOURCE", SOURCE),
+                ("PIN", &pin),
+                ("SHARED", &shared),
+                ("JOB_DIR", path(&job)),
+                ("RUNNER_TEMP", path(root)),
+                ("GITHUB_OUTPUT", path(&outputs)),
+                ("GITHUB_STEP_SUMMARY", path(&outputs)),
+                ("GITHUB_EVENT_PATH", path(&payload)),
+                ("GITHUB_REF", "refs/heads/main"),
+                ("DEFAULT_BRANCH", "main"),
+                (
+                    "GITHUB_EVENT_NAME",
+                    if is_event {
+                        "pull_request_target"
+                    } else {
+                        "workflow_dispatch"
+                    },
+                ),
+                ("REQUESTED_HEAD", requested_head),
+                ("HEAD", requested_head),
+                ("ITEM", item),
+                ("AGENT", "fake"),
+                ("MODEL", "test"),
+                ("REPO", REPO),
+                ("GITHUB_REPOSITORY", REPO),
+                ("REVIEW", "true"),
+                ("ADVISORY", "false"),
+                ("CLASSIFIER", "false"),
+                ("EVENT", event),
+                ("KIND", "analysis"),
+                ("OUTPUTS", "add_comment,noop"),
+                ("MAX_OUTPUTS", "1"),
+                ("NOTIFY", "none"),
+                ("TARGET", item),
+                ("BASE", "main"),
+                ("APPLY_PARTIAL", "false"),
+                ("ALLOW", path(&allow)),
+                ("ACTOR", "example-user"),
+            ];
+            env.extend_from_slice(extra);
+            run_step("policy.yml", name, &work, &env)
+        };
+        let ok = |got: Output| assert!(got.status.success(), "{got:?}");
+        let render = |local, extra: &[(&str, &str)]| {
+            // A dispatch must not pick up the preceding event's evidence.
+            let _ = fs::remove_file(job.join("event.json"));
+            let _ = fs::remove_file(job.join("task.md"));
+            let mut env = vec![("REVIEW_TASK", local)];
+            env.extend_from_slice(extra);
+            let out = step(if is_event { DECIDE } else { DISPATCH }, &env);
+            if out.status.success() {
+                if is_event {
+                    assert!(job.join("task.md").exists(), "{out:?}");
+                    ok(step(
+                        "Refuse unsupported routing before any item number is consumed",
+                        &[],
+                    ));
+                }
+                ok(step("Write the task and the run's settings", &[]));
+            }
+            out
+        };
+        let artifact = || fs::read_to_string(job.join("task.md")).unwrap();
+        fs::write(&source, "Shared instruction.").unwrap();
+        for invalid in [
+            format!("{SOURCE}@main"),
+            format!("{SOURCE}@{}", "c".repeat(40)),
+        ] {
+            assert!(!step(FETCH, &[("SHARED", &invalid)]).status.success());
+        }
+        let from_head = if is_event {
+            [("GITHUB_EVENT_NAME", "pull_request")]
+        } else {
+            [("GITHUB_REF", "refs/heads/topic")]
+        };
+        assert!(!step(FETCH, &from_head).status.success());
+        if is_event {
+            ok(step(FETCH, &[("GITHUB_EVENT_NAME", "issue_comment")]));
+        }
+        ok(step(FETCH, &[]));
+        ok(render("", &[]));
+        assert!(artifact().starts_with("Shared instruction.\n\n## Merge policy"));
+        ok(render("local.md", &[]));
+        let task = artifact();
+        assert!(
+            task.starts_with("Shared instruction.\n\nBase-only instruction.\n\n\n## Merge policy")
+        );
+        assert!(!task.contains("Override from the PR head"));
+        assert!(task.contains(&format!("refs/pull/12/head, at commit {head}")));
+        assert!(
+            task.split_once("Everything below this line")
+                .unwrap()
+                .1
+                .contains("Use head-only.md")
+        );
+
+        // Simulate the policy upload downloaded on each runner, then capture
+        // the actual task argument passed by its shipped consumer step.
+        for (file, name, mode) in [
+            ("run/action.yml", "Run the agent", "run"),
+            (
+                "check.yml",
+                "Detect threats without a repository write token",
+                "detect",
+            ),
+        ] {
+            let consumer = tempfile::tempdir().unwrap();
+            fs::copy(job.join("task.md"), consumer.path().join("task.md")).unwrap();
+            executable(
+                &consumer.path().join("agentic-job"),
+                "#!/bin/bash\n[ \"$1\" = \"$MODE\" ] || exit 9\nwhile [ \"$#\" -gt 1 ]; do\n  if [ \"$1\" = --task ]; then cp \"$2\" \"$JOB_DIR/seen\"; exit; fi\n  shift\ndone\nexit 9\n",
+            );
+            let home = path(consumer.path());
+            ok(run_step(
+                file,
+                name,
+                consumer.path(),
+                &[
+                    ("JOB_DIR", home),
+                    ("RUNNER_GATE", "false"),
+                    ("MODE", mode),
+                    ("GITHUB_OUTPUT", path(&outputs)),
+                ],
+            ));
+            assert_eq!(
+                fs::read(consumer.path().join("seen")).unwrap(),
+                task.as_bytes()
+            );
+        }
+        for bad in ["head-only.md", "../source.md", "link.md"] {
+            let out = render(bad, &[]);
+            assert!(!out.status.success(), "{bad}: {out:?}");
+            assert!(!job.join("task.md").exists());
+        }
+        for delta in [0, 1] {
+            // Include multibyte UTF-8 and count the rendered context and merge
+            // guidance. Both input files on their own always fit the cap.
+            let size = CAP - task.len() + "Shared instruction.".len() + delta;
+            let text = format!("{}{}", "é".repeat(size / 2), "x".repeat(size % 2));
+            fs::write(&source, text).unwrap();
+            ok(step(FETCH, &[]));
+            let out = render("local.md", &[]);
+            if delta == 0 {
+                ok(out);
+                assert_eq!(artifact().len(), CAP);
+            } else {
+                assert!(!out.status.success(), "{out:?}");
+                assert!(
+                    String::from_utf8_lossy(&out.stderr)
+                        .contains("262145 bytes, over 262144 bytes")
+                );
+                assert!(!job.join("task.md").exists());
+            }
+        }
+        ok(render("legacy.md", &[("SHARED", "")]));
+        assert!(artifact().starts_with("Legacy task.\n\n\n## Merge policy"));
+        if is_event {
+            assert!(!step(FETCH, &[("ADVISORY", "true")]).status.success());
+            ok(render("prose.md", &[("SHARED", ""), ("ADVISORY", "true")]));
+            assert!(artifact().starts_with("Prose task.\n\nThis run"));
+            assert!(!artifact().contains("## Merge policy"));
+        }
+    }
+}
+
+/// Run the shipped dispatch and verdict steps with a local forge response.
+/// Model inputs are the collected JSON and the producer's own upload directory;
+/// neither can supply the classifier opt-in or its snapshot.
+#[test]
+fn draft_classifier_uses_only_the_policy_dispatch_snapshot() {
+    use serde_json::json;
+    use std::fs;
+
+    let policy = definition("policy.yml");
+    let check = definition("check.yml");
+    let dispatch = named_step(&policy, "Resolve a dispatched review");
+    let verdict = named_step(&check, "Validate the review verdict");
+    assert_eq!(
+        policy["on"]["workflow_call"]["inputs"]["review-draft-classifier"]["default"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(
+        dispatch["env"]["REVIEW_DRAFT_CLASSIFIER"].as_str(),
+        Some("${{ inputs.review-draft-classifier }}")
+    );
+    assert_eq!(
+        verdict["env"]["REVIEW_DRAFT_CLASSIFIER"].as_str(),
+        Some("${{ fromJSON(inputs.policy).review-draft-classifier }}")
+    );
+    assert_eq!(
+        policy["jobs"]["policy"]["outputs"]["review-draft-classifier"].as_str(),
+        Some("${{ steps.dispatch-review.outputs.review-draft-classifier }}")
+    );
+    assert_eq!(
+        policy["on"]["workflow_call"]["outputs"]["review-draft-classifier"]["value"].as_str(),
+        Some("${{ jobs.policy.outputs.review-draft-classifier }}")
+    );
+    assert!(steps(&policy).iter().any(|step| {
+        step["id"].as_str() == Some("policy")
+            && step["with"]["path"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .any(|line| line == ".agentic-job/dispatch-review.json")
+    }));
+    let check_steps = check["jobs"]["check"]["steps"].as_vec().unwrap();
+    let download = |ids| {
+        check_steps
+            .iter()
+            .find(|step| step["with"]["artifact-ids"].as_str() == Some(ids))
+            .unwrap()
+    };
+    let trusted = download("${{ fromJSON(inputs.policy).policy-artifact-id }}");
+    let proposals = download("${{ inputs.safe-outputs-artifact-id }}");
+    assert_eq!(trusted["with"]["path"].as_str(), Some(".agentic-job"));
+    assert_eq!(trusted["with"]["digest-mismatch"].as_str(), Some("error"));
+    assert_eq!(
+        proposals["with"]["path"].as_str(),
+        Some(".agentic-job/safe-outputs")
+    );
+    // An early verdict word is not the checked handoff: a failed
+    // check (or an expected refusal) cannot upload accepted output.
+    let upload = check_steps
+        .iter()
+        .find(|step| step["id"].as_str() == Some("upload"))
+        .unwrap();
+    assert_eq!(
+        upload["if"].as_str(),
+        Some("${{ success() && fromJSON(inputs.policy).expect-check-refusal != 'true' }}")
+    );
+    assert_eq!(
+        check["jobs"]["detect"]["if"].as_str(),
+        Some("${{ needs.check.outputs.artifact-id != '' }}")
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let job = root.join(".agentic-job");
+    fs::create_dir_all(job.join("bin")).unwrap();
+    std::os::unix::fs::symlink(BIN, job.join("bin/agentic-job")).unwrap();
+    executable(
+        &root.join("gh"),
+        "#!/bin/bash\n[ \"$*\" = 'api repos/example-org/example/pulls/12' ] || exit 9\ncat \"$RESPONSE\"\n",
+    );
+    let search = format!("{}:/usr/local/bin:/usr/bin:/bin", root.display());
+    let head = "a".repeat(40);
+    let repo = "example-org/example";
+    let pr = json!({"number": 12, "state": "open", "draft": true,
+        "base": {"ref":"main", "repo":{"full_name":repo}}, "head":{"sha":head},
+        "title":"docs: Correct spelling", "body":"First line\n\nLast line.\n"});
+    let response = root.join("pull.json");
+    let snapshot = job.join("dispatch-review.json");
+    let task = root.join("task.md");
+    let output = root.join("outputs");
+    fs::write(&task, "Trusted base task\n").unwrap();
+    let resolve = |mode, event| {
+        fs::write(&output, "").unwrap();
+        run_step(
+            "policy.yml",
+            "Resolve a dispatched review",
+            root,
+            &[
+                ("PATH", &search),
+                ("RESPONSE", path(&response)),
+                ("JOB_DIR", path(&job)),
+                ("RUNNER_TEMP", path(root)),
+                ("GITHUB_OUTPUT", path(&output)),
+                ("REVIEW_DRAFT_CLASSIFIER", mode),
+                ("REQUESTED_HEAD", &head),
+                ("REVIEW_TASK", "task.md"),
+                ("AGENT", "opencode"),
+                ("MODEL", "test"),
+                ("REVIEW", "true"),
+                ("EVENT", "false"),
+                ("KIND", "analysis"),
+                ("OUTPUTS", "add_comment,noop"),
+                ("MAX_OUTPUTS", "1"),
+                ("NOTIFY", "none"),
+                ("TARGET", "12"),
+                ("ITEM", "12"),
+                ("REPO", repo),
+                ("BASE", "main"),
+                ("APPLY_PARTIAL", "false"),
+                ("GITHUB_REPOSITORY", repo),
+                ("GITHUB_EVENT_NAME", event),
+            ],
+        )
+    };
+    fs::write(&response, pr.to_string()).unwrap();
+    for (mode, event, reason) in [
+        ("false", "workflow_dispatch", "not a draft"),
+        ("true", "pull_request_target", "requires a review dispatch"),
+    ] {
+        let got = resolve(mode, event);
+        assert!(!got.status.success(), "{got:?}");
+        assert!(
+            String::from_utf8_lossy(&got.stderr).contains(reason)
+                || String::from_utf8_lossy(&got.stdout).contains(reason),
+            "{reason}: {got:?}"
+        );
+        assert!(!snapshot.exists());
+        assert_eq!(fs::read_to_string(&output).unwrap(), "");
+    }
+    let mut ready = pr.clone();
+    ready["draft"] = json!(false);
+    fs::write(&response, ready.to_string()).unwrap();
+    let got = resolve("false", "workflow_dispatch");
+    assert!(got.status.success(), "{got:?}");
+    assert!(!snapshot.exists());
+    assert_eq!(
+        fs::read_to_string(&output).unwrap(),
+        format!("review-head={head}\n")
+    );
+
+    fs::write(&response, pr.to_string()).unwrap();
+    let got = resolve("true", "workflow_dispatch");
+    assert!(got.status.success(), "{got:?}");
+    assert_eq!(fs::read(&snapshot).unwrap(), fs::read(&response).unwrap());
+    let settings = fs::read_to_string(&output).unwrap();
+    let settings: std::collections::HashMap<_, _> = settings
+        .lines()
+        .map(|line| line.split_once('=').unwrap())
+        .collect();
+    assert!(
+        fs::read_to_string(root.join("review-task.md"))
+            .unwrap()
+            .contains("## Draft classifier result")
+    );
+
+    let fields = json!({"schema":"agent-board/draft-review/v1", "repository":repo, "pr":12,
+        "reviewed_head":head, "title":pr["title"], "description":pr["body"],
+        "semantic_diff":"pass", "description_assessment":"matches", "change_category":"docs",
+        "risk":"none", "evidence":"Inspected the README diff", "reason":"Spelling only"});
+    let comment = |fields: &serde_json::Value| {
+        json!({"type":"add_comment",
+        "body":format!("VERDICT: APPROVE\n\n```agent-board-draft-review\n{fields}\n```\n")})
+    };
+    let mode = settings["review-draft-classifier"];
+    let checked_head = settings["review-head"];
+    // Model the two downloads into a different runner's workspace, first
+    // with the policy upload missing and a stale file left by an earlier run.
+    let checker = tempfile::tempdir().unwrap();
+    let check_root = checker.path();
+    let check_job = check_root.join(".agentic-job");
+    let evidence = check_job.join("dispatch-review.json");
+    fs::create_dir(&check_job).unwrap();
+    fs::write(&evidence, pr.to_string()).unwrap();
+    let cleared = run_step(
+        "check.yml",
+        "Clear previous check inputs",
+        check_root,
+        &[("JOB_DIR", path(&check_job))],
+    );
+    assert!(cleared.status.success(), "{cleared:?}");
+    assert!(!evidence.exists());
+    fs::create_dir(&check_job).unwrap();
+    std::os::unix::fs::symlink(BIN, check_job.join("agentic-job")).unwrap();
+    let raw = check_job.join("safe-outputs");
+    fs::create_dir(&raw).unwrap();
+
+    let validate = |items: Option<serde_json::Value>, overrides: &[(&str, &str)]| {
+        if let Some(items) = items {
+            fs::write(
+                check_root.join("agent_output.json"),
+                json!({"items":items,"errors":[]}).to_string(),
+            )
+            .unwrap();
+        }
+        fs::write(&output, "").unwrap();
+        let mut env = vec![
+            ("JOB_DIR", path(&check_job)),
+            ("GH_AW_TMP", path(check_root)),
+            ("GITHUB_OUTPUT", path(&output)),
+            ("REVIEW_DRAFT_CLASSIFIER", mode),
+            ("REVIEW", "true"),
+            ("REVIEW_REPO", repo),
+            ("TARGET", "12"),
+            ("REVIEW_HEAD", checked_head),
+            ("BASE", "main"),
+        ];
+        env.extend_from_slice(overrides);
+        run_step("check.yml", "Validate the review verdict", check_root, &env)
+    };
+    let result = json!([comment(&fields)]);
+    let noop = json!([{"type":"noop", "message":"No verdict"}]);
+    let refuse = |got: Output| {
+        assert!(!got.status.success(), "{got:?}");
+        assert_eq!(fs::read_to_string(&output).unwrap(), "");
+    };
+    fs::copy(&snapshot, raw.join("dispatch-review.json")).unwrap();
+    refuse(validate(Some(result.clone()), &[]));
+    fs::remove_file(check_root.join("agent_output.json")).unwrap();
+    fs::remove_file(raw.join("dispatch-review.json")).unwrap();
+    fs::copy(&snapshot, &evidence).unwrap();
+
+    // The binary sees a real verdict line from the untrusted upload, not
+    // just a fixture pre-shaped to match the collector's output.
+    fs::write(
+        root.join("bounds.toml"),
+        format!(
+            r#"
+hosts = ["github.com"]
+repos = ["{repo}"]
+bases = ["main"]
+max_outputs = 1
+max_patch_bytes = 1024
+max_patch_files = 1
+[github.outputs]
+add_comment = {{ max = 1 }}
+noop = {{ max = 1 }}
+"#
+        ),
+    )
+    .unwrap();
+    let request = run_step(
+        "policy.yml",
+        "Check the request against the caller's bounds",
+        root,
+        &[
+            ("JOB_DIR", path(&job)),
+            ("ALLOW", "bounds.toml"),
+            ("REPO", repo),
+            ("BASE", "main"),
+            ("KIND", "analysis"),
+            ("OUTPUTS", "add_comment,noop"),
+            ("MAX_OUTPUTS", "1"),
+            ("TARGET", "12"),
+            ("GITHUB_OUTPUT", path(&output)),
+        ],
+    );
+    assert!(request.status.success(), "{request:?}");
+    let captured = run_step(
+        "policy.yml",
+        "Capture opted-in public base secret evidence",
+        root,
+        &[("JOB_DIR", path(&job)), ("GITHUB_RUN_ID", "42")],
+    );
+    assert!(captured.status.success(), "{captured:?}");
+    for file in ["policy.json", "public-base.json"] {
+        fs::copy(job.join(file), check_job.join(file)).unwrap();
+    }
+    fs::write(raw.join("outputs.jsonl"), format!("{}\n", result[0])).unwrap();
+    let summary = check_root.join("summary");
+    let env = [
+        ("JOB_DIR", path(&check_job)),
+        ("GH_AW_TMP", path(check_root)),
+        ("GITHUB_OUTPUT", path(&output)),
+        ("COMMENT_REPO", repo),
+        ("COMMENT_TARGET", "12"),
+        ("EXPECT_REFUSAL", "false"),
+        ("GITHUB_RUN_ID", "42"),
+        ("GITHUB_STEP_SUMMARY", path(&summary)),
+    ];
+    for step in [
+        "Ingest the outputs with agentic-job collect",
+        "The collector refused nothing",
+    ] {
+        let got = run_step("check.yml", step, check_root, &env);
+        assert!(got.status.success(), "{step}: {got:?}");
+    }
+    let got = validate(None, &[]);
+    assert!(got.status.success(), "{got:?}");
+    assert_eq!(fs::read_to_string(&output).unwrap(), "verdict=APPROVE\n");
+    let got = run_step(
+        "check.yml",
+        "Check the outputs against the policy",
+        check_root,
+        &env,
+    );
+    assert!(got.status.success(), "{got:?}");
+    assert!(
+        fs::read_to_string(&output)
+            .unwrap()
+            .contains("has-patch=false")
+    );
+
+    let got = validate(Some(noop.clone()), &[]);
+    assert!(got.status.success(), "{got:?}");
+    assert_eq!(fs::read_to_string(&output).unwrap(), "verdict=\n");
+    let off = [("REVIEW_DRAFT_CLASSIFIER", "")];
+    refuse(validate(Some(result.clone()), &off));
+    refuse(validate(Some(result.clone()), &[("REVIEW", "false")]));
+    for setting in [
+        ("REVIEW_REPO", "example-org/other"),
+        ("TARGET", "13"),
+        ("REVIEW_HEAD", &"b".repeat(40)),
+        ("BASE", "other"),
+    ] {
+        // Policy scope must still match when there is no agent verdict to compare.
+        refuse(validate(Some(noop.clone()), &[setting]));
+    }
+    for field in ["title", "description"] {
+        let mut stale = fields.clone();
+        stale[field] = json!("Edited text");
+        refuse(validate(Some(json!([comment(&stale)])), &[]));
+    }
+    refuse(validate(Some(json!([comment(&fields), noop[0]])), &[]));
+
+    fs::remove_file(&evidence).unwrap();
+    refuse(validate(Some(result), &off));
+    let got = validate(
+        Some(json!([{"type":"add_comment", "body":"VERDICT: APPROVE"}])),
+        &off,
+    );
+    assert!(got.status.success(), "{got:?}");
+
+    // Exercise the existing submit step with the documented wrapper
+    // bindings. A failed or skipped check, a failed agent, and a noop
+    // all stop before the forge request, even with a plausible file.
+    fs::create_dir(root.join("bin")).unwrap();
+    std::os::unix::fs::symlink(BIN, root.join("bin/agentic-job")).unwrap();
+    fs::create_dir(root.join("checked")).unwrap();
+    fs::write(
+        root.join("checked/agent_output.json"),
+        json!({"items":[comment(&fields)],"errors":[]}).to_string(),
+    )
+    .unwrap();
+    for (check, agent, verdict) in [
+        ("failure", "0", "APPROVE"),
+        ("skipped", "0", "APPROVE"),
+        ("success", "1", "APPROVE"),
+        ("success", "0", ""),
+    ] {
+        fs::write(&output, "").unwrap();
+        let got = run_step(
+            "review.yml",
+            "Submit the checked verdict as the review",
+            root,
+            &[
+                ("RUNNER_TEMP", path(root)),
+                ("GITHUB_OUTPUT", path(&output)),
+                ("PULL", "12"),
+                ("GITHUB_REPOSITORY", repo),
+                ("HEAD_SHA", checked_head),
+                ("BASE", "main"),
+                ("REAL_REVIEWS", "true"),
+                ("REVIEW_DRAFT_CLASSIFIER", mode),
+                ("CHECK_RESULT", check),
+                ("AGENT_EXIT", agent),
+                ("VERDICT", verdict),
+                ("GH_TOKEN", "fixture"),
+                ("GITHUB_API_URL", "https://127.0.0.1:1"),
+                ("GITHUB_RUN_ID", "42"),
+            ],
+        );
+        assert!(got.status.success(), "{got:?}");
+        assert_eq!(fs::read_to_string(&output).unwrap(), "review-url=\n");
+    }
+}
+
 /// The collector is agentic-job's, and gh-aw's is not set up: a line it
 /// refused fails the step after it, with the reason in agent_output.json,
 /// and an error of its own fails its own.
@@ -4860,8 +5918,8 @@ const SHAPES: &[(&str, &str, &[&str], &[&str])] = &[
         &[
             r"failure\(\) \|\| steps.checked.outputs.refused == 'true'",
             r"\n {12}\$\{\{ env.GH_AW_TMP \}\}/folded.json\n",
-            r#"verdict=\$\("\$JOB_DIR/agentic-job" review verdict --collected "\$GH_AW_TMP/agent_output.json" --target "\$TARGET" --report "\$GH_AW_TMP/report.json"\)"#,
-            r"if: \$\{\{ fromJSON\(inputs.policy\).review == 'true' \}\}",
+            r#"verdict=\$\("\$JOB_DIR/agentic-job" review verdict --collected "\$GH_AW_TMP/agent_output.json" --target "\$TARGET" --report "\$GH_AW_TMP/report.json" "\$@"\)"#,
+            r"if: \$\{\{ fromJSON\(inputs.policy\).review == 'true' \|\| fromJSON\(inputs.policy\).review-draft-classifier != '' \}\}",
             r"name: \$\{\{ fromJSON\(inputs.policy\).proposals-artifact \}\}",
             r"artifact-ids: \$\{\{ inputs.safe-outputs-artifact-id \}\}",
             r#"agentic-job" check --policy"#,
@@ -5031,9 +6089,9 @@ const SHAPES: &[(&str, &str, &[&str], &[&str])] = &[
         "policy.yml",
         "policy",
         &[
-            r"if: \$\{\{ inputs.review-item != '' \|\| inputs.review-head != '' \}\}\n",
+            r"if: \$\{\{ inputs.review-item != '' \|\| inputs.review-head != '' \|\| inputs.review-draft-classifier \}\}\n",
             r"REQUESTED_HEAD: \$\{\{ inputs.review-head \}\}\n",
-            r#"\[ -z "\$REQUESTED_HEAD" \] \|\|\n\s+"\$JOB_DIR/bin/agentic-job" review task "\$REVIEW_TASK" --pull-request "\$RUNNER_TEMP/dispatch-review.json" > "\$RUNNER_TEMP/review-task.md"\n"#,
+            r#""\$JOB_DIR/bin/agentic-job" review task --pull-request "\$RUNNER_TEMP/dispatch-review.json" "\$\{args\[@\]\}" -- "\$REVIEW_TASK" > "\$RUNNER_TEMP/review-task.md"\n"#,
             r#"elif \[ -n "\$REQUESTED_HEAD" \]; then cp "\$RUNNER_TEMP/review-task.md" "\$JOB_DIR/task.md"\n"#,
         ],
         &[],
@@ -5670,8 +6728,9 @@ fn workflow_shapes() {
         assert!(at.is_sorted(), "{file} {name}: {texts:?} at {at:?}");
     }
     assert!(root().join(".github/agentic-job/hosted.toml").is_file());
-    // Of check's inputs, only the proposals' upload ID and digest are not
-    // the policy call's: the producer chooses no binary, policy or target.
+    // Of check's inputs, only the proposals' upload ID and digest and the
+    // agent's exit state are not the policy call's: the producer chooses no
+    // binary, policy or target, and a stop it claims also stops apply's push.
     let text = workflow("check.yml");
     let doc = &yaml_rust2::YamlLoader::load_from_str(&text).unwrap()[0];
     let inputs: Vec<&str> = doc["on"]["workflow_call"]["inputs"]
@@ -5685,8 +6744,17 @@ fn workflow_shapes() {
         [
             "policy",
             "safe-outputs-artifact-id",
-            "safe-outputs-artifact-digest"
+            "safe-outputs-artifact-digest",
+            "agent-exit"
         ]
+    );
+    // Only where apply's "Mark what a partial run opens or posts" refuses
+    // the push: no claimed stop reaches a published replacement.
+    assert_eq!(
+        named_step(doc, "Check the outputs against the policy")["env"]["STOPPED"].as_str(),
+        Some(
+            "${{ fromJSON(inputs.policy).proposals-artifact == '' && fromJSON(inputs.policy).external-run-id == '' && contains(fromJSON('[\"3\", \"124\"]'), inputs.agent-exit) }}"
+        )
     );
 }
 
@@ -6091,9 +7159,28 @@ fn the_request_step_tells_the_policy_command_its_token_and_targets() {
         Result<Vec<&'a str>, &'a str>,
     );
     let cases: Vec<Case> = vec![
-        ("", "", vec![], Ok(vec!["--job-token"])),
-        ("", "64", vec![], Ok(vec!["--job-token"])),
-        ("apply", "64", vec![], Ok(vec![])),
+        // A pull request applied to the checkout names it, for a metadata
+        // rule's exemption; one to another repository does not.
+        (
+            "",
+            "",
+            vec![],
+            Ok(vec!["--job-token", "--output-repo", "o/r"]),
+        ),
+        (
+            "",
+            "64",
+            vec![],
+            Ok(vec!["--job-token", "--output-repo", "o/r"]),
+        ),
+        ("apply", "64", vec![], Ok(vec!["--output-repo", "o/r"])),
+        (
+            "apply",
+            "64",
+            vec![("OUTPUT_REPO", "O/R")],
+            Ok(vec!["--output-repo", "o/r"]),
+        ),
+        ("apply", "64", vec![("OUTPUT_REPO", "x/y")], Ok(vec![])),
         ("apply", "0", vec![], Err("issue is not a number")),
         ("apply", "64 ", vec![], Err("issue is not a number")),
         (
@@ -6125,7 +7212,7 @@ fn the_request_step_tells_the_policy_command_its_token_and_targets() {
             "apply",
             "64",
             item.to_vec(),
-            Ok(vec!["--item-repo", "o/tracker"]),
+            Ok(vec!["--item-repo", "o/tracker", "--output-repo", "o/r"]),
         ),
         (
             "apply",
@@ -6662,6 +7749,54 @@ fn gitlab_ci_uses_only_a_disposable_local_forge() {
     assert!(!scripts.contains("gitlab.com"));
 }
 
+/// The job container's probes run with exactly the options it needs, as
+/// the image's user, under the read-only token, and publish nothing.
+#[test]
+fn job_container_probes_run_in_the_image_and_publish_nothing() {
+    const OPTIONS: &str = "--security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined --device /dev/fuse";
+    const IN_IMAGE: &str = "docker exec job-container bash -e {0}";
+    let doc = definition("ci.yml");
+    let job = &doc["jobs"]["job-container"];
+    assert_eq!(doc["permissions"]["contents"].as_str(), Some("read"));
+    assert!(job["permissions"].is_badvalue());
+    assert!(job["environment"].is_badvalue());
+    let steps = job["steps"].as_vec().unwrap();
+    // docker build reads only a Dockerfile unless it is told otherwise.
+    assert!(steps.iter().any(|step| {
+        step["run"]
+            .as_str()
+            .is_some_and(|run| run.starts_with("docker build --file job-container/Containerfile "))
+    }));
+    let start = steps
+        .iter()
+        .position(|step| step["name"].as_str() == Some("Start the image as a job container"))
+        .unwrap();
+    let options = Regex::new(r"--security-opt \S+|--device \S+|--privileged|--cap-add").unwrap();
+    let used: Vec<&str> = options
+        .find_iter(steps[start]["run"].as_str().unwrap())
+        .map(|found| found.as_str())
+        .collect();
+    assert_eq!(used.join(" "), OPTIONS);
+    let probes: Vec<_> = steps
+        .iter()
+        .filter(|step| step["shell"].as_str() == Some(IN_IMAGE))
+        .collect();
+    assert_eq!(probes.len(), 5);
+    assert!(
+        probes
+            .iter()
+            .all(|step| step["run"].as_str().unwrap().contains("PASS: "))
+    );
+    let scripts = workflow("ci.yml");
+    let section = &scripts[scripts.find("\n  job-container:\n").unwrap()..];
+    let section = &section[..section[1..].find("\n  # ").unwrap()];
+    for refused in ["docker push", "docker login", "secrets.", "packages:"] {
+        assert!(!section.contains(refused), "{refused}");
+    }
+    let image = workflow("job-container/Containerfile");
+    assert!(image.contains("\nFROM quay.io/podman/stable@sha256:"));
+}
+
 /// A job may be skipped only under its own gate, and only when that gate
 /// said "false"; anything else but success fails the aggregate. Every
 /// job but the sentinels, the push-only one and the disposable forges is aggregated,
@@ -6679,13 +7814,15 @@ fn the_aggregate_accepts_a_skip_only_under_a_gate_that_said_false() {
         .keys()
         .map(|name| name.as_str().unwrap())
         .filter(|name| {
-            // Disposable forge jobs are not required until proven stable.
+            // Disposable forge jobs and the job container's probes are
+            // not required until proven stable.
             ![
                 "required-checks",
                 "ci",
                 "secure-host-published",
                 "forgejo",
                 "gitlab",
+                "job-container",
             ]
             .contains(name)
         })
@@ -7328,6 +8465,96 @@ fn the_agent_is_the_runners_user_and_no_run_asks_for_the_sandbox_user() {
     );
 }
 
+/// The launch gate is opt-in until a hosted runner passes it: each input
+/// defaults off, the run step passes `--runner-gate` only for `true`, and
+/// dispatch turns it on, without the read token the gate refuses, only for
+/// a caller whose `RUNNER_GATE` is `true`.
+#[test]
+fn the_runner_gate_is_opt_in() {
+    let call_input = |file: &str| {
+        definition(file)["on"]["workflow_call"]["inputs"]["runner-gate"]["default"].as_bool()
+    };
+    assert_eq!(call_input("agentic-job.yml"), Some(false));
+    assert_eq!(call_input("agent.yml"), Some(false));
+    let action = definition("run/action.yml");
+    assert_eq!(
+        action["inputs"]["runner-gate"]["default"].as_str(),
+        Some("false")
+    );
+    // The whole run step, with a stand-in that records its arguments:
+    // anything but `true` or `false` stops the step before it.
+    for (value, gated) in [
+        ("true", Some(true)),
+        ("false", Some(false)),
+        ("True", None),
+        ("", None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("record");
+        executable(
+            &dir.path().join("agentic-job"),
+            "#!/bin/bash\nprintf '%s\\n' \"$@\" > \"$RECORD\"\n",
+        );
+        let result = run_step(
+            "run/action.yml",
+            "Run the agent",
+            dir.path(),
+            &[
+                ("JOB_DIR", path(dir.path())),
+                ("RUNNER_HOME", path(&dir.path().join("agent-home"))),
+                ("RUNNER_GATE", value),
+                ("RECORD", path(&record)),
+                ("GITHUB_OUTPUT", path(&dir.path().join("output"))),
+                ("GITHUB_STEP_SUMMARY", path(&dir.path().join("summary"))),
+            ],
+        );
+        assert_eq!(
+            result.status.success(),
+            gated.is_some(),
+            "{value:?}: {result:?}"
+        );
+        let args = std::fs::read_to_string(&record).ok();
+        assert_eq!(
+            args.map(|args| args.lines().any(|arg| arg == "--runner-gate")),
+            gated,
+            "{value:?}"
+        );
+    }
+    let passes = Regex::new(r"(?m)^ +runner-gate: (.+)$").unwrap();
+    for (file, passed) in [
+        ("agentic-job.yml", &["${{ inputs.runner-gate }}"][..]),
+        ("agent.yml", &["${{ inputs.runner-gate }}"]),
+        (
+            "dispatch.yml",
+            &["${{ !inputs.scripted && vars.RUNNER_GATE == 'true' }}"],
+        ),
+        ("review.yml", &[]),
+        ("example-compose.yml", &[]),
+        ("example.yml", &[]),
+        ("ci.yml", &[]),
+    ] {
+        let text = workflow(file);
+        let values: Vec<&str> = passes
+            .captures_iter(&text)
+            .map(|value| value.get(1).unwrap().as_str())
+            .collect();
+        assert_eq!(values, passed, "{file}");
+    }
+    // Dispatch never pairs the gate with the read token it refuses.
+    let with = &definition("dispatch.yml")["jobs"]["run"]["with"];
+    for scripted in [false, true] {
+        for variable in [None, Some("true"), Some("TRUE"), Some("false"), Some("yes")] {
+            let mut context = vec![("inputs.scripted", Expr::Bool(scripted))];
+            context.extend(variable.map(|value| ("vars.RUNNER_GATE", Expr::text(value))));
+            let got = ["runner-gate", "github-reads"]
+                .map(|input| evaluate(expression(&with[input]), &context).truthy());
+            let gated =
+                !scripted && variable.is_some_and(|value| value.eq_ignore_ascii_case("true"));
+            assert_eq!(got, [gated, !gated], "{scripted} {variable:?}");
+        }
+    }
+}
+
 /// What the guard leaves out is src/apply/applied.rs's to test; this is
 /// that the harness runs it again with e2e-full's settings.
 #[test]
@@ -7478,7 +8705,10 @@ fn nothing_occupies_the_actions_config_directory() {
 /// The image's binary is secure-host's, which build.yml stages, checksums
 /// and pins with the others, and which the image installs on the host
 /// under both its names: CI compares both with the staged file and
-/// refuses agentic-job's in its place.
+/// refuses agentic-job's in its place. The standalone safe-outputs CLI
+/// is staged, pinned and released beside them without joining the
+/// bootstrap's required set, so the prebuilt inventory either
+/// generation of binary.sh verifies stays the same six names.
 #[test]
 fn the_image_holds_and_installs_the_secure_host_binary() {
     let containerfile = workflow("secure-host/Containerfile");
@@ -7490,14 +8720,50 @@ fn the_image_holds_and_installs_the_secure_host_binary() {
         assert!(containerfile.contains(line), "{line}");
     }
     assert!(!containerfile.contains("COPY --chmod=0755 agentic-job-"));
+    // secure-host is built and staged with a checksum; the exact package
+    // and sibling lists are binary.sh's single definition, asserted below
+    // rather than duplicated per workflow.
     let build = workflow("build.yml");
-    assert!(build.contains("for name in agentic-job fake-agent secure-host; do\n"));
-    assert!(build.contains("-p agentic-job -p secure-host\n"));
+    assert!(build.contains(
+        "cargo build --release --locked --target \"$TARGET\" -p agentic-job -p secure-host"
+    ));
+    assert!(build.contains("cp \"../target/$TARGET/release/$name\" \"$name-$TARGET\""));
+    assert!(build.contains("sha256sum \"$name-$TARGET\" > \"$name-$TARGET.sha256\""));
+    // The standalone CLI is staged with its own checksum, outside the
+    // bootstrap's loop, and the manifest pins it.
+    assert!(
+        build.contains("cp \"../target/$TARGET/release/safe-outputs\" \"safe-outputs-$TARGET\"")
+    );
+    assert!(build.contains("sha256sum \"safe-outputs-$TARGET\" > \"safe-outputs-$TARGET.sha256\""));
     let binary = workflow("secure-host/binary.sh");
     assert!(binary.contains("NAMES=(agentic-job fake-agent secure-host)\n"));
+    assert!(!binary.contains("NAMES=(agentic-job fake-agent secure-host safe-outputs)"));
+    assert!(binary.contains("STANDALONE=(safe-outputs)"));
+    // pin checksums the standalone with the bootstrap's set, while the
+    // fallback build and `get` install and require only the set.
+    assert!(binary.contains("for name in \"${NAMES[@]}\" \"$OBJECT\" \"${STANDALONE[@]}\"; do"));
+    assert!(binary.contains(
+        "cargo build --release --locked --target \"$TARGET\" -p agentic-job -p secure-host)"
+    ));
+    // The prebuilt artifact's inventory is a literal six-file contract,
+    // asserted whole in binary_sh's `get` fixture, which parses the
+    // publisher's actual upload list and serves it to the reader.
+    // The standalone CLI that dist also holds belongs to the versioned
+    // release, never to the artifact a reader verifies.
+    // The release publishes the standalone with its checksum; the
+    // check job requires it to run, but not its version to match the
+    // tag, and it runs in the read-only check job, not in publish.
     let release = workflow("release.yml");
     assert!(release.contains("\"secure-host-$TARGET\" \"secure-host-$TARGET.sha256\""));
-    assert!(release.contains("\"secure-host-$TARGET.sha256\"\n"));
+    assert!(release.contains("\"safe-outputs-$TARGET\" \"safe-outputs-$TARGET.sha256\""));
+    let check = job(&release, "check");
+    assert!(check.contains(
+        "\"./safe-outputs-$TARGET\" --version | grep -Exq 'safe-outputs [0-9]+\\.[0-9]+\\.[0-9]+'"
+    ));
+    assert!(!check.contains("safe-outputs ${TAG#v}"));
+    let publish = job(&release, "publish");
+    assert!(publish.contains("contents: write"));
+    assert!(!publish.contains("--version"));
     let ci = workflow("ci.yml");
     let image = job(&ci, "secure-host-image");
     for want in [
@@ -7869,7 +9135,11 @@ fn the_public_secure_host_forwards_to_the_pinned_action_and_refuses_old_inputs()
 #[test]
 fn the_forwarded_policy_leaves_storage_to_the_runner_writes() {
     use secure_host::proxy::policy::{ECOSYSTEMS, Policy, Request};
-    let shipped = Policy::parse(&workflow("egress/policy.toml"), ECOSYSTEMS).unwrap();
+    let shipped = Policy::parse(
+        &workflow("crates/secure-host/egress/policy.toml"),
+        ECOSYSTEMS,
+    )
+    .unwrap();
     fn request<'a>(method: &'a str, host: &'a str) -> Request<'a> {
         Request {
             method,
@@ -8116,6 +9386,7 @@ fn dispatch_takes_only_its_named_inputs() {
             "item",
             "item-repo",
             "kind",
+            "base",
             "status-comment",
             "status-comment-mode",
             "session",
@@ -8130,10 +9401,10 @@ const FORGEJO_DISPATCH: &str = "workflow/forgejo/dispatch.yml";
 /// The Forgejo caller takes agent-board's job plan as strings, names runs
 /// as its in-flight listing matches them, never cancels or shares a
 /// concurrency group across items, and takes runners and configuration
-/// only from the caller's variables, with no credential.
+/// only from the caller's variables. Its jobs run in order and no action,
+/// as Forgejo's automatic token can write to the caller's repository.
 #[test]
 fn forgejo_dispatch_takes_agent_boards_plan() {
-    let text = workflow(FORGEJO_DISPATCH);
     let doc = definition(FORGEJO_DISPATCH);
     let inputs = doc["on"]["workflow_dispatch"]["inputs"].as_hash().unwrap();
     let names: Vec<&str> = inputs.keys().map(|k| k.as_str().unwrap()).collect();
@@ -8152,40 +9423,65 @@ fn forgejo_dispatch_takes_agent_boards_plan() {
         assert!(group.contains(part), "{group}");
     }
     let jobs = doc["jobs"].as_hash().unwrap();
-    for (name, job) in jobs {
-        assert!(job["concurrency"].is_badvalue(), "{name:?}: own group");
+    let names: Vec<&str> = jobs.keys().map(|k| k.as_str().unwrap()).collect();
+    assert_eq!(names, ["produce", "check", "publish"]);
+    // The publisher has a runner of its own.
+    for (name, needs, runner) in [
+        ("produce", None, "TRIAL_RUNNER"),
+        ("check", Some("produce"), "TRIAL_RUNNER"),
+        ("publish", Some("check"), "TRIAL_PUBLISHER"),
+    ] {
+        let job = &doc["jobs"][name];
+        assert_eq!(job["needs"].as_str(), needs, "{name}");
+        assert!(job["concurrency"].is_badvalue(), "{name}: own group");
         assert_eq!(
             job["runs-on"].as_str(),
-            Some("${{ fromJSON(vars.AGENT_RUNNER) }}"),
-            "{name:?}"
+            Some(format!("${{{{ fromJSON(vars.{runner}) }}}}").as_str()),
+            "{name}"
         );
-    }
-    for credential in ["secrets.", ".token", "TOKEN"] {
-        assert!(!text.contains(credential), "{credential}");
+        for step in job["steps"].as_vec().unwrap() {
+            assert!(step["uses"].is_badvalue(), "{step:?}");
+            assert!(step["run"].as_str().is_some(), "{step:?}");
+        }
     }
 }
 
-/// The agent job refuses first: without the caller's configuration, and
-/// on a runner that cannot provide the sandbox, naming #1347.
+/// The trial refuses before anything else runs unless the caller opts in
+/// and asks for an implement dispatch on the exact default branch.
 #[test]
 fn forgejo_dispatch_refuses_before_anything_runs() {
     let doc = definition(FORGEJO_DISPATCH);
-    let first = &doc["jobs"]["agent"]["steps"][0];
+    let first = &doc["jobs"]["produce"]["steps"][0];
+    assert_eq!(first["id"].as_str(), Some("admit"));
+    let env = &first["env"];
+    assert_eq!(env["SCRIPTED"].as_str(), Some("${{ vars.TRIAL_SCRIPTED }}"));
+    assert_eq!(env["KIND"].as_str(), Some("${{ inputs.kind }}"));
+    assert_eq!(
+        env["DEFAULT_BRANCH"].as_str(),
+        Some("${{ forgejo.event.repository.default_branch }}")
+    );
     let script = first["run"].as_str().unwrap();
-    assert!(script.contains("#1347"), "{script}");
-    for (url, bounds, missing) in [
-        ("", "", "FORGEJO_URL"),
-        ("https://forgejo.example", "", "AGENT_BOUNDS"),
+    for (scripted, kind, git_ref, expected) in [
+        ("", "implement", "refs/heads/main", false),
+        ("TRUE", "implement", "refs/heads/main", false),
+        ("true", "triage", "refs/heads/main", false),
+        ("true", "implement", "refs/heads/Main", false),
+        ("true", "implement", "refs/tags/main", false),
+        ("true", "implement", "refs/heads/main", true),
     ] {
         let output = Command::new("bash")
             .args(["-c", script])
-            .env("FORGEJO_URL", url)
-            .env("AGENT_BOUNDS", bounds)
+            .env("SCRIPTED", scripted)
+            .env("KIND", kind)
+            .env("DEFAULT_BRANCH", "main")
+            .env("FORGEJO_REF", git_ref)
             .output()
             .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(!output.status.success(), "{missing}: {output:?}");
-        assert!(stdout.contains(missing), "{stdout}");
+        assert_eq!(
+            output.status.success(),
+            expected,
+            "{scripted} {kind} {git_ref}: {output:?}"
+        );
     }
 }
 
@@ -8666,5 +9962,72 @@ fn the_shipped_dispatch_setups_hand_back_through_a_fake_agent_session() {
             assert!(toolchain.is_match(body), "{body}");
             assert_eq!(git(&work, &["status", "--porcelain"]), "");
         }
+    }
+}
+
+/// A review runs the binary for the called source: the caller-wide
+/// main-artifact selection, which would run a newer binary than the
+/// caller pinned, reaches binary.sh only for other calls, as before.
+#[test]
+fn review_calls_ignore_the_callers_artifact_selection() {
+    let pin = "a".repeat(40);
+    for (file, review, other) in [
+        (
+            "policy.yml",
+            ("inputs.review", Expr::Bool(true)),
+            ("inputs.review", Expr::Bool(false)),
+        ),
+        (
+            "dispatch.yml",
+            ("inputs.kind", Expr::text("review")),
+            ("inputs.kind", Expr::text("implement")),
+        ),
+    ] {
+        let doc = definition(file);
+        let env = &named_step(&doc, "Get the binary")["env"];
+        for (artifacts, commit) in [
+            (None, None),
+            (Some("true"), None),
+            (None, Some(pin.as_str())),
+            (Some("true"), Some(pin.as_str())),
+            (Some("false"), Some(pin.as_str())),
+        ] {
+            for (call, is_review) in [(&review, true), (&other, false)] {
+                let mut context = vec![call.clone()];
+                if let Some(value) = artifacts {
+                    context.push(("vars.SOURCE_BUILD_ARTIFACTS", Expr::text(value)));
+                }
+                if let Some(value) = commit {
+                    context.push(("vars.SOURCE_BUILD_COMMIT", Expr::text(value)));
+                }
+                let render = |key: &str| evaluate(expression(&env[key]), &context).render();
+                let case = format!("{file} {call:?} {artifacts:?} {commit:?}");
+                let (want_artifacts, want_commit) = if is_review {
+                    (false, "")
+                } else {
+                    (artifacts == Some("true"), commit.unwrap_or(""))
+                };
+                assert_eq!(
+                    render("BUILD_ARTIFACTS"),
+                    want_artifacts.to_string(),
+                    "{case}"
+                );
+                assert_eq!(render("BUILD_COMMIT"), want_commit, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn confinement_action_runs_both_probe_phases() {
+    let action = workflow(".github/actions/confine-probe/action.yml");
+    assert!(action.contains("\n  using: node24\n"));
+    // Without a post entry the runner runs no post step, losing that proof.
+    for key in ["main", "post"] {
+        let script = workflow(&format!(".github/actions/confine-probe/{key}.mjs"));
+        assert!(action.contains(&format!("\n  {key}: {key}.mjs\n")));
+        assert!(script.contains(&format!(
+            "spawnSync('secure-host', ['probe', 'confined', '{key}']"
+        )));
     }
 }

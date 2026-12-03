@@ -1,8 +1,9 @@
 // The corpus: the old tree's safe-outputs check and the new one get the
-// same requests and the same hand-backs, and must give the same verdict.
+// same requests and the same hand-backs, and must give the same verdict
+// except where the new check deliberately differs.
 //
 // The old check is cgwalters-devspace-sandbox's safe-outputs/safe-outputs.mjs
-// at the commit docs/plan.md names, run as it is (it vendors gh-aw's
+// at the commit ci.yml's corpus job pins, run as it is (it vendors gh-aw's
 // collector). The new one is `agentic-job policy`, then gh-aw's collector
 // from gh-aw's own repository with the validation rules of safe-outputs/
 // here, then `agentic-job check`. The hand-backs are made by the old
@@ -269,11 +270,37 @@ async function warned(name, args, want) {
   assert.ok(!JSON.stringify(newVerdict.warnings).includes(TOKEN), name);
 }
 
+test("check: exact .gitignore filenames are no longer protected by default", async () => {
+  const { was, now } = bothPolicies();
+  for (const path of [".gitignore", "src/.gitignore"]) {
+    const dir = handback(withPatch(bad({ [path]: "target\n" })));
+    const oldVerdict = await old.checkOutputs(dir, was);
+    assert.equal(oldVerdict.ok, false, path);
+    assert.match(oldVerdict.errors.join("\n"), /protected path/, path);
+    const newVerdict = newCheck(dir, now);
+    assert.equal(newVerdict.ok, true, `${path}: ${JSON.stringify(newVerdict.errors)}`);
+    assert.deepEqual(newVerdict.patch.files, [path]);
+  }
+});
+
+test("check: new executables and 644/755 mode changes are no longer refused", async () => {
+  const { was, now } = bothPolicies();
+  for (const [name, patch, path] of [
+    ["a new executable", patchOf((d) => { write(d, { "run.sh": "#!/bin/sh\n" }); chmodSync(join(d, "run.sh"), 0o755); }), "run.sh"],
+    ["a file made executable", patchOf((d) => chmodSync(join(d, "src/lib.rs"), 0o755)), "src/lib.rs"],
+    ["an executable made plain", patchOf((d) => chmodSync(join(d, "run.sh"), 0o644), ...EXECUTABLES), "run.sh"],
+  ]) {
+    const dir = handback(withPatch(patch));
+    const oldVerdict = await old.checkOutputs(dir, was);
+    assert.equal(oldVerdict.ok, false, name);
+    assert.match(oldVerdict.errors.join("\n"), /new symlink, submodule, executable|mode change/, name);
+    const newVerdict = newCheck(dir, now);
+    assert.equal(newVerdict.ok, true, `${name}: ${JSON.stringify(newVerdict.errors)}`);
+    assert.deepEqual(newVerdict.patch.files, [path]);
+  }
+});
+
 test("check: what both refuse", async () => {
-  const executable = patchOf((d) => {
-    write(d, { "run.sh": "#!/bin/sh\n" });
-    chmodSync(join(d, "run.sh"), 0o755);
-  });
   // A repository within the repository, which git adds as a submodule.
   const submodule = (d) => {
     const sub = join(d, "sub");
@@ -302,8 +329,8 @@ test("check: what both refuse", async () => {
     ["a manifest (package.json)", withPatch(bad({ "package.json": "{}\n" })), /protected files.*package\.json/],
     ["CI (.github/)", withPatch(bad({ ".github/workflows/x.yml": "on: push\n" })), /\.github/],
     ["a nested git file", withPatch(bad({ "sub/.gitattributes": "* -diff\n" })), /protected path/],
+    ["submodule configuration", withPatch(bad({ ".gitmodules": "# submodules\n" })), /protected path/],
     ["a path with a space", withPatch(bad({ "a b.rs": "x\n" })), /not a plain relative path/],
-    ["a new executable", withPatch(executable), /new symlink, submodule, executable/],
     ["a symlink", withPatch(patchOf((d) => symlinkSync("/etc/passwd", join(d, "link")))), /symlink|special/],
     ["a binary file", withPatch(patchOf((d) => writeFileSync(join(d, "blob.bin"), Buffer.from([0, 1, 2, 255, 0])))), /binary/],
     ["a secret in the patch", withPatch(bad({ "src/k.rs": `const K: &str = "${TOKEN}";\n` })), /secret-shaped string in aw-/],
@@ -312,12 +339,10 @@ test("check: what both refuse", async () => {
     ["an AWS key id", { lines: [{ type: "noop", message: `AKIA${"A1B2".repeat(4)}` }], base: null }, /secret-shaped string/],
     ["more files than allowed", withPatch(patchOf((d) => write(d, Object.fromEntries(Array.from({ length: 101 }, (_, i) => [`f/${i}.rs`, "x\n"]))))), /101 files/],
     // And more.
-    ["a file made executable", withPatch(patchOf((d) => chmodSync(join(d, "src/lib.rs"), 0o755))), /mode change/],
     ["a submodule", withPatch(patchOf(submodule)), /symlink, submodule/],
     ["a name that is not ASCII", withPatch(bad({ "é.rs": "x\n" })), /not a plain relative path|unparseable header/],
     ["a name with a quote", withPatch(bad({ 'a"b.rs': "x\n" })), /not a plain relative path|unparseable header/],
     ["a name that starts with a dash", withPatch(bad({ "-x.rs": "x\n" })), /not a plain relative path/],
-    ["git's own ignore file", withPatch(bad({ ".gitignore": "target\n" })), /protected path/],
     ["a nested CODEOWNERS", withPatch(bad({ "docs/CODEOWNERS": "* @x\n" })), /protected/],
     ["an .envrc", withPatch(bad({ ".envrc": "export X=1\n" })), /protected path/],
     ["an editor's settings", withPatch(bad({ ".vscode/settings.json": "{}\n" })), /protected/],
@@ -374,40 +399,6 @@ test("check: every type, at its ceiling and over it", async () => {
   }
   // An analysis run has no create_pull_request to hand back.
   await same("a pull request from an analysis run", withPatch(GOOD), /Unexpected output type 'create_pull_request'/, { workflow: "analysis", outputs: "all" });
-});
-
-// A type the old tree never had, so there is nothing of it to compare
-// with: the new policy, gh-aw's collector and the new check alone.
-test("check: bounded issue actions, through the collector and the check", () => {
-  const bounds = join(scratch(), 'allow.toml');
-  writeFileSync(bounds, readFileSync(BOUNDS, 'utf8').replace('[github.outputs]\n',
-    '[github.outputs]\nclose_issue = { max = 1 }\nadd_labels = { max = 1, allowed = ["triage", "blocked"], blocked = ["blocked"] }\n'));
-  const result = agenticJob('policy', '--allow', bounds, '--repo', REPO, '--clone-url', `https://github.com/${REPO}`,
-    '--base', BASE, '--kind', 'analysis', '--outputs', 'close_issue,add_labels', '--max-outputs', '2');
-  assert.equal(result.status, 0, result.stderr);
-  const policy = JSON.parse(result.stdout);
-  for (const [type, key] of [['close_issue', 'issue_number'], ['add_labels', 'item_number']]) {
-    const item = { type, repo: REPO, [key]: 7, ...(type === 'add_labels' ? { labels: ['triage'] } : { body: 'Done in #8.' }) };
-    for (const [name, lines, ok] of [
-      ['accepted', [item], true],
-      ['another repository', [{ ...item, repo: 'other/repo' }], false],
-      ['no repository', [{ ...item, repo: undefined }], false],
-      ['no number', [{ ...item, [key]: undefined }], false],
-      ['zero number', [{ ...item, [key]: 0 }], false],
-      ['over count', [item, item], false],
-      ...(type === 'add_labels' ? [
-        ['disallowed label', [{ ...item, labels: ['release'] }], false],
-        ['blocked label', [{ ...item, labels: ['blocked'] }], false],
-        ['label object', [{ ...item, labels: [{ name: 'triage' }] }], false],
-      ] : [
-        ['duplicate relationship', [{ ...item, duplicate_of: 'other/repo#8' }], false],
-        ['no closing comment', [{ ...item, body: undefined }], false],
-      ]),
-    ]) {
-      const verdict = newCheck(handback({ lines, base: null }), policy);
-      assert.equal(verdict.ok, ok, `${type}: ${name}: ${JSON.stringify(verdict.errors)}`);
-    }
-  }
 });
 
 test("check: the hand-backs of two real runs of the old tree", async () => {
