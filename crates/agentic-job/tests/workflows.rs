@@ -3611,7 +3611,7 @@ fn policy_config_uses_its_own_binary_and_host_config_keeps_user_mode() {
     assert!(result.status.success(), "{result:?}");
     assert_eq!(
         std::fs::read_to_string(record).unwrap(),
-        "config\n--host\n--from\n.agentic-job/config.toml\n"
+        "config\n--host\n--prepared\n--from\n.agentic-job/config.toml\n"
     );
 }
 
@@ -4361,11 +4361,11 @@ fn agent_configuration_provenance_and_step_gates_are_preserved() {
     for (file, expected) in [
         (
             "agent.yml",
-            "[ -z \"$IMAGE_ARTIFACT\" ] || set -- --prepared\nagentic-job config --host \"$@\" --from .agentic-job/config.toml > \"$RUNNER_TEMP/agentic-job-host.toml\"\n",
+            "agentic-job config --host --prepared --from .agentic-job/config.toml > \"$RUNNER_TEMP/agentic-job-host.toml\"",
         ),
         (
             "example-compose.yml",
-            "agentic-job config --host --no-script --from .agentic-job/config.toml > \"$RUNNER_TEMP/agentic-job-host.toml\"",
+            "agentic-job config --host --prepared --no-script --from .agentic-job/config.toml > \"$RUNNER_TEMP/agentic-job-host.toml\"",
         ),
     ] {
         let doc = definition(file);
@@ -4390,34 +4390,33 @@ fn agent_configuration_provenance_and_step_gates_are_preserved() {
             Some("${{ runner.temp }}/agentic-job-host.toml")
         );
     }
-    // With an image of this source, which holds no agent code,
-    // agentic-job's part of setup comes first, as root, on the file the
-    // image then reads.
-    let doc = definition("agent.yml");
-    let steps = steps(&doc);
-    let at = |name: &str| {
-        steps
+    // No image this fork runs holds agent code, the pinned one included
+    // (agentic-job#2656): agentic-job's part of setup comes first, as
+    // root, on the file the image then reads, in both callers.
+    for file in ["agent.yml", "example-compose.yml"] {
+        let doc = definition(file);
+        let steps = steps(&doc);
+        let at = |name: &str| {
+            steps
+                .iter()
+                .position(|s| s["name"].as_str() == Some(name))
+                .unwrap()
+        };
+        let prepare = steps[at("agentic-job's part of the host's setup")];
+        assert!(prepare["if"].is_badvalue(), "{file}");
+        assert_eq!(
+            prepare["run"].as_str(),
+            Some(
+                "sudo /usr/local/bin/agentic-job sandbox prepare --config \"$RUNNER_TEMP/agentic-job-host.toml\""
+            )
+        );
+        let secured = steps
             .iter()
-            .position(|s| s["name"].as_str() == Some(name))
-            .unwrap()
-    };
-    let prepare = steps[at("agentic-job's part of the host's setup")];
-    assert_eq!(
-        prepare["if"].as_str(),
-        Some("${{ inputs.secure-host-image-artifact-id != '' }}")
-    );
-    assert_eq!(
-        prepare["run"].as_str(),
-        Some(
-            "sudo /usr/local/bin/agentic-job sandbox prepare --config \"$RUNNER_TEMP/agentic-job-host.toml\""
-        )
-    );
-    let secured = steps
-        .iter()
-        .position(|s| s["uses"].as_str() == Some("./.agentic-job-source/secure-host"))
-        .unwrap();
-    assert!(at("The host's configuration") < at("agentic-job's part of the host's setup"));
-    assert!(at("agentic-job's part of the host's setup") < secured);
+            .position(|s| s["uses"].as_str() == Some("./.agentic-job-source/secure-host"))
+            .unwrap();
+        assert!(at("The host's configuration") < at("agentic-job's part of the host's setup"));
+        assert!(at("agentic-job's part of the host's setup") < secured);
+    }
     for (file, name) in [
         ("policy.yml", "Check that the repositories are public"),
         (
@@ -6236,7 +6235,7 @@ const SHAPES: &[(&str, &str, &[&str], &[&str])] = &[
         &[
             r"needs: \[changes, e2e-scratch\]",
             r#"profile: \$\{\{ fromJSON\(github\.event_name != 'push' && '\["research","review"\]' \|\| '\["research"\]'\) \}\}"#,
-            r"item: \$\{\{ matrix.profile == 'review' && needs.e2e-scratch.outputs.pr \|\| '64' \}\}",
+            r"item: \$\{\{ matrix.profile == 'review' && needs.e2e-scratch.outputs.pr \|\| '65' \}\}",
         ],
         &[],
     ),
@@ -8568,7 +8567,7 @@ fn the_full_run_harness_runs_the_apply_guard_again_as_e2e_full_applied() {
         .unwrap();
     for want in [
         r#""$RUNNER_TEMP/agentic-job" applied --dir "$RUNNER_TEMP/rerun" "#,
-        " --comment-target 64 ",
+        " --comment-target 65 ",
         &format!(" --artifact-prefix {prefix} "),
     ] {
         assert!(rerun.contains(want), "{want:?} in {rerun}");
