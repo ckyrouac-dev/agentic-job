@@ -853,7 +853,7 @@ jobs:
   # configuration and the guard against a stand-in for the forge.
   #
   # Nothing is opened in the tracker for a run. The comments go to issue
-  # 64, which exists for them and stays closed (`with:` takes no `env`,
+  # 65, which exists for them and stays closed (`with:` takes no `env`,
   # so its number is written out three times below), and `e2e-verify`
   # deletes them again.
   #
@@ -939,7 +939,7 @@ jobs:
       timeout: "5"
       max-requests: "0"
       budget-usd: "1"
-      comment-target: "64"
+      comment-target: "65"
       artifact-prefix: full-
 
   # The same, with an agent that starts more subagent tasks than it may:
@@ -965,7 +965,7 @@ jobs:
       config: .github/agentic-job/hosted.toml
       agent: fake
       setup: .github/agentic-job/e2e/limit.sh
-      comment-target: "64"
+      comment-target: "65"
       timeout: "10"
       max-requests: "0"
       max-tasks: "2"
@@ -1004,7 +1004,7 @@ jobs:
       timeout: "5"
       max-requests: "0"
       budget-usd: "1"
-      comment-target: "64"
+      comment-target: "65"
       artifact-prefix: write-policy-
 
   # The event-triggered path, through the workflow itself and on the
@@ -1328,7 +1328,7 @@ jobs:
       task: Exercise the shipped scripted dispatch caller; no model is needed.
       scripted: true
       repo: ${{ github.repository }}
-      item: ${{ matrix.profile == 'review' && needs.e2e-scratch.outputs.pr || '64' }}
+      item: ${{ matrix.profile == 'review' && needs.e2e-scratch.outputs.pr || '65' }}
       kind: ${{ matrix.profile }}
 
   # The composed example: a caller-owned agent job with a privileged step
@@ -1347,7 +1347,7 @@ jobs:
     with:
       task: Exercise the composed example caller; no model is needed.
       scripted: true
-      item: '64'
+      item: '65'
 
   # Pull requests only (see the review step of changes).
   e2e-review:
@@ -1415,7 +1415,7 @@ jobs:
           echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
           sub=$(gh api "repos/$GH_REPO/issues" -f title="Scratch sub-issue of end-to-end run $GITHUB_RUN_ID" -f body='Linked and closed by the run that opened it.' --jq .number)
           echo "sub-issue=$sub" >> "$GITHUB_OUTPUT"
-          comment=$(gh api "repos/$GH_REPO/issues/64/comments" -f body="Scratch comment of end-to-end run actions/runs/$GITHUB_RUN_ID, hidden by it." --jq .node_id)
+          comment=$(gh api "repos/$GH_REPO/issues/65/comments" -f body="Scratch comment of end-to-end run actions/runs/$GITHUB_RUN_ID, hidden by it." --jq .node_id)
           echo "comment=$comment" >> "$GITHUB_OUTPUT"
           main=$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)
           base=$(gh api "repos/$GH_REPO/git/commits/$main" --jq .tree.sha)
@@ -1424,7 +1424,7 @@ jobs:
           tree=$(jq -n --arg base "$base" --arg content "Scratch file of end-to-end run $GITHUB_RUN_ID." \
             '{base_tree: $base, tree: [{path: "e2e-scratch.txt", mode: "100644", type: "blob", content: $content}]}' |
             gh api "repos/$GH_REPO/git/trees" --input - --jq .sha)
-          commit=$(gh api "repos/$GH_REPO/git/commits" -f message="$(printf 'e2e scratch: link #%s under #64\n\nhide %s' "$sub" "$comment")" -f tree="$tree" -f "parents[]=$main" --jq .sha)
+          commit=$(gh api "repos/$GH_REPO/git/commits" -f message="$(printf 'e2e scratch: link #%s under #65\n\nhide %s' "$sub" "$comment")" -f tree="$tree" -f "parents[]=$main" --jq .sha)
           gh api "repos/$GH_REPO/git/refs" -f ref="refs/heads/$BRANCH" -f sha="$commit" > /dev/null
           pr=$(gh api "repos/$GH_REPO/pulls" -f title="Scratch pull request of end-to-end run $GITHUB_RUN_ID" -f head="$BRANCH" -f base=main -F draft=true -f body='Closed by the run that opened it.' --jq .number)
           echo "pull-request=$pr" >> "$GITHUB_OUTPUT"
@@ -1452,7 +1452,7 @@ jobs:
       task: Close the scratch pull request, link the scratch sub-issue and hide the scratch comment.
       outputs: close_pull_request,link_sub_issue,hide_comment
       max-outputs: '3'
-      comment-target: '64'
+      comment-target: '65'
       allow: .github/agentic-job/items.toml
       config: .github/agentic-job/hosted.toml
       agent: fake
@@ -1578,7 +1578,7 @@ jobs:
           comments() { gh api --paginate --slurp "repos/$GH_REPO/issues/$1/comments" |
             jq -c --arg run "$RUN" '[.[][] | select(.user.login == "github-actions[bot]" and (.body | contains($run))) | .body]'; }
           # Research and the composed example each comment once.
-          comments 64 | jq -e 'map(select(contains("Scripted dispatch completed."))) | length == 2'
+          comments 65 | jq -e 'map(select(contains("Scripted dispatch completed."))) | length == 2'
           [ "$EVENT" != push ] || exit 0
           [[ "$PR" =~ ^[1-9][0-9]*$ ]] || { echo '::error::missing scratch PR'; exit 1; }
           [[ "$REVIEW_HEAD" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::no reviewed head: '$REVIEW_HEAD'"; exit 1; }
@@ -1676,7 +1676,7 @@ jobs:
         run: |
           install -m 0755 "$RUNNER_TEMP/dist/agentic-job-x86_64-unknown-linux-musl" "$RUNNER_TEMP/agentic-job"
           "$RUNNER_TEMP/agentic-job" applied --dir "$RUNNER_TEMP/rerun" --report "$RUNNER_TEMP/rerun/report.json" \
-            --output-repo "$REPO" --repo "$REPO" --item-repo "$REPO" --comment-target 64 \
+            --output-repo "$REPO" --repo "$REPO" --item-repo "$REPO" --comment-target 65 \
             --artifact-prefix full- --token-is-pat false
       - name: The re-run left out what was applied, and the comment is there once
         if: ${{ always() && needs.e2e-full.result == 'success' }}
@@ -1689,7 +1689,7 @@ jobs:
           jq -e 'map(.type) == ["add_comment"]' "$RUNNER_TEMP/rerun/skipped.json"
           jq -e '[.items[] | select(.type == "add_comment")] == []' "$RUNNER_TEMP/rerun/agent_output.json"
           name=$(jq -r '.[] | select(.type == "add_comment").name' "$RUNNER_TEMP/rerun/skipped.json")
-          gh api --paginate "repos/$GH_REPO/issues/64/comments" | jq -se --arg marker "<!-- $name -->" '[ .[][] | select(.body | contains($marker)) ] | length == 1'
+          gh api --paginate "repos/$GH_REPO/issues/65/comments" | jq -se --arg marker "<!-- $name -->" '[ .[][] | select(.body | contains($marker)) ] | length == 1'
 
   e2e-verify:
     if: ${{ always() && needs.changes.outputs.e2e == 'true' }}
@@ -1708,7 +1708,7 @@ jobs:
       PEOPLE_PR: ${{ needs.e2e-scratch.outputs.pr }}
       PEOPLE_BRANCH: ${{ needs.e2e-scratch.outputs.branch }}
       PEOPLE_LOGIN: ${{ needs.e2e-scratch.outputs.login }}
-      ISSUE: "64"
+      ISSUE: "65"
       ANALYSIS_ISSUE: "3"
       # What gh-aw's handlers end each comment of this run with.
       RUN: actions/runs/${{ github.run_id }}

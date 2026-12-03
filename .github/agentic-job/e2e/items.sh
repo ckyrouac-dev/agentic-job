@@ -11,12 +11,12 @@ mkdir -p "$HOME/.config/fake-agent"
 cat > "$HOME/.config/fake-agent/items.sh" <<'SH'
 set -eu
 repo=$(git remote get-url origin | sed -e 's#^https://github.com/##' -e 's#\.git$##')
-sub=$(git log -1 --format=%s | sed -n 's/^e2e scratch: link #\([0-9][0-9]*\) under #64$/\1/p')
+sub=$(git log -1 --format=%s | sed -n 's/^e2e scratch: link #\([0-9][0-9]*\) under #65$/\1/p')
 pr=$(gh api "repos/$repo/commits/$(git rev-parse HEAD)/pulls" --jq '[.[] | select(.state == "open")][0].number // empty')
 comment=$(git log -1 --format=%b | sed -n 's/^hide \([A-Za-z0-9_-][A-Za-z0-9_-]*\)$/\1/p')
 test -n "$sub" && test -n "$pr" && test -n "$comment"
 printf '{"type": "close_pull_request", "repo": "%s", "pull_request_number": %s, "body": "Closed by the scripted agent of an end-to-end run."}\n' "$repo" "$pr" >> "$HOME/out/safe-outputs.jsonl"
-printf '{"type": "link_sub_issue", "repo": "%s", "parent_issue_number": 64, "sub_issue_number": %s}\n' "$repo" "$sub" >> "$HOME/out/safe-outputs.jsonl"
+printf '{"type": "link_sub_issue", "repo": "%s", "parent_issue_number": 65, "sub_issue_number": %s}\n' "$repo" "$sub" >> "$HOME/out/safe-outputs.jsonl"
 printf '{"type": "hide_comment", "comment_id": "%s", "reason": "OUTDATED"}\n' "$comment" >> "$HOME/out/safe-outputs.jsonl"
 SH
 cat > "$HOME/.config/fake-agent/demo.json" <<'JSON'
