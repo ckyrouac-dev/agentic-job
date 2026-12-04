@@ -45,6 +45,11 @@ jobs:
       e2e: ${{ (github.event_name == 'pull_request' && (steps.queue.outputs.enabled == 'true' || github.event.pull_request.head.repo.full_name != github.repository) || steps.queued.outputs.passed == 'true') && 'false' || steps.paths.outputs.e2e }}
       fork-e2e: ${{ github.event_name == 'pull_request' && steps.queue.outputs.enabled != 'true' && github.event.pull_request.head.repo.full_name != github.repository && steps.paths.outputs.e2e != 'false' }}
       review: ${{ steps.review.outputs.installed }}
+      # 'false' where the repository variable E2E_SCRATCH_PRS is 'false': a
+      # repository that does not let the job token open pull requests (the
+      # same setting would let it approve them) skips the jobs that open
+      # scratch ones, and those that act on them.
+      scratch: ${{ vars.E2E_SCRATCH_PRS != 'false' }}
     steps:
       - id: merge-base
         if: ${{ github.event_name == 'merge_group' }}
@@ -1190,7 +1195,7 @@ jobs:
   # must not run beside a token that can write refs.
   e2e-scratch:
     needs: changes
-    if: ${{ needs.changes.outputs.e2e == 'true' }}
+    if: ${{ needs.changes.outputs.e2e == 'true' && needs.changes.outputs.scratch == 'true' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
@@ -1242,7 +1247,7 @@ jobs:
   # Both people outputs target the run-owned PR, not the shared scratch issue.
   e2e-people:
     needs: [changes, static, e2e-scratch]
-    if: ${{ needs.changes.outputs.e2e == 'true' }}
+    if: ${{ needs.changes.outputs.e2e == 'true' && needs.changes.outputs.scratch == 'true' }}
     permissions:
       contents: read
       issues: write # assign_to_user
@@ -1312,11 +1317,11 @@ jobs:
   # research, with other profile text.
   e2e-dispatch:
     needs: [changes, e2e-scratch]
-    if: ${{ needs.changes.outputs.e2e == 'true' }}
+    if: ${{ always() && needs.changes.outputs.e2e == 'true' && needs.e2e-scratch.result != 'failure' && needs.e2e-scratch.result != 'cancelled' }}
     strategy:
       fail-fast: false
       matrix:
-        profile: ${{ fromJSON(github.event_name != 'push' && '["research","review"]' || '["research"]') }}
+        profile: ${{ fromJSON(github.event_name != 'push' && needs.changes.outputs.scratch == 'true' && '["research","review"]' || '["research"]') }}
     permissions:
       contents: read # what dispatch.yml asks for: no profile pushes with the job token
       issues: write
@@ -1391,7 +1396,7 @@ jobs:
   # request: e2e-people needs that one open while e2e-items closes this.
   e2e-items-scratch:
     needs: changes
-    if: ${{ needs.changes.outputs.e2e == 'true' }}
+    if: ${{ needs.changes.outputs.e2e == 'true' && needs.changes.outputs.scratch == 'true' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
@@ -1434,7 +1439,7 @@ jobs:
   # base. The scratch issue is the run's item, which a hidden comment is on.
   e2e-items:
     needs: [changes, static, e2e-items-scratch]
-    if: ${{ needs.changes.outputs.e2e == 'true' }}
+    if: ${{ needs.changes.outputs.e2e == 'true' && needs.changes.outputs.scratch == 'true' }}
     permissions:
       contents: read
       issues: write # link_sub_issue, hide_comment
@@ -1468,7 +1473,7 @@ jobs:
   # e2e-verify closes the pull request and deletes the branch.
   e2e-threads-scratch:
     needs: changes
-    if: ${{ needs.changes.outputs.e2e == 'true' }}
+    if: ${{ needs.changes.outputs.e2e == 'true' && needs.changes.outputs.scratch == 'true' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
@@ -1506,7 +1511,7 @@ jobs:
   # request e2e-threads-scratch opened, which is the run's item.
   e2e-threads:
     needs: [changes, static, e2e-threads-scratch]
-    if: ${{ needs.changes.outputs.e2e == 'true' }}
+    if: ${{ needs.changes.outputs.e2e == 'true' && needs.changes.outputs.scratch == 'true' }}
     permissions:
       contents: read
       pull-requests: write # the review comment, the reply and resolving the thread
@@ -1566,6 +1571,7 @@ jobs:
           COMPOSE_RESULT: ${{ needs.e2e-compose.result }}
           PR: ${{ github.event_name != 'push' && needs.e2e-scratch.outputs.pr || '' }}
           EVENT: ${{ github.event_name }}
+          SCRATCH: ${{ needs.changes.outputs.scratch }}
           HEAD_SHA: ${{ needs.e2e-scratch.outputs.head }}
           REVIEW_HEAD: ${{ needs.e2e-dispatch.outputs.review-head }}
           # The configuration the scripted dispatch ran with.
@@ -1579,7 +1585,7 @@ jobs:
             jq -c --arg run "$RUN" '[.[][] | select(.user.login == "github-actions[bot]" and (.body | contains($run))) | .body]'; }
           # Research and the composed example each comment once.
           comments 65 | jq -e 'map(select(contains("Scripted dispatch completed."))) | length == 2'
-          [ "$EVENT" != push ] || exit 0
+          [ "$EVENT" != push ] && [ "$SCRATCH" = true ] || exit 0
           [[ "$PR" =~ ^[1-9][0-9]*$ ]] || { echo '::error::missing scratch PR'; exit 1; }
           [[ "$REVIEW_HEAD" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::no reviewed head: '$REVIEW_HEAD'"; exit 1; }
           test "$REVIEW_HEAD" = "$HEAD_SHA"
@@ -1602,7 +1608,7 @@ jobs:
       # not by pretending merge_group has a pull_request. No workflow input
       # override, write token, or change to the production event allowlist.
       - name: Admit a scratch PR review and refuse the actual merge-group event
-        if: ${{ github.event_name == 'merge_group' }}
+        if: ${{ github.event_name == 'merge_group' && needs.changes.outputs.scratch == 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ needs.e2e-scratch.outputs.pr }}
@@ -1835,6 +1841,7 @@ jobs:
             gh api --paginate "repos/$GH_REPO/issues/$item/comments" | jq -se --arg run "$RUN" 'any(.[][]; ((.body | contains($run)) and (.body | contains("This misdirected analysis must be refused.")))) | not'
           done
       - name: The listed user was assigned and asked to review the scratch pull request of this run
+        if: ${{ needs.changes.outputs.scratch == 'true' }}
         env:
           RESULT: ${{ needs.e2e-people.result }}
           PEOPLE: ${{ needs.e2e-people.outputs.applied-artifact-id }}
@@ -1888,6 +1895,7 @@ jobs:
           gh api "repos/$GH_REPO/issues?state=all&sort=created&direction=desc&per_page=50" \
             --jq "[.[] | select(.pull_request == null and .user.login == \"github-actions[bot]\" and ((.body // \"\") | contains(\"$RUN\"))).html_url]" | tee /dev/stderr | jq -e '. == []'
       - name: The scratch pull request was closed with its comment, the sub-issue linked and the comment hidden
+        if: ${{ needs.changes.outputs.scratch == 'true' }}
         env:
           RESULT: ${{ needs.e2e-items.result }}
           PR: ${{ needs.e2e-items-scratch.outputs.pull-request }}
@@ -1904,6 +1912,7 @@ jobs:
       # The new comment is on the line the agent named, the reply under the
       # scratch comment, and the scratch comment's thread is resolved.
       - name: The scratch pull request was commented on, and its review thread replied to and resolved
+        if: ${{ needs.changes.outputs.scratch == 'true' }}
         env:
           RESULT: ${{ needs.e2e-threads.result }}
           PR: ${{ needs.e2e-threads-scratch.outputs.pull-request }}
@@ -2399,6 +2408,7 @@ jobs:
           HOST: ${{ needs.changes.outputs.host }}
           E2E: ${{ needs.changes.outputs.e2e }}
           REVIEW: ${{ needs.changes.outputs.review }}
+          SCRATCH: ${{ needs.changes.outputs.scratch }}
           FORK_E2E: ${{ needs.changes.outputs.fork-e2e }}
           EVENT: ${{ github.event_name }}
           # Not a shell string spanning lines: vet admits a new local
@@ -2408,10 +2418,11 @@ jobs:
             ($full == "false" and .key != "changes") or
             ($host == "false" and (.key | IN("sandbox", "secure-host", "secure-host-options", "world-write", "world-write-runtime", "secure-host-image", "secure-host-write-policy"))) or
             ($e2e == "false" and (.key | IN("proposals", "e2e-proposals", "e2e-deterministic", "e2e-scratch", "e2e-full", "e2e-limit", "e2e-write-policy", "e2e-event", "e2e-analysis", "e2e-analysis-refused", "e2e-secondary", "e2e-secondary-refused", "e2e-people", "e2e-items-scratch", "e2e-items", "e2e-threads-scratch", "e2e-threads", "e2e-check-run", "e2e-review", "e2e-dispatch", "e2e-compose", "e2e-dispatch-verify", "e2e-verify"))) or
+            ($scratch == "false" and (.key | IN("e2e-scratch", "e2e-people", "e2e-items-scratch", "e2e-items", "e2e-threads-scratch", "e2e-threads"))) or
             (.key == "e2e-check-run" and $event == "push") or
             (.key == "e2e-review" and $review != "true"))))
         run: >-
-          jq -e --arg full "$FULL" --arg host "$HOST" --arg e2e "$E2E" --arg review "$REVIEW" --arg fork_e2e "$FORK_E2E" --arg event "$EVENT"
+          jq -e --arg full "$FULL" --arg host "$HOST" --arg e2e "$E2E" --arg review "$REVIEW" --arg scratch "$SCRATCH" --arg fork_e2e "$FORK_E2E" --arg event "$EVENT"
           "$FILTER" <<<"$NEEDS"
 
   # Only this sentinel is required in the ruleset. Always report a failure
